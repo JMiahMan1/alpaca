@@ -493,8 +493,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // Advanced engine settings shared by the generation panels. Only keys the
     // user actually set are returned, so the model's own defaults stand.
     function collectSdAdvancedSettings() {
-        if (!sdCapabilities) return {};
-        const settings = {};
+        const settings = globalThis.sdLoras?.fields() || {};
+        if (!sdCapabilities) return settings;
         const value = id => {
             const el = document.getElementById(id);
             return el ? String(el.value).trim() : '';
@@ -587,6 +587,7 @@ document.addEventListener('DOMContentLoaded', () => {
             showModelDefaults();
             sel.addEventListener('change', () => updateSDUIForModel(sel.value));
             if (sel.value) updateSDUIForModel(sel.value);
+            globalThis.sdLoras?.refresh();
 
             // Populate Vision & Synthesis model selectors in Image-to-Prompt Assistant
             const visionSel = document.getElementById('sd-promptgen-vision-model');
@@ -1667,14 +1668,20 @@ document.addEventListener('DOMContentLoaded', () => {
                 + ';border-radius:16px;padding:0.3rem 0.7rem;font-size:0.75rem;cursor:pointer;';
             chip.addEventListener('click', () => {
                 sdRecipe.selected = recipe.id;
-                // References are captioned by the change they serve, so switching
-                // change has to drop them: a face photo offered as an outfit
-                // reference is worse than no reference at all.
-                if (recipe.expects && recipe.expects !== sdRecipe.references[0]?.role) {
+                // A photo given for one change must not serve another: a face photo offered
+                // as an outfit is worse than none. One that was added before any change
+                // was picked, as the form asks, belongs to the change picked now.
+                sdRecipe.picked = true;
+                const status = document.getElementById('sd-recipe-status');
+                if (status) status.textContent = '';
+                const given = sdRecipe.references[0]?.role;
+                if (given && recipe.expects && recipe.expects !== given) {
                     sdRecipe.references = [];
                     const input = document.getElementById('sd-recipe-reference');
                     if (input) input.value = '';
+                    if (status) status.textContent = `The second photo was given as the ${given}. Add one for this change.`;
                 }
+                sdRecipe.references.forEach(file => { file.role = recipe.expects; });
                 renderRecipeChips();
                 renderRecipeThumbs();
                 renderRecipePreview();
@@ -1866,6 +1873,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const files = Array.from(recipeRefInput.files || []).filter(f => f.type.startsWith('image/'));
             const kept = limit == null ? files : files.slice(0, limit);
             sdRecipe.references = kept;
+            kept.forEach(file => { file.role = sdRecipe.picked ? selectedRecipe()?.expects : undefined; });
             const status = document.getElementById('sd-recipe-status');
             if (status && kept.length < files.length) {
                 status.textContent = limit
@@ -2206,6 +2214,7 @@ document.addEventListener('DOMContentLoaded', () => {
             fd.append('n', '1');
             fd.append('seed', String(seed));
             fd.append('output_format', 'png');
+            Object.entries(globalThis.sdLoras?.fields() || {}).forEach(([k, v]) => fd.append(k, v));
             sdRecipeBtn.disabled = true;
             let progressTimer = null;
             const progressStart = Date.now();
@@ -2262,7 +2271,12 @@ document.addEventListener('DOMContentLoaded', () => {
             // Multi-image uses image[] (sd-server preferred field); single uses image.
             const fd = new FormData();
             fd.append('model', model);
-            fd.append('prompt', prompt);
+            // A quick action with its own recipe (face swap) runs that recipe; words
+            // typed after its text go along as an extra wish.
+            const { quickPreset, quickText } = document.getElementById('sd-edit-prompt').dataset;
+            const byRecipe = !!quickPreset && files.length > 1 && prompt.startsWith(quickText);
+            if (byRecipe) fd.append('preset', quickPreset);
+            fd.append('prompt', byRecipe ? prompt.slice(quickText.length).trim() : prompt);
             fd.append('size', size);
             fd.append('n', n);
             if (strength && !strength.dataset.auto) fd.append('strength', strength.value);
@@ -2316,7 +2330,11 @@ document.addEventListener('DOMContentLoaded', () => {
     document.querySelectorAll('.sd-edit-quick').forEach(btn => {
         btn.addEventListener('click', () => {
             const promptEl = document.getElementById('sd-edit-prompt');
-            if (promptEl && btn.dataset.prompt) promptEl.value = btn.dataset.prompt;
+            if (promptEl && btn.dataset.prompt) {
+                promptEl.value = btn.dataset.prompt;
+                promptEl.dataset.quickPreset = btn.dataset.preset || '';
+                promptEl.dataset.quickText = btn.dataset.prompt;
+            }
             const fileInput = document.getElementById('sd-edit-image');
             const count = (fileInput && fileInput.files) ? fileInput.files.length : 0;
             const status = document.getElementById('sd-edit-status');
@@ -12352,10 +12370,67 @@ document.addEventListener('DOMContentLoaded', () => {
     const btnTestClineHarness = document.getElementById('btn-test-cline-harness');
     const testResultClineHarness = document.getElementById('test-result-cline-harness');
     const badgeStatusClineHarness = document.getElementById('badge-status-cline-harness');
-    const badgeStatusClaudeHarness = document.getElementById('badge-status-claude');
-    const badgeStatusCodexHarness = document.getElementById('badge-status-codex');
-    const badgeStatusDeepseekHarness = document.getElementById('badge-status-deepseek');
-    const badgeStatusPiHarness = document.getElementById('badge-status-pi');
+
+    // Agent harness badges: fetch from API and render
+    const harnessBadgesContainer = document.getElementById('harness-badges');
+
+    // Friendly labels keyed by harness id. The registry's display_name is the
+    // primary source; this map is the fallback so a harness the registry does
+    // not report yet still gets a readable name instead of a raw id.
+    const HARNESS_LABELS = {
+        opencode: 'OpenCode',
+        pi: 'Pi',
+        claude_code: 'Claude Code',
+        codex: 'Codex',
+        cline: 'Cline',
+        antigravity: 'Antigravity',
+    };
+
+    async function renderHarnessBadges() {
+        if (!harnessBadgesContainer) return;
+        harnessBadgesContainer.innerHTML = '';
+        let registry = {};
+        try {
+            // The dashboard relays Curator reads through /api/curator/<sub>.
+            const res = await fetch('/api/curator/harnesses');
+            if (res.ok) registry = await res.json();
+        } catch (err) {
+            console.error('Failed to fetch the harness registry:', err);
+        }
+        const rendered = new Set();
+        for (const [name, info] of Object.entries(registry || {})) {
+            const label = (info && info.display_name) || HARNESS_LABELS[name] || name;
+            const installed = Boolean(info && info.installed);
+            const signedIn = info && info.signed_in;
+            const version = (info && info.version) || 'unknown';
+            const pricing = (info && info.pricing) || 'free';
+            const badge = document.createElement('span');
+            badge.className = installed ? 'badge badge-success' : 'badge badge-secondary';
+            badge.style.fontSize = '0.68rem';
+            if (!installed) {
+                badge.textContent = `${label}: not installed`;
+            } else {
+                let text = `${label}: v${version}`;
+                if (signedIn === 'yes') text += ' - signed in';
+                if (pricing && pricing !== 'free') text += ` - ${pricing}`;
+                badge.textContent = text;
+            }
+            harnessBadgesContainer.appendChild(badge);
+            rendered.add(name);
+        }
+        // Any harness the registry did not report still gets a quiet badge.
+        for (const [name, label] of Object.entries(HARNESS_LABELS)) {
+            if (rendered.has(name)) continue;
+            const badge = document.createElement('span');
+            badge.className = 'badge badge-secondary';
+            badge.style.fontSize = '0.68rem';
+            badge.textContent = `${label}: not installed`;
+            harnessBadgesContainer.appendChild(badge);
+        }
+    }
+
+    // Initial render on load
+    renderHarnessBadges().catch(console.error);
 
     const inputLlmBudget = document.getElementById('input-llm-budget');
     const inputLlmFormat = document.getElementById('input-llm-format');
@@ -12491,18 +12566,17 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
 
-            const harnessBadges = [
-                [badgeStatusClaudeHarness, 'claude', 'Claude Code'],
-                [badgeStatusCodexHarness, 'codex', 'Codex'],
-                [badgeStatusDeepseekHarness, 'deepseek', 'DeepSeek'],
-                [badgeStatusPiHarness, 'pi', 'Pi'],
-            ];
-            for (const [badge, providerKey, label] of harnessBadges) {
-                if (!badge) continue;
-                const ready = Boolean(providers[providerKey] && providers[providerKey].configured);
-                badge.className = ready ? 'badge badge-success' : 'badge badge-secondary';
-                badge.textContent = `${label}: ${ready ? 'Ready' : 'Not installed'}`;
+            // DeepSeek is a benchmark CLI provider, not a Curator registry
+            // harness, so its badge is not one of the registry-rendered ones.
+            if (providers.deepseek) {
+                const badgeStatusDeepseekHarness = document.getElementById('badge-status-deepseek');
+                if (badgeStatusDeepseekHarness) {
+                    const deepseekReady = Boolean(providers.deepseek.configured);
+                    badgeStatusDeepseekHarness.className = deepseekReady ? 'badge badge-success' : 'badge badge-secondary';
+                    badgeStatusDeepseekHarness.textContent = `DeepSeek: ${deepseekReady ? 'Ready' : 'Not installed'}`;
+                }
             }
+
         } catch (err) {
             console.error('Error loading provider credentials:', err);
         }
@@ -13592,6 +13666,27 @@ function initAudioStudio() {
     }, 15000);
 }
 
+let songEngine = false;
+
+// A short piece is answered directly. A longer one is a job: asked for once, then looked at until it is done.
+async function makeMusic(body) {
+    const ask = async (path, options) => {
+        const resp = await fetch(path, options);
+        const data = await resp.json();
+        if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
+        return data;
+    };
+    const post = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+    if (body.duration_s <= 30) return ask('/api/audio/music', post);
+    let job = await ask('/api/audio/music/jobs', post);
+    while (job.status === 'queued' || job.status === 'running') {
+        await new Promise(done => setTimeout(done, 2000));
+        job = await ask(`/api/audio/music/jobs/${encodeURIComponent(job.id)}`);
+    }
+    if (job.status !== 'done') throw new Error('The song was cancelled.');
+    return job;
+}
+
 function wireAudioStudio() {
     const ttsBtn = document.getElementById('btn-tts-run');
     const musicBtn = document.getElementById('btn-music-run');
@@ -13637,20 +13732,32 @@ function wireAudioStudio() {
             duration_s: parseInt(document.getElementById('music-duration').value, 10),
         };
         if (seedRaw) body.seed = parseInt(seedRaw, 10);
+        const voice = document.getElementById('music-voice').value;
+        const ownWords = document.getElementById('music-lyrics').value.trim();
+        if (voice === 'own' && !ownWords) { meta.textContent = 'Write the words to sing first.'; return; }
+        if (voice) body.lyrics = voice === 'own' ? ownWords : 'auto';
+        const words = document.getElementById('music-words');
+        words.hidden = true;
         musicBtn.disabled = true; musicBtn.textContent = '⏳ Composing…';
         meta.textContent = '';
+        const started = Date.now();
+        const clock = setInterval(() => { meta.textContent = `Making your music: ${Math.round((Date.now() - started) / 1000)} s`; }, 1000);
         try {
-            const resp = await fetch('/api/audio/music', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(body),
-            });
-            const data = await resp.json();
-            if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
+            const data = await makeMusic(body);
+            clearInterval(clock);
             showAudio(data.audio_b64, 'alpaca-music.wav');
-            meta.textContent = `✅ ${data.meta.duration_s}s clip · ${data.meta.elapsed_s}s to render · RTF ${data.meta.rtf}`;
+            const about = [`✅ ${Math.round(data.meta.duration_s)} s of music`, `made in ${Math.round(data.meta.elapsed_s)} s`];
+            if (data.meta.bpm) about.push(`${Math.round(data.meta.bpm)} BPM`);
+            if (data.meta.key) about.push(data.meta.key);
+            if (data.meta.engine === 'musicgen' && songEngine) about.push('made with the simple engine, the song engine was not there');
+            meta.textContent = about.join(' · ');
+            if (voice && data.meta.lyrics) {
+                words.querySelector('pre').textContent = data.meta.lyrics;
+                words.hidden = false;
+            }
             refreshAudioStatus();
         } catch (err) {
+            clearInterval(clock);
             meta.textContent = '❌ ' + err.message;
         } finally {
             musicBtn.disabled = false; musicBtn.textContent = '🎶 Generate Music';
@@ -13667,8 +13774,17 @@ function wireAudioStudio() {
         }
     });
 
+    document.getElementById('music-voice').addEventListener('change', (event) => {
+        document.getElementById('music-lyrics').hidden = event.target.value !== 'own';
+    });
+
     // Preset chips for music prompts
     fetch('/api/audio/status').then(r => r.json()).then(st => {
+        songEngine = !!(st.music && st.music.sings);
+        document.getElementById('music-engine').textContent = songEngine ? 'ACE-Step 1.5 · 48 kHz stereo' : 'MusicGen · 32 kHz';
+        const voice = document.getElementById('music-voice');
+        voice.disabled = !songEngine;
+        voice.title = songEngine ? '' : 'Singing needs the song engine, which is not set up here.';
         const presets = (st.music && st.music.presets) || [];
         const box = document.getElementById('music-presets');
         box.innerHTML = '';

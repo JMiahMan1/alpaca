@@ -16,7 +16,7 @@ from curator.provider_status import parse_reset
 from curator.reviewer import parse_review_verdict
 from curator.router import MAX_COOLDOWN_S, PlanEntry, Router, cooldown_seconds, rotate_after_throttle
 from curator.scheduler import LeaseManager
-from curator.store import Store, epoch_to_iso
+from curator.store import Store, epoch_to_iso, iso_to_epoch
 from curator.supervisor import Supervisor, SupervisorConfig
 from curator.task_files import register_task_file, set_task_file_item, tick_task_file
 from tests.curator_fakes import Clock, FakeHandle, FakeHarness, init_worktree, scripted_launcher
@@ -128,8 +128,6 @@ def test_time_in_the_queue_is_not_runtime(store, tmp_path, monkeypatch):
            "max_requeue_loops": 10, "stuck_queued_s": 1800}
     store.append_event(job_id, "JOB_STARTED", {})
     started = store.fetchone("SELECT created_at FROM job_events WHERE job_id=? AND type='JOB_STARTED'", (job_id,))
-    from curator.store import iso_to_epoch
-
     start = iso_to_epoch(started["created_at"])
     store.execute("UPDATE jobs SET state='running', created_at=? WHERE id=?", (epoch_to_iso(start - 7200), job_id))
     job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
@@ -280,3 +278,39 @@ def test_waiting_for_a_free_provider_is_short_and_never_a_loop(store, tmp_path, 
         assert result["status"] == "requeued" and 0 < result["retry_after_s"] <= 120
     assert not launcher.calls
     assert supervisor._requeues_after_attempts(job_id) == 0
+
+
+@pytest.mark.parametrize("fresh_start", ["REVIEW_VERDICT", "AI_FIXUP_QUEUED", "JOB_RECOVERED"])
+def test_work_that_was_sent_back_starts_its_count_again(store, tmp_path, monkeypatch, fresh_start):
+    """A job sent back by a person was stopped 25 seconds later for the 30 tries before it."""
+    monkeypatch.chdir(tmp_path)
+    supervisor, job_id, _ = make_supervisor(store, tmp_path, LeaseManager(store))
+    cfg = {"max_runtime_s": 10**12, "no_progress_s": 10**12, "max_fallthroughs": 20, "max_attempts": 30,
+           "max_requeue_loops": 10, "stuck_queued_s": 1800}
+    store.execute("UPDATE jobs SET state='running' WHERE id=?", (job_id,))
+    for index in range(30):
+        store.append_event(job_id, "ATTEMPT_STARTED", {"native_id": "m", "attempt_id": str(index)})
+        store.append_event(job_id, "ROUTE_FALLTHROUGH", {"native_id": "m"})
+    store.append_event(job_id, fresh_start, {"verdict": "send_back"})
+    store.append_event(job_id, "ATTEMPT_STARTED", {"native_id": "m", "attempt_id": "new"})
+    job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+    now = iso_to_epoch(job["updated_at"])
+    assert supervisor._watchdog_check_job(job, now, cfg) is None
+
+
+@pytest.mark.parametrize(("not_its_fault", "stopped"), [(12, False), (0, True)])
+def test_full_providers_and_restarts_are_no_tries_of_the_job(store, tmp_path, monkeypatch, not_its_fault, stopped):
+    monkeypatch.chdir(tmp_path)
+    supervisor, job_id, _ = make_supervisor(store, tmp_path, LeaseManager(store))
+    cfg = {"max_runtime_s": 10**12, "no_progress_s": 10**12, "max_fallthroughs": 20, "max_attempts": 30,
+           "max_requeue_loops": 10, "stuck_queued_s": 1800}
+    store.execute("UPDATE jobs SET state='running' WHERE id=?", (job_id,))
+    store.append_event(job_id, "JOB_RECOVERED", {})
+    for index in range(30):
+        store.append_event(job_id, "ATTEMPT_STARTED", {"native_id": "m", "attempt_id": str(index)})
+    for _ in range(not_its_fault // 3):
+        store.append_event(job_id, "ROUTE_FALLTHROUGH", {"native_id": "m"})
+        store.append_event(job_id, "MAINTENANCE_INTERRUPTED", {})
+        store.append_event(job_id, "RESUMED", {"reason": "curator restarted"})
+    job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+    assert (supervisor._watchdog_check_job(job, iso_to_epoch(job["updated_at"]), cfg) is not None) == stopped

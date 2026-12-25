@@ -125,7 +125,7 @@ def test_prism_memory_caps_agree_at_40g(services):
 
 def test_prism_reserves_all_gpus(services):
     devices = services[PRISM_SERVICE]["deploy"]["resources"]["reservations"]["devices"]
-    want = ["${GPU_PRISM:-nvidia.com/gpu=all}"]
+    want = ["nvidia.com/gpu=all"]
     assert any(d["driver"] == "cdi" and d.get("device_ids") == want and "gpu" in d["capabilities"] for d in devices)
 
 

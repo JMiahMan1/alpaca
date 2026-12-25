@@ -86,19 +86,23 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import __version__, leftovers, self_recovery
+from . import __version__, landing, leftovers, self_recovery
 from .api import (
     HARNESS_NAMES,
+    HARNESS_REGISTRY,
     LOG_TAIL_DEFAULT,
     OVERVIEW_DEFAULT_LIMIT,
     PROBE_TIERS,
     TITLE_MAX_CHARS,
     CuratorAPI,
     LocalProbeBusy,
+    RejectionReasonRequired,
     RunRequest,
+    _redact_line,
     default_probe_executor,
     job_artifact_dir,
     make_harness_launcher,
+    subscription_harness_allowed,
 )
 from .catalog import LOCAL_OPENCODE_PROVIDER, LOCAL_PRIVACY_CLASS, _strip_local_prefix
 from .chat import (
@@ -114,13 +118,15 @@ from .chat import (
     sanitize_messages,
 )
 from .harness import OpenCodeClient
+from .history_reader import IMPORTED_HARNESSES, find_harness_session
 from .notifier import KNOWN_EVENT_NAMES, build_notifier
 from .pi_client import PiClient
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_denied, route_vision_caveat
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route, write_fixup_brief
-from .scheduler import DISPATCH_RESCAN_S, JobDispatcher
+from .scheduler import DISPATCH_RESCAN_S, JobDispatcher, urgency
 from .scoring import TRACK_WINDOW_DAYS, job_track_record, strength_rank, track_reference
-from .shrink import shrink_pass
+from .sessions import interrupt_leftovers
+from .shrink import reclaim_at_start, shrink_pass
 from .store import (
     MAX_REMINDER_METADATA_BYTES,
     MAX_REMINDER_TEXT_CHARS,
@@ -136,7 +142,7 @@ from .store import (
     new_id,
     utc_now_iso,
 )
-from .supervisor import TERMINAL_STATES, resolve_step_size
+from .supervisor import TERMINAL_STATES
 from .task_files import (
     ITEM_STATUSES,
     register_task_file,
@@ -149,7 +155,6 @@ from .task_files import (
 
 def env_disabled(name: str) -> bool:
     return os.environ.get(name, "1").strip().lower() in {"0", "false", "no", "off"}
-
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 11436
@@ -164,22 +169,9 @@ log = logging.getLogger("curator.server")
 # over HTTP: free_only, allow_paid and max_cost_microusd are refused, so a
 # paid run stays a deliberate `python -m curator run --allow-paid`.
 JOB_FIELDS = {
-    "brief",
-    "brief_path",
-    "worktree",
-    "kind",
-    "lane",
-    "priority",
-    "privacy",
-    "model",
-    "min_context",
-    "needs_vision",
-    "small_fix",
-    "owner_scope",
-    "requested_by",
-    "harness",
-    "title",
-    "plan_item",
+    "brief", "brief_path", "worktree", "kind", "lane", "priority", "privacy", "model",
+    "min_context", "needs_vision", "small_fix", "owner_scope", "requested_by", "harness",
+    "title", "plan_item",
 }
 PAID_FIELDS = {"free_only", "allow_paid", "max_cost_microusd"}
 PRIVACY_VALUES = ("private", "dev")
@@ -245,12 +237,17 @@ class JobQueue:
 
 JobRunner = Callable[[CuratorAPI, RunRequest, str], Any]
 
-
 # Body of POST /api/jobs/{job_id}/review. Pydantic refuses other decisions and
 # notes longer than 500 characters with a 422.
 class ReviewRequest(BaseModel):
     decision: Literal["accepted", "accepted_with_fixes", "rejected"]
     note: str = Field(default="", max_length=500)
+
+
+# Body of POST /api/jobs/{job_id}/continue: optional extra instructions for
+# the follow-up job that goes on in the rejected job's worktree.
+class ContinueRequest(BaseModel):
+    instructions: str = Field(default="", max_length=4000)
 
 
 class LessonRequest(BaseModel):
@@ -267,7 +264,6 @@ class AIReviewRequest(BaseModel):
 # ---------------------------------------------------------- maintenance
 # Maintenance mode: drain, status, cancel. State lives in the database so
 # a restart does not lose it. The auth rules match the other write endpoints.
-
 
 class MaintenanceDrainRequest(BaseModel):
     minutes: int = Field(ge=1, le=1440, default=10)
@@ -335,6 +331,19 @@ def worktree_roots() -> list[Path]:
     return [Path(part).expanduser().resolve() for part in raw.split(os.pathsep) if part.strip()]
 
 
+def history_roots() -> list[Path]:
+    """Directories whose harness sessions may be listed and read.
+
+    Worktree roots always qualify; the operator may add extra folders
+    (for example a shared project checkout) with CURATOR_HISTORY_FOLDERS,
+    a pathsep-separated list. Both come from the environment only.
+    """
+    roots = worktree_roots()
+    raw = os.environ.get("CURATOR_HISTORY_FOLDERS", "")
+    roots.extend(Path(part).expanduser().resolve() for part in raw.split(os.pathsep) if part.strip())
+    return roots
+
+
 def _inside(path: Path, roots: list[Path]) -> bool:
     return any(path == root or root in path.parents for root in roots)
 
@@ -391,7 +400,30 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
     # is a 422 before anything durable is written.
     harness = body.get("harness", "opencode")
     if not isinstance(harness, str) or harness not in HARNESS_NAMES:
-        raise HTTPException(status_code=422, detail=f"harness must be one of: {', '.join(HARNESS_NAMES)}")
+        raise HTTPException(
+            status_code=422, detail=f"harness must be one of: {', '.join(HARNESS_NAMES)}"
+        )
+    # Free models first: a subscription or paid harness is never chosen unless
+    # the operator named it in CURATOR_SUBSCRIPTION_HARNESSES. Refuse at the
+    # gate so a job can never be queued onto a paid harness by accident.
+    if not subscription_harness_allowed(harness):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"harness {harness!r} uses a subscription or paid key; set "
+                "CURATOR_SUBSCRIPTION_HARNESSES to allow it"
+            ),
+        )
+    # Only harnesses with a job client can run jobs.
+    info = HARNESS_REGISTRY.get(harness)
+    if info is not None and not info.can_run_job:
+        allowed = ", ".join(n for n, i in HARNESS_REGISTRY.items() if i.can_run_job)
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"harness {harness!r} cannot run jobs; only {allowed} are job-capable"
+            ),
+        )
 
     raw_title = body.get("title")
     if raw_title is not None and not isinstance(raw_title, str):
@@ -416,11 +448,7 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
                 heading_title = line[2:].strip()[:TITLE_MAX_CHARS]
                 break
         effective_title = explicit_title or heading_title
-        if (
-            not effective_title
-            or len(effective_title.replace(" ", "").replace("\t", "")) < 3
-            or JOB_ID_TITLE_RE.fullmatch(effective_title.strip())
-        ):
+        if not effective_title or len(effective_title.replace(" ", "").replace("\t", "")) < 3 or JOB_ID_TITLE_RE.fullmatch(effective_title.strip()):
             raise HTTPException(
                 status_code=422,
                 detail='job title is required: provide "title" or start the brief with a "# Heading" (at least 3 non-whitespace chars, not a raw job_<hex> id)',
@@ -428,6 +456,13 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
         brief_text = brief
         if explicit_title and not brief.lstrip().startswith("# "):
             brief_text = f"# {explicit_title}\n\n{brief}"
+        confinement_note = (
+            "\n\nYou may write only inside this job's worktree folder. "
+            "Put packages in this folder's own .venv or node_modules; "
+            "a refused write outside the worktree is not fatal, so do not end the job because of it.\n"
+        )
+        if "You may write only inside this job's worktree folder." not in brief_text:
+            brief_text = brief_text.rstrip() + confinement_note
         brief_dir.mkdir(parents=True, exist_ok=True)
         # Absolute: OpenCode runs in the worktree, so a relative path would
         # point the agent at a file that is not there.
@@ -451,11 +486,7 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
         except OSError:
             heading_title = ""
         effective_title = explicit_title or heading_title
-        if (
-            not effective_title
-            or len(effective_title.replace(" ", "").replace("\t", "")) < 3
-            or JOB_ID_TITLE_RE.fullmatch(effective_title.strip())
-        ):
+        if not effective_title or len(effective_title.replace(" ", "").replace("\t", "")) < 3 or JOB_ID_TITLE_RE.fullmatch(effective_title.strip()):
             raise HTTPException(
                 status_code=422,
                 detail='job title is required: provide "title" or start the brief with a "# Heading" (at least 3 non-whitespace chars, not a raw job_<hex> id)',
@@ -543,24 +574,8 @@ def _fake_worker_runner(curator: CuratorAPI, request: RunRequest, job_id: str, w
             " exit_code, error_class, result_class, cost_microusd)"
             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
-                attempt_id,
-                job_id,
-                None,
-                "fake",
-                None,
-                None,
-                1,
-                0,
-                0,
-                f"fake-{job_id}",
-                str(pgid),
-                None,
-                epoch_to_iso(started),
-                None,
-                None,
-                None,
-                "running",
-                0,
+                attempt_id, job_id, None, "fake", None, None, 1, 0, 0, f"fake-{job_id}", str(pgid), None,
+                epoch_to_iso(started), None, None, None, "running", 0,
             ),
         )
         rc = proc.wait()
@@ -705,36 +720,13 @@ async def optional_json_body(request: Request) -> dict[str, Any]:
 # Reminder and subscription fields a caller may set (docs/MODEL_CURATOR.md
 # section 16). An unknown field is a 422, matching the job submission style.
 REMINDER_FIELDS = {
-    "harness",
-    "session_id",
-    "cwd",
-    "job_id",
-    "subscription_id",
-    "text",
-    "description",
-    "metadata",
-    "delivery",
-    "resume",
-    "due_at",
-    "delay_s",
-    "repeat_s",
-    "repeat_until",
-    "expires_at",
-    "idempotency_key",
-    "requested_by",
-    "created_by",
+    "harness", "session_id", "cwd", "job_id", "subscription_id", "text", "description",
+    "metadata", "delivery", "resume", "due_at", "delay_s", "repeat_s", "repeat_until",
+    "expires_at", "idempotency_key", "requested_by", "created_by",
 }
 SUBSCRIPTION_FIELDS = {
-    "harness",
-    "session_id",
-    "cwd",
-    "label",
-    "job_id",
-    "events",
-    "delivery",
-    "urgent_delivery",
-    "resume",
-    "digest_interval_s",
+    "harness", "session_id", "cwd", "label", "job_id", "events", "delivery",
+    "urgent_delivery", "resume", "digest_interval_s",
 }
 # delay_s is bounded to 30 days; a longer horizon belongs to repeat_s.
 MAX_DELAY_S = 30 * 86400
@@ -790,11 +782,15 @@ def reminder_from_body(body: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail=f"unknown reminder fields: {', '.join(unknown)}")
     harness = _str_field(body, "harness", required=True)
     if harness not in REMINDER_HARNESSES:
-        raise HTTPException(status_code=422, detail=f"harness must be one of: {', '.join(REMINDER_HARNESSES)}")
+        raise HTTPException(
+            status_code=422, detail=f"harness must be one of: {', '.join(REMINDER_HARNESSES)}"
+        )
     session_id = _str_field(body, "session_id", required=True)
     text = _str_field(body, "text", required=True)
     if len(text) > MAX_REMINDER_TEXT_CHARS:
-        raise HTTPException(status_code=422, detail=f"text is bounded to {MAX_REMINDER_TEXT_CHARS} characters")
+        raise HTTPException(
+            status_code=422, detail=f"text is bounded to {MAX_REMINDER_TEXT_CHARS} characters"
+        )
     metadata = body.get("metadata", {})
     if not isinstance(metadata, dict):
         raise HTTPException(status_code=422, detail="metadata must be a JSON object")
@@ -806,7 +802,9 @@ def reminder_from_body(body: dict[str, Any]) -> dict[str, Any]:
         )
     delivery = _str_field(body, "delivery", default="queue") or "queue"
     if delivery not in REMINDER_DELIVERIES:
-        raise HTTPException(status_code=422, detail=f"delivery must be one of: {', '.join(REMINDER_DELIVERIES)}")
+        raise HTTPException(
+            status_code=422, detail=f"delivery must be one of: {', '.join(REMINDER_DELIVERIES)}"
+        )
     resume = _bool_field(body, "resume", True)
     description = _str_field(body, "description", default="Curator reminder") or "Curator reminder"
     cwd = _str_field(body, "cwd") or None
@@ -816,7 +814,9 @@ def reminder_from_body(body: dict[str, Any]) -> dict[str, Any]:
     if delay_s is not None and (
         isinstance(delay_s, bool) or not isinstance(delay_s, (int, float)) or not 0 <= delay_s <= MAX_DELAY_S
     ):
-        raise HTTPException(status_code=422, detail=f"delay_s must be a number of seconds from 0 to {MAX_DELAY_S}")
+        raise HTTPException(
+            status_code=422, detail=f"delay_s must be a number of seconds from 0 to {MAX_DELAY_S}"
+        )
     if due_at is None:
         # Neither given: the reminder is due now; delay_s pushes it out.
         due_at = epoch_to_iso(time.time() + float(delay_s or 0.0))
@@ -865,7 +865,9 @@ def subscription_from_body(body: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail=f"unknown subscription fields: {', '.join(unknown)}")
     harness = _str_field(body, "harness", required=True)
     if harness not in REMINDER_HARNESSES:
-        raise HTTPException(status_code=422, detail=f"harness must be one of: {', '.join(REMINDER_HARNESSES)}")
+        raise HTTPException(
+            status_code=422, detail=f"harness must be one of: {', '.join(REMINDER_HARNESSES)}"
+        )
     session_id = _str_field(body, "session_id", required=True)
     events = body.get("events")
     if events is not None:
@@ -876,7 +878,9 @@ def subscription_from_body(body: dict[str, Any]) -> dict[str, Any]:
             raise HTTPException(status_code=422, detail=f"unknown event names: {', '.join(invalid)}")
     delivery = _str_field(body, "delivery", default="queue") or "queue"
     if delivery not in SUBSCRIPTION_DELIVERIES:
-        raise HTTPException(status_code=422, detail=f"delivery must be one of: {', '.join(SUBSCRIPTION_DELIVERIES)}")
+        raise HTTPException(
+            status_code=422, detail=f"delivery must be one of: {', '.join(SUBSCRIPTION_DELIVERIES)}"
+        )
     urgent_delivery = _str_field(body, "urgent_delivery", default="steer") or "steer"
     if urgent_delivery not in SUBSCRIPTION_DELIVERIES:
         raise HTTPException(
@@ -1005,7 +1009,8 @@ def create_app(
             harness=harness,
             harnesses={"opencode": harness, "pi": PiClient()},
             probe_executor=default_probe_executor(harness),
-            opencode_config_dir=os.environ.get("CURATOR_OPENCODE_CONFIG_DIR") or (Path.home() / ".config" / "opencode"),
+            opencode_config_dir=os.environ.get("CURATOR_OPENCODE_CONFIG_DIR")
+            or (Path.home() / ".config" / "opencode"),
         )
     runner = job_runner or harness_job_runner
     briefs = Path(brief_dir or os.environ.get("CURATOR_BRIEF_DIR", "data/curator/briefs"))
@@ -1017,15 +1022,22 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if shrunk := reclaim_at_start(curator.store):
+            log.info("curator start shrank the database: %s", shrunk)
+        if left := curator.store.release_all_review_locks():
+            log.info("curator start: %d reviews were cut off and can begin again", left)
         # Handle maintenance drain on startup: if a drain was active, complete it
         maintenance_startup(curator.store)
 
         resume_interrupted()
         stop_sweep = threading.Event()
+        threading.Thread(target=end_leftover_sessions, name="curator-leftover-sessions", daemon=True).start()
 
         interval = int(os.environ.get("CURATOR_SWEEP_S") or 0)
         if interval > 0:
-            threading.Thread(target=sweep_loop, args=(stop_sweep, interval), name="curator-sweep", daemon=True).start()
+            threading.Thread(
+                target=sweep_loop, args=(stop_sweep, interval), name="curator-sweep", daemon=True
+            ).start()
             # Its own thread: a slow provider must not hold up the sweep.
             threading.Thread(
                 target=recovery_loop, args=(stop_sweep, RECOVERY_POLL_S), name="curator-recovery", daemon=True
@@ -1039,10 +1051,12 @@ def create_app(
         leftovers_s = float(os.environ.get("CURATOR_LEFTOVERS_S") or 30)
         if leftovers_s > 0:
             threading.Thread(
-                target=leftovers.sweep_loop,
-                args=(stop_sweep, leftovers_once, leftovers_s),
-                name="curator-leftovers",
-                daemon=True,
+                target=leftovers.sweep_loop, args=(stop_sweep, leftovers_once, leftovers_s),
+                name="curator-leftovers", daemon=True,
+            ).start()
+        if landing.repositories():
+            threading.Thread(
+                target=landing_loop, args=(stop_sweep, 30.0), name="curator-landing", daemon=True
             ).start()
         # Maintenance drain loop: its own thread (not the watchdog). At the
         # deadline it stops each running job through stop_for_maintenance.
@@ -1062,14 +1076,12 @@ def create_app(
             notifier.start()
         tf_poll_s = int(os.environ.get("CURATOR_TASK_FILE_POLL_S", "30") or 0)
         if tf_poll_s > 0:
-
             def _task_file_loop() -> None:
                 while not stop_sweep.wait(tf_poll_s):
                     try:
                         tick_all_task_files(curator.store, submit_job_payload)
                     except Exception:
                         log.exception("task-files tick failed")
-
             threading.Thread(target=_task_file_loop, name="curator-task-files", daemon=True).start()
         try:
             yield
@@ -1160,6 +1172,8 @@ def create_app(
     curator.supervisor.dispatcher_tracks = jobs_pool.tracks
     pending: set[str] = set()
     pending_lock = threading.Lock()
+    # One continuation per rejected job, even when two presses race.
+    continue_lock = threading.Lock()
     # Auto AI review of finished/pushed jobs (CURATOR_AUTO_AI_REVIEW).
     auto_ai_review = os.environ.get("CURATOR_AUTO_AI_REVIEW", "").strip().lower() in {"1", "true", "yes"}
     ai_review_lock = threading.Lock()
@@ -1269,7 +1283,7 @@ def create_app(
             else:
                 requeue_submitted(request, job_id)
 
-    def queue_fixup(job: dict[str, Any], brief_path: str, fixup_round: int, requested_by: str = "") -> None:
+    def queue_fixup(job: dict[str, Any], brief_path: str, fixup_round: int, requested_by: str = "", model: str | None = None) -> None:
         """Re-queue an AI fixup run on the job's worktree through the priority queue.
 
         A fixup re-runs an existing job, so refresh its brief and re-request it
@@ -1282,8 +1296,8 @@ def create_app(
             brief_path=brief_path,
             worktree=job.get("worktree") or "",
             kind=job.get("kind") or "backend_agentic",
-            lane=int(job.get("lane") or 3),
-            priority=int(job.get("priority") or 3),
+            lane=urgency(job.get("lane")),
+            priority=urgency(job.get("priority")),
             privacy=job.get("privacy") or "private",
             requested_by=requested_by or f"ai-fixup-round-{fixup_round}",
             free_only=True,
@@ -1294,10 +1308,12 @@ def create_app(
             owner_scope=job.get("owner_scope") or "",
             # A fixup re-runs the job on the harness the job itself uses.
             harness=str(job.get("harness") or "opencode"),
+            # Named only after a diagnosis: the model that found the cause goes first.
+            model=model,
         )
         job_id = job["id"]
         curator.store.execute(
-            "UPDATE jobs SET brief_path=?, step=1, state='queued', updated_at=? WHERE id=?",
+            "UPDATE jobs SET brief_path=?, state='queued', updated_at=? WHERE id=?",
             (brief_path, utc_now_iso(), job_id),
         )
         is_local, group = classify_job(curator, fixup_run)
@@ -1381,9 +1397,7 @@ def create_app(
         job_id = str(row["id"])
         if not Path(row["worktree"]).is_dir() or not Path(row["brief_path"]).is_file():
             # The reason first, then the state, as for a crash.
-            curator.supervisor.emit(
-                job_id, "FAILED", {"job_id": job_id, "reason": "worktree or brief gone after a restart"}
-            )
+            curator.supervisor.emit(job_id, "FAILED", {"job_id": job_id, "reason": "worktree or brief gone after a restart"})
             curator.store.execute("UPDATE jobs SET state='failed' WHERE id=?", (job_id,))
             return False
         run = request_from_row(row)
@@ -1480,6 +1494,25 @@ def create_app(
 
     app.state.resume_interrupted = resume_interrupted
 
+    started = time.time()
+
+    def end_leftover_sessions() -> list[str]:
+        """See ``sessions.interrupt_leftovers``. Best effort: a start must not hang on it."""
+        try:
+            ended = interrupt_leftovers(
+                curator.harness, begun=started, keep=curator.store.sessions_in_use(), cwd=str(Path.home())
+            )
+        except FileNotFoundError:  # no OpenCode on this machine, so nothing it could have left
+            return []
+        except Exception:
+            log.warning("curator start: could not look for abandoned sessions", exc_info=True)
+            return []
+        if ended:
+            log.info("curator start: ended %d sessions nobody waits for: %s", len(ended), ", ".join(ended))
+        return ended
+
+    app.state.end_leftover_sessions = end_leftover_sessions
+
     def resubmit_queued(job_id: str) -> bool:
         """Put a queued job the dispatcher lost back in front of it.
 
@@ -1528,7 +1561,9 @@ def create_app(
 
         An AI review older than the newest sent_back must not count.
         """
-        rows = curator.store.fetchall("SELECT id FROM jobs WHERE state='done' ORDER BY updated_at DESC LIMIT 25")
+        rows = curator.store.fetchall(
+            "SELECT id FROM jobs WHERE state='done' ORDER BY updated_at DESC LIMIT 25"
+        )
         for row in rows:
             job_id = str(row["id"])
             latest = curator.store.fetchone(
@@ -1540,9 +1575,7 @@ def create_app(
             sent_back_round = curator.store.fetchone(
                 "SELECT MAX(round) AS r FROM reviews WHERE job_id=? AND decision='sent_back'", (job_id,)
             )
-            sent_back_round_val = (
-                int(sent_back_round["r"]) if sent_back_round and sent_back_round["r"] is not None else -1
-            )
+            sent_back_round_val = int(sent_back_round["r"]) if sent_back_round and sent_back_round["r"] is not None else -1
             # Check for AI review that is newer than the latest sent_back
             ai_reviewed = curator.store.fetchone(
                 "SELECT 1 FROM reviews WHERE job_id=? AND decision IN ('ai_reviewed_committed','ai_issues_found')"
@@ -1649,9 +1682,7 @@ def create_app(
 
             roots: list[Path] = []
             seen_roots: set[str] = set()
-            for row in curator.store.fetchall(
-                "SELECT worktree FROM jobs WHERE worktree IS NOT NULL AND worktree != ''"
-            ):
+            for row in curator.store.fetchall("SELECT worktree FROM jobs WHERE worktree IS NOT NULL AND worktree != ''"):
                 wt = str(row.get("worktree") or "").strip()
                 if not wt:
                     continue
@@ -1695,6 +1726,35 @@ def create_app(
                 log.exception("curator sweep learning failed")
 
         return {"routes": report.routes, "probed": probed, "waiting": max(0, len(candidates) - max_probes)}
+
+    def send_back_from_landing(job: dict[str, Any], why: str, points: list[str]) -> None:
+        """The same job goes on with what stopped its work from landing."""
+        job_id = str(job["id"])
+        issues = [{"severity": "high", "file": "(landing)", "detail": point} for point in points]
+        curator.store.execute(
+            "INSERT INTO reviews (job_id, round, decision, ci_evidence_json, created_at) VALUES (?,?,?,?,?)",
+            (job_id, curator._next_review_round(job_id), "ai_issues_found",
+             json.dumps({"note": f"[landing] {why}", "issues": issues}), utc_now_iso()),
+        )
+        verdict = {"verdict": "needs_fixes", "summary": f"Approved, but it did not land: {why}", "issues": issues}
+        path = write_fixup_brief(job, "landing", verdict, briefs / f"landing_{job_id}_{int(time.time())}.md")
+        queue_fixup(job, str(path), 1, requested_by="landing")
+
+    def landing_needs_person(job_id: str, reason: str) -> None:
+        curator.store.execute("UPDATE jobs SET state='needs_human', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
+        curator.supervisor.emit(job_id, "JOB_NEEDS_HUMAN", {"job_id": job_id, "reason": reason, "source": "landing"})
+
+    lander = landing.Landing(curator.store, send_back_from_landing, landing_needs_person)
+    app.state.lander = lander
+
+    def landing_loop(stop: threading.Event, interval: float) -> None:
+        while not stop.wait(interval):
+            if is_drain_active():
+                continue
+            try:
+                lander.tick()
+            except Exception:
+                log.exception("curator landing failed")
 
     def is_drain_active() -> bool:
         """Check if maintenance drain is currently active."""
@@ -1809,6 +1869,8 @@ def create_app(
         if env_disabled("CURATOR_SELF_RECOVERY"):
             return done
         now = curator.clock()
+        for job_id in self_recovery.close_finished_by_another(curator.store):
+            log.info("job %s is closed: a later job finished the same task", job_id)
         for job in curator.store.fetchall(
             "SELECT * FROM jobs WHERE state IN ('needs_human', 'failed') ORDER BY priority, updated_at"
         ):
@@ -1816,18 +1878,15 @@ def create_app(
             with pending_lock:
                 if job_id in pending:
                     continue
-            decision = self_recovery.decide(curator.store, job, now, alive=curator.supervisor._cancel_observer_alive)
+            decision = self_recovery.decide(
+                curator.store, job, now, alive=curator.supervisor._cancel_observer_alive
+            )
             if decision.action == "ask":
                 curator.supervisor.emit(
-                    job_id,
-                    "RECOVERY_EXHAUSTED",
-                    {
-                        "job_id": job_id,
-                        "tries": decision.tries,
-                        "reason": decision.reason,
-                        "question": "It stopped again after every automatic try. Change the brief, split it, or drop it?",
-                    },
-                    dedupe=f"recovery_exhausted:{job_id}:{decision.tries}",
+                    job_id, "RECOVERY_EXHAUSTED",
+                    {"job_id": job_id, "tries": decision.tries, "reason": decision.reason,
+                     "question": "It stopped again after every automatic try. Change the brief, split it, or drop it?"},
+                    dedupe=f"recovery_exhausted:{job_id}:{self_recovery.round_start(curator.store, job_id)}:{decision.tries}",
                 )
                 done["asked"].append(job_id)
             elif decision.action == "continue":
@@ -1835,18 +1894,19 @@ def create_app(
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(self_recovery.continue_brief(job, decision.reason, decision.tries), encoding="utf-8")
                 curator.supervisor.emit(
-                    job_id,
-                    "JOB_RECOVERED",
+                    job_id, "JOB_RECOVERED",
                     {"job_id": job_id, "try": decision.tries + 1, "reason": decision.reason, "was": job["state"]},
                 )
                 queue_fixup(job, str(path), 0, "self-recovery")
                 done["continued"].append(job_id)
         if auto_ai_review:
+            with ai_review_lock:
+                running = set(ai_review_in_progress)
             for job in curator.store.fetchall("SELECT * FROM jobs WHERE state='awaiting_review' ORDER BY updated_at"):
-                if self_recovery.needs_review(curator.store, job, now):
+                if str(job["id"]) not in running and self_recovery.needs_review(curator.store, job, now):
                     trigger_auto_ai_review(str(job["id"]))
                     done["reviews"].append(str(job["id"]))
-                    break  # one at a time: a review holds a provider slot
+                    break  # one more each pass: a slow review holds up no other, and they do not all ask at once
         return done
 
     app.state.self_recovery_once = self_recovery_once
@@ -1881,8 +1941,7 @@ def create_app(
         # Get all free and free-tier routes (not local_proxy, not tombstoned)
         routes = curator.catalog.routes()
         free_routes = [
-            r
-            for r in routes
+            r for r in routes
             if (r.get("free") or r.get("free_tier"))
             and r.get("provider_id") != "local_proxy"
             and not r.get("tombstoned")
@@ -1903,7 +1962,10 @@ def create_app(
         routes_to_check: list[dict[str, Any]] = []
         for group_routes in routes_by_quota.values():
             # Filter to only routes that are due (now >= next_check)
-            due_routes = [r for r in group_routes if now >= route_next_check.get(str(r.get("id")), 0)]
+            due_routes = [
+                r for r in group_routes
+                if now >= route_next_check.get(str(r.get("id")), 0)
+            ]
             if not due_routes:
                 continue
             # Pick the one checked longest ago (smallest next_check)
@@ -1958,13 +2020,13 @@ def create_app(
                     if state == "ok":
                         # The route's capacity group(s)
                         route_quota_group = route_row.get("quota_group") or f"quota:{route_row.get('provider_id')}"
-                        route_account_group = (
-                            f"account:{route_row.get('provider_id')}" if route_row.get("provider_id") else ""
-                        )
+                        route_account_group = f"account:{route_row.get('provider_id')}" if route_row.get("provider_id") else ""
                         route_groups = {g for g in (route_quota_group, route_account_group) if g}
 
                         # Check all queued jobs, not just those with matching requested_model
-                        queued_jobs = curator.store.fetchall("SELECT id FROM jobs WHERE state='queued'")
+                        queued_jobs = curator.store.fetchall(
+                            "SELECT id FROM jobs WHERE state='queued'"
+                        )
                         for job in queued_jobs:
                             job_row = curator.store.fetchone("SELECT * FROM jobs WHERE id=?", (job["id"],))
                             if not job_row:
@@ -1973,7 +2035,10 @@ def create_app(
                             job_groups = set(eligible_groups(curator, request_from_row(job_row)))
                             # If any of the route's groups is in the job's eligible groups, wake it
                             if route_groups & job_groups:
-                                jobs_pool.update_groups(job["id"], list(job_groups))
+                                jobs_pool.update_groups(
+                                    job["id"],
+                                    list(job_groups)
+                                )
 
                     # Schedule next check based on state
                     if state in {"quota_exhausted", "capacity_limited", "rate_limited"} and outcome.reset_at:
@@ -2037,16 +2102,20 @@ def create_app(
     @app.get("/health")
     def health() -> dict[str, Any]:
         backlog = curator.review_backlog()
-        return {
-            "status": "ok",
-            "service": "alpaca-curator",
-            "version": __version__,
-            "auth": bool(_token()),
-            "db": str(curator.store.path),
-            "awaiting_review_count": backlog["awaiting_review_count"],
-            "oldest_unreviewed_age_s": backlog["oldest_unreviewed_age_s"],
-            "database": curator.store.database_size(),
-        }
+        confinement: dict[str, object] = {"available": False, "reason": "unknown"}
+        try:
+            from curator.confine import confinement_status
+
+            confinement = confinement_status()
+        except Exception:
+            log.warning("confine health: unavailable (import/probe failed)")
+        return {"status": "ok", "service": "alpaca-curator", "version": __version__,
+                "auth": bool(_token()), "db": str(curator.store.path),
+                "awaiting_review_count": backlog["awaiting_review_count"],
+                "oldest_unreviewed_age_s": backlog["oldest_unreviewed_age_s"],
+                "database": curator.store.database_size(),
+                "confined": confinement["available"],
+                "confinement_reason": confinement["reason"]}
 
     @app.get("/api/database", dependencies=auth)
     def database() -> dict[str, Any]:
@@ -2061,9 +2130,8 @@ def create_app(
     @app.post("/api/lessons", dependencies=auth, status_code=201)
     def add_lesson(body: LessonRequest) -> dict[str, Any]:
         try:
-            return curator.lessons.add(
-                body.problem or "", body.advice or "", project=body.project or "", state=body.state or "active"
-            )
+            return curator.lessons.add(body.problem or "", body.advice or "", project=body.project or "",
+                                       state=body.state or "active")
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -2112,15 +2180,9 @@ def create_app(
         try:
             # Off the event loop: a probe can take minutes and must not stop the API.
             if tier == "direct_text":
-                result = await run_in_threadpool(
-                    curator.probes.probe_direct_text,
-                    curator.store.fetchone("SELECT * FROM routes WHERE id=?", (route_id,)),
-                )
+                result = await run_in_threadpool(curator.probes.probe_direct_text, curator.store.fetchone("SELECT * FROM routes WHERE id=?", (route_id,)))
             elif tier == "direct_tool_call":
-                result = await run_in_threadpool(
-                    curator.probes.probe_direct_tool_call,
-                    curator.store.fetchone("SELECT * FROM routes WHERE id=?", (route_id,)),
-                )
+                result = await run_in_threadpool(curator.probes.probe_direct_tool_call, curator.store.fetchone("SELECT * FROM routes WHERE id=?", (route_id,)))
             else:
                 result = await run_in_threadpool(curator.probe_route, route_id, tier)
         except LocalProbeBusy as exc:
@@ -2128,11 +2190,7 @@ def create_app(
             # stacking a second 30 GB GGUF swap on llama-server.
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         row = curator.route_health(route_id) or {"route_id": route_id}
-        row["probe"] = {
-            "tier": tier,
-            "state": result.get("state") if hasattr(result, "get") else result.state,
-            "error": result.get("error") if hasattr(result, "get") else result.sanitized_error,
-        }
+        row["probe"] = {"tier": tier, "state": result.get("state") if hasattr(result, "get") else result.state, "error": result.get("error") if hasattr(result, "get") else result.sanitized_error}
         return row
 
     @app.post("/api/probes/run", dependencies=auth)
@@ -2249,12 +2307,8 @@ def create_app(
             return (0, float(value))
 
         rows.sort(key=sort_key)
-        return {
-            "window_days": TRACK_WINDOW_DAYS,
-            "typical_minutes_per_finished_job": round(reference, 1),
-            "count": len(rows),
-            "models": rows,
-        }
+        return {"window_days": TRACK_WINDOW_DAYS, "typical_minutes_per_finished_job": round(reference, 1),
+                "count": len(rows), "models": rows}
 
     @app.get("/api/work", dependencies=auth)
     def work_endpoint(
@@ -2279,9 +2333,39 @@ def create_app(
     ) -> dict[str, Any]:
         """The finished features, newest first."""
         try:
-            return curator.get_work_finished(from_iso=from_iso, to_iso=to_iso, project=project, limit=limit)
+            return curator.get_work_finished(
+                from_iso=from_iso, to_iso=to_iso, project=project, limit=limit
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/roster", dependencies=auth)
+    def get_roster() -> dict[str, Any]:
+        """Model roster: orchestrator self-knowledge and available models.
+
+        Returns the orchestrator's own model card and a list of all models with
+        their ratings, capabilities, and availability. Includes a text form
+        that fits in 8k context for the orchestrator model to read.
+
+        Uses the shared cached roster (built at first use, kept for 60s,
+        rebuilt in a background thread) so no request waits on a fresh build.
+        """
+        roster = curator.roster
+        if roster is None:
+            return {
+                "orchestrator": None,
+                "models": {},
+                "text_form": "ORCHESTRATOR: unavailable (roster build failed)",
+                "updated_at": utc_now_iso(),
+                "available": False,
+            }
+        return {
+            "orchestrator": roster.get_orchestrator_card().as_dict() if roster.get_orchestrator_card() else None,
+            "models": {mid: card.as_dict() for mid, card in roster.get_all_cards().items()},
+            "text_form": roster.to_text_form(),
+            "updated_at": utc_now_iso(),
+            "available": True,
+        }
 
     @app.post("/api/curate", dependencies=auth)
     async def curate(request: Request) -> dict[str, Any]:
@@ -2313,11 +2397,6 @@ def create_app(
 
     def submit_job_payload(body: dict[str, Any]) -> dict[str, Any]:
         run = run_request_from(body, curator.known_kinds(), briefs)
-        # Resolve step_size from environment. Step=1 always; step splitting is handled
-        # by step_size and the brief's numbered points count in _total_steps/_step_instruction.
-        step_size = resolve_step_size()
-        step = 1
-
         job_id = curator.supervisor.create_job(
             worktree=run.worktree,
             brief_path=run.brief_path,
@@ -2333,8 +2412,6 @@ def create_app(
             owner_scope=run.owner_scope,
             harness=run.harness,
             title=run.title,
-            step=step,
-            step_size=step_size,
         )
         # Explicit queued state: the job is submitted to the scheduler but is
         # not executing yet. It turns 'running' atomically when a worker
@@ -2444,7 +2521,9 @@ def create_app(
         keeps exactly one state. Log tails are redacted and bounded; file reads
         stay inside each job's own worktree and artifact directory.
         """
-        rows = curator.jobs_overview(limit=limit, active_only=active_only, state=state, log_lines=log_lines)
+        rows = curator.jobs_overview(
+            limit=limit, active_only=active_only, state=state, log_lines=log_lines
+        )
         return {"count": len(rows), "jobs": rows, "summary": _jobs_summary(rows)}
 
     @app.get("/api/jobs/{job_id}", dependencies=auth)
@@ -2457,8 +2536,14 @@ def create_app(
                 row = curator.job(job_id) or row
         except Exception:
             log.exception("reconcile of cancelling job %s failed", job_id)
-        used = curator.store.fetchone("SELECT COUNT(DISTINCT session_id) AS n FROM attempts WHERE job_id=?", (job_id,))
-        return {**row, "sessions_used": int(used["n"]) if used else 0}
+        used = curator.store.fetchone(
+            "SELECT COUNT(DISTINCT session_id) AS n FROM attempts WHERE job_id=?", (job_id,)
+        )
+        checks = []
+        check_results = row.get("check_results_json")
+        if check_results:
+            checks = json.loads(check_results) if isinstance(check_results, str) else list(check_results)
+        return {**row, "sessions_used": int(used["n"]) if used else 0, "checks": checks}
 
     @app.get("/api/jobs/{job_id}/status", dependencies=auth)
     def job_status(job_id: str, log_lines: int = LOG_TAIL_DEFAULT) -> dict[str, Any]:
@@ -2500,7 +2585,9 @@ def create_app(
             raise HTTPException(status_code=404, detail="no such job")
         after_sequence = after if after is not None else 0
         clamped = None if limit is None else max(1, min(500, limit))
-        window = curator.job_event_window(job_id, after_sequence, limit=clamped, hide_heartbeats=hide_heartbeats)
+        window = curator.job_event_window(
+            job_id, after_sequence, limit=clamped, hide_heartbeats=hide_heartbeats
+        )
         return {
             "job_id": job_id,
             "count": window["count"],
@@ -2515,6 +2602,178 @@ def create_app(
         if curator.job(job_id) is None:
             raise HTTPException(status_code=404, detail="no such job")
         return curator.record_review(job_id, body.decision, body.note)
+
+    def continue_job_payload(job_id: str, instructions: str) -> dict[str, Any]:
+        """Make the follow-up job that continues a rejected job's work.
+
+        One action does it all: the new job keeps the worktree's code and
+        session, its brief opens with the rejection reason and the open review
+        comments marked as what to correct, and the link is recorded both ways
+        (``follow_up_job_id`` on the old job, ``continues_job_id`` on the new
+        one). Twice gives one job. Refused in plain words while a job is still
+        open in that worktree: the follow-up starts only when the old worker
+        has really left it.
+        """
+        with continue_lock:
+            return _continue_job_payload_locked(job_id, instructions)
+
+    def _continue_job_payload_locked(job_id: str, instructions: str) -> dict[str, Any]:
+        old = curator.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+        if old is None:
+            raise HTTPException(status_code=404, detail="no such job")
+        if str(old["state"]) != "rejected":
+            raise HTTPException(
+                status_code=409,
+                detail=f"only a rejected job can be continued; job {job_id} is {old['state']}",
+            )
+
+        def linked() -> dict[str, Any] | None:
+            follow = str(old["follow_up_job_id"] or "")
+            if follow:
+                row = curator.store.fetchone("SELECT id, state FROM jobs WHERE id=?", (follow,))
+                if row is not None:
+                    return dict(row)
+            row = curator.store.fetchone(
+                "SELECT id, state FROM jobs WHERE continues_job_id=? ORDER BY created_at DESC LIMIT 1",
+                (job_id,),
+            )
+            return dict(row) if row else None
+
+        existing = linked()
+        if existing is not None:
+            # Idempotent: a second press points at the follow-up that exists.
+            return {
+                "job_id": str(existing["id"]),
+                "state": str(existing["state"]),
+                "continued_from": job_id,
+                "existing": True,
+            }
+
+        worktree = str(old["worktree"] or "")
+        branch = str(old.get("branch") or "")
+        worktree_path = Path(worktree) if worktree else None
+        if worktree_path is not None and not worktree_path.is_dir():
+            from . import worktree_cleanup
+
+            ok, recreate_reason = worktree_cleanup.recreate_worktree_from_branch(
+                worktree_path,
+                branch,
+                store=curator.store,
+                roots=worktree_roots(),
+            )
+            if not ok:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"worktree {worktree} is gone and could not be recreated: "
+                        f"{recreate_reason}. The rejected work was not deleted; "
+                        "restore the worktree or its branch, then continue again."
+                    ),
+                )
+        open_job = curator.store.fetchone(
+            "SELECT id, state FROM jobs WHERE worktree=? AND id<>?"
+            " AND state IN ('requested','queued','running','cancelling','starting','paused_checking')"
+            " ORDER BY created_at DESC LIMIT 1",
+            (worktree, job_id),
+        )
+        if open_job is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"worktree {worktree} still has an open job ({open_job['id']}, state"
+                    f" {open_job['state']}); wait until that worker has left the worktree,"
+                    " then continue again"
+                ),
+            )
+
+        rejection = curator._rejection_payload(dict(old)) or {}
+        reason = str(rejection.get("reason") or "")
+        comments = curator.store.list_review_comments(job_id, draft=False, limit=200)
+        comments = [c for c in comments if not c.get("resolved")]
+        kept = rejection.get("work_kept") or {}
+        brief_text = self_recovery.rejected_continue_brief(
+            dict(old), "" if reason == "No reason was recorded" else reason, comments, instructions
+        )
+        briefs.mkdir(parents=True, exist_ok=True)
+        brief_path = briefs / f"continue_{job_id}.md"
+        brief_path.write_text(brief_text, encoding="utf-8")
+
+        old_title = str(old.get("title") or "").strip()
+        follow_id = curator.supervisor.create_job(
+            worktree=worktree,
+            brief_path=str(brief_path),
+            kind=str(old["kind"] or "backend_agentic"),
+            lane=urgency(old["lane"]),
+            priority=urgency(old["priority"]),
+            privacy=str(old["privacy"] or "private"),
+            branch=str(old.get("branch") or "") or None,
+            base_sha=str(old.get("base_sha") or "") or None,
+            requested_by="fix-it-keep-the-work",
+            requested_model=str(old.get("requested_model") or "") or None,
+            min_context=old.get("min_context"),
+            needs_vision=bool(old.get("needs_vision")),
+            small_fix=bool(old.get("small_fix")),
+            owner_scope=str(old.get("owner_scope") or ""),
+            harness=str(old.get("harness") or "opencode"),
+            title=(f"Fix it, keep the work: {old_title}" if old_title else "Fix it, keep the work"),
+            continues_job_id=job_id,
+        )
+        now = utc_now_iso()
+        curator.store.execute(
+            "UPDATE jobs SET follow_up_job_id=?, updated_at=? WHERE id=?", (follow_id, now, job_id)
+        )
+        curator.store.append_event(job_id, "CONTINUED", {"follow_up_job_id": follow_id, "reason": reason})
+        curator.store.append_event(follow_id, "CONTINUED", {"continues_job_id": job_id})
+        # Explicit queued state, as a fresh submission gets; the dispatcher's
+        # one-job-per-worktree gate holds it until the old worker has left.
+        curator.store.execute(
+            "UPDATE jobs SET state='queued', updated_at=? WHERE id=?", (now, follow_id)
+        )
+        run = request_from_row(curator.store.fetchone("SELECT * FROM jobs WHERE id=?", (follow_id,)) or {})
+        is_local, group = classify_job(curator, run)
+        groups = eligible_groups(curator, run)
+        row = curator.store.fetchone("SELECT created_at FROM jobs WHERE id=?", (follow_id,))
+        created_at = iso_to_epoch(row["created_at"]) if row and row.get("created_at") else time.time()
+        with pending_lock:
+            ahead = len(pending)
+            pending.add(follow_id)
+        jobs_pool.submit(
+            lambda _run=run, _job_id=follow_id: run_submitted(_run, _job_id),
+            lane=run.lane,
+            priority=run.priority,
+            job_id=follow_id,
+            worktree=run.worktree,
+            is_local=is_local,
+            group=group,
+            groups=groups,
+            created_at=created_at,
+        )
+        follow = curator.job(follow_id) or {}
+        return {
+            "job_id": follow_id,
+            "state": follow.get("state", "queued"),
+            "continued_from": job_id,
+            "existing": False,
+            "jobs_ahead": ahead,
+            "brief_path": str(brief_path),
+            "rejection_reason": reason,
+            "work_kept": kept,
+            "links": {"job": f"/api/jobs/{follow_id}", "events": f"/api/jobs/{follow_id}/events"},
+        }
+
+    @app.post("/api/jobs/{job_id}/continue", dependencies=auth, status_code=202)
+    async def continue_job(job_id: str, request: Request) -> dict[str, Any]:
+        """Continue a rejected job's work: one action, the code and session stay."""
+        body = await optional_json_body(request)
+        instructions = ""
+        if body:
+            if not isinstance(body, dict):
+                raise HTTPException(status_code=422, detail="body must be a JSON object")
+            raw = body.get("instructions", "")
+            if not isinstance(raw, str):
+                raise HTTPException(status_code=422, detail="instructions must be a string")
+            instructions = raw
+        return continue_job_payload(job_id, instructions)
 
     @app.post("/api/jobs/{job_id}/ai-review", dependencies=auth)
     async def ai_review_job_endpoint(job_id: str, request: Request) -> dict[str, Any]:
@@ -2560,9 +2819,7 @@ def create_app(
                     roots.append(Path(item).expanduser())
         if not roots:
             seen: set[str] = set()
-            for row in curator.store.fetchall(
-                "SELECT worktree FROM jobs WHERE worktree IS NOT NULL AND worktree != ''"
-            ):
+            for row in curator.store.fetchall("SELECT worktree FROM jobs WHERE worktree IS NOT NULL AND worktree != ''"):
                 wt = str(row.get("worktree") or "").strip()
                 if not wt:
                     continue
@@ -2593,7 +2850,6 @@ def create_app(
         and says when it is safe to shut down.
         """
         from .maintenance import start_drain
-
         curator = app.state.curator
         return start_drain(
             curator.store,
@@ -2606,14 +2862,11 @@ def create_app(
     def maintenance_status() -> dict[str, Any]:
         """Get current maintenance state with live running jobs and recovery status."""
         from .maintenance import drain_status
-
         curator = app.state.curator
         status = drain_status(curator.store)
         # Running reviews live from the server's in-memory set.
         status["running_reviews"] = [{"job_id": jid} for jid in sorted(ai_review_in_progress)]
-        status["safe_to_shutdown"] = (
-            bool(status.get("active")) and not status.get("running_jobs") and not status.get("running_reviews")
-        )
+        status["safe_to_shutdown"] = bool(status.get("active")) and not status.get("running_jobs") and not status.get("running_reviews")
         return status
 
     @app.post("/api/maintenance/cancel", dependencies=auth)
@@ -2623,7 +2876,6 @@ def create_app(
         New jobs can start again, and the jobs the drain stopped go on.
         """
         from .maintenance import cancel_drain
-
         curator = app.state.curator
         return cancel_drain(curator.store)
 
@@ -2811,6 +3063,44 @@ def create_app(
             return repo_dir
         return worktree or (repo_dir or "")
 
+    def _review_question(row: dict[str, Any]) -> tuple[str, str]:
+        """Why a person looks at this job, and what they are asked."""
+        if row.get("state") == "needs_human":
+            return (
+                "Job needs a human decision before it can continue.",
+                "Should this job be approved, sent back for fixes, or disapproved?",
+            )
+        return (
+            "Job finished and has committed changes waiting for review.",
+            "Should these changes be approved, sent back for fixes, or disapproved?",
+        )
+
+    def _review_facts(job: dict[str, Any]) -> dict[str, Any]:
+        """Whether a person can decide now; if not, what was decided, by whom and why."""
+        state = str(job.get("state") or "")
+        can_decide = state in ("awaiting_review", "needs_human")
+        why, question = _review_question(job) if can_decide else ("", "")
+        last = curator.store.fetchone(
+            "SELECT decision, reviewer_route_id, ci_evidence_json, created_at FROM reviews"
+            " WHERE job_id=? ORDER BY round DESC LIMIT 1",
+            (job["id"],),
+        ) or {}
+        try:
+            evidence = json.loads(last.get("ci_evidence_json") or "{}")
+        except ValueError:
+            evidence = {}
+        note = evidence.get("note") if isinstance(evidence, dict) else ""
+        return {
+            "state": state,
+            "can_decide": can_decide,
+            "why": why,
+            "question": question,
+            "decision": last.get("decision"),
+            "decided_by": ("AI" if last.get("reviewer_route_id") else "a person") if last else None,
+            "decided_at": last.get("created_at"),
+            "note": str(note or ""),
+        }
+
     @app.get("/api/reviews", dependencies=auth)
     def list_reviews(
         state: str | None = None,
@@ -2827,7 +3117,9 @@ def create_app(
         if state not in (None, "waiting", "all"):
             raise HTTPException(status_code=422, detail="state must be 'waiting' or 'all'")
         if state == "all":
-            rows = curator.store.fetchall("SELECT * FROM jobs ORDER BY updated_at DESC LIMIT ?", (clamped,))
+            rows = curator.store.fetchall(
+                "SELECT * FROM jobs ORDER BY updated_at DESC LIMIT ?", (clamped,)
+            )
             # Each row costs several git calls, so only the shown ones are read.
             total_all = curator.store.fetchone("SELECT COUNT(*) AS n FROM jobs")
         else:
@@ -2871,7 +3163,9 @@ def create_app(
                     worktree, repo_dir, actual_base, actual_head, _branch_head, base_kind = _resolve_diff_range(
                         row, None, None
                     )
-                    counts = cr.diff_counts(worktree, actual_base, actual_head, repo_dir=repo_dir)
+                    counts = cr.diff_counts(
+                        worktree, actual_base, actual_head, repo_dir=repo_dir
+                    )
                     additions = counts["additions"]
                     deletions = counts["deletions"]
                     files_changed = counts["files_changed"]
@@ -2883,48 +3177,43 @@ def create_app(
                     actual_base = ""
                     base_kind = "job_start"
 
-            rounds_row = curator.store.fetchone("SELECT COUNT(*) AS n FROM reviews WHERE job_id=?", (job_id,))
+            rounds_row = curator.store.fetchone(
+                "SELECT COUNT(*) AS n FROM reviews WHERE job_id=?", (job_id,)
+            )
             verdict_row = curator.store.fetchone(
                 "SELECT decision FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1", (job_id,)
             )
             repo = row.get("repo_id") or ""
             if isinstance(repo, str) and ("/" in repo or "\\" in repo):
                 repo = Path(repo).name
-            if row.get("state") == "needs_human":
-                why = "Job needs a human decision before it can continue."
-                question = "Should this job be approved, sent back for fixes, or disapproved?"
-            else:
-                why = "Job finished and has committed changes waiting for review."
-                question = "Should these changes be approved, sent back for fixes, or disapproved?"
-            reviews.append(
-                {
-                    "job_id": job_id,
-                    "title": row.get("title") or "",
-                    "state": row.get("state") or "",
-                    "kind": row.get("kind") or "",
-                    "branch": row.get("branch") or "",
-                    "repo": repo,
-                    "why": why,
-                    "question": question,
-                    "files_changed": files_changed,
-                    "additions": additions,
-                    "deletions": deletions,
-                    "binary_files": binary_files,
-                    "head_sha": head_sha or "",
-                    "base_sha": actual_base or "",
-                    "base_kind": base_kind,
-                    "updated_at": row.get("updated_at"),
-                    "rounds": int(rounds_row["n"]) if rounds_row else 0,
-                    "ai_verdict": verdict_row["decision"] if verdict_row else None,
-                    "recovery_try": status["recovery_try"],
-                    "continues_at": (
-                        datetime.fromtimestamp(status["continues_at"], tz=UTC).isoformat()
-                        if status["continues_at"]
-                        else None
-                    ),
-                    "asks_person": status["asks_person"],
-                }
-            )
+            why, question = _review_question(row)
+            reviews.append({
+                "job_id": job_id,
+                "title": row.get("title") or "",
+                "state": row.get("state") or "",
+                "kind": row.get("kind") or "",
+                "branch": row.get("branch") or "",
+                "repo": repo,
+                "why": why,
+                "question": question,
+                "files_changed": files_changed,
+                "additions": additions,
+                "deletions": deletions,
+                "binary_files": binary_files,
+                "head_sha": head_sha or "",
+                "base_sha": actual_base or "",
+                "base_kind": base_kind,
+                "updated_at": row.get("updated_at"),
+                "rounds": int(rounds_row["n"]) if rounds_row else 0,
+                "ai_verdict": verdict_row["decision"] if verdict_row else None,
+                "recovery_try": status["recovery_try"],
+                "continues_at": (
+                    datetime.fromtimestamp(status["continues_at"], tz=UTC).isoformat()
+                    if status["continues_at"]
+                    else None
+                ),
+                "asks_person": status["asks_person"],
+            })
 
         # Apply limit after filtering
         total = int(total_all["n"]) if state == "all" and total_all else len(reviews)
@@ -2944,8 +3233,12 @@ def create_app(
             raise HTTPException(status_code=404, detail="no such job")
         if context < 0:
             raise HTTPException(status_code=422, detail="context must be >= 0")
-        worktree, repo_dir, actual_base, actual_head, _branch_head, base_kind = _resolve_diff_range(job, base, head)
-        diff = cr.get_diff(worktree, actual_base, actual_head, repo_dir=repo_dir, context_lines=context)
+        worktree, repo_dir, actual_base, actual_head, _branch_head, base_kind = _resolve_diff_range(
+            job, base, head
+        )
+        diff = cr.get_diff(
+            worktree, actual_base, actual_head, repo_dir=repo_dir, context_lines=context
+        )
 
         commits: list[dict[str, Any]] = []
         cwd = _git_cwd(worktree, repo_dir)
@@ -2968,37 +3261,46 @@ def create_app(
                     at = epoch_to_iso(int(at_raw))
                 except (TypeError, ValueError):
                     at = ""
-                commits.append(
-                    {
-                        "sha": sha,
-                        "subject": subject,
-                        "author": author,
-                        "at": at,
-                    }
-                )
+                commits.append({
+                    "sha": sha,
+                    "subject": subject,
+                    "author": author,
+                    "at": at,
+                })
 
         files = []
         total_additions = total_deletions = 0
         for f in diff.files:
             file_additions = file_deletions = 0
+            file_hunks: list[dict[str, Any]] = []
             for h in f.hunks:
+                file_hunks.append({
+                    "header": f"@@ -{h.old_start},{h.old_count} +{h.new_start},{h.new_count} @@",
+                    "old_start": h.old_start,
+                    "old_count": h.old_count,
+                    "new_start": h.new_start,
+                    "new_count": h.new_count,
+                    "lines": h.lines,
+                })
                 for line in h.lines:
                     if line.startswith("+"):
                         file_additions += 1
                     elif line.startswith("-"):
                         file_deletions += 1
             total_lines = sum(len(h.lines) for h in f.hunks)
-            files.append(
-                {
-                    "path": f.path,
-                    "old_path": f.old_path,
-                    "status": f.status,
-                    "additions": file_additions,
-                    "deletions": file_deletions,
-                    "generated": False,
-                    "too_large": total_lines > 5000,
-                }
-            )
+            files.append({
+                "path": f.path,
+                "old_path": f.old_path,
+                "status": f.status,
+                "additions": file_additions,
+                "deletions": file_deletions,
+                "generated": False,
+                "too_large": total_lines > 5000,
+                # Binary files carry no hunks; the review page shows a notice
+                # instead of code, keyed on this flag.
+                "binary": bool(f.binary or f.status == "binary"),
+                "hunks": file_hunks,
+            })
             total_additions += file_additions
             total_deletions += file_deletions
 
@@ -3011,6 +3313,7 @@ def create_app(
             "job_id": job_id,
             "title": job.get("title") or "",
             "brief": _job_brief(job),
+            "review": _review_facts(job),
             "base_sha": actual_base,
             "base_kind": base_kind,
             "head_sha": actual_head,
@@ -3028,20 +3331,18 @@ def create_app(
         chunks: list[dict[str, Any]] = []
         for h in hunks:
             if len(h.lines) <= max_lines:
-                chunks.append(
-                    {
-                        "header": f"@@ -{h.old_start},{h.old_count} +{h.new_start},{h.new_count} @@",
-                        "old_start": h.old_start,
-                        "old_lines": h.old_count,
-                        "new_start": h.new_start,
-                        "new_lines": h.new_count,
-                        "raw": h.lines,
-                    }
-                )
+                chunks.append({
+                    "header": f"@@ -{h.old_start},{h.old_count} +{h.new_start},{h.new_count} @@",
+                    "old_start": h.old_start,
+                    "old_lines": h.old_count,
+                    "new_start": h.new_start,
+                    "new_lines": h.new_count,
+                    "raw": h.lines,
+                })
                 continue
             consumed_old = consumed_new = 0
             for start in range(0, len(h.lines), max_lines):
-                part = h.lines[start : start + max_lines]
+                part = h.lines[start:start + max_lines]
                 old_start = h.old_start + consumed_old
                 new_start = h.new_start + consumed_new
                 old_count = new_count = 0
@@ -3057,16 +3358,14 @@ def create_app(
                         new_count += 1
                 consumed_old += old_count
                 consumed_new += new_count
-                chunks.append(
-                    {
-                        "header": f"@@ -{old_start},{old_count} +{new_start},{new_count} @@",
-                        "old_start": old_start,
-                        "old_lines": old_count,
-                        "new_start": new_start,
-                        "new_lines": new_count,
-                        "raw": part,
-                    }
-                )
+                chunks.append({
+                    "header": f"@@ -{old_start},{old_count} +{new_start},{new_count} @@",
+                    "old_start": old_start,
+                    "old_lines": old_count,
+                    "new_start": new_start,
+                    "new_lines": new_count,
+                    "raw": part,
+                })
         return chunks
 
     @app.get("/api/jobs/{job_id}/diff/file", dependencies=auth)
@@ -3088,11 +3387,15 @@ def create_app(
             raise HTTPException(status_code=422, detail="context must be >= 0")
         if from_hunk < 0:
             raise HTTPException(status_code=422, detail="from_hunk must be >= 0")
-        worktree, repo_dir, actual_base, actual_head, _branch_head, base_kind = _resolve_diff_range(job, base, head)
+        worktree, repo_dir, actual_base, actual_head, _branch_head, base_kind = _resolve_diff_range(
+            job, base, head
+        )
         changed_files = cr.list_changed_files(worktree, actual_base, actual_head, repo_dir=repo_dir)
         if path not in changed_files:
             raise HTTPException(status_code=404, detail="path not found in diff")
-        file_diff = cr.get_file_diff(worktree, actual_base, actual_head, path, repo_dir=repo_dir, context_lines=context)
+        file_diff = cr.get_file_diff(
+            worktree, actual_base, actual_head, path, repo_dir=repo_dir, context_lines=context
+        )
         if file_diff is None:
             raise HTTPException(status_code=404, detail="file not found in diff")
 
@@ -3151,16 +3454,14 @@ def create_app(
                     structured.append({"type": "context", "old": old_line, "new": new_line, "text": ""})
                     old_line += 1
                     new_line += 1
-            hunks_out.append(
-                {
-                    "header": chunk["header"],
-                    "old_start": chunk["old_start"],
-                    "old_lines": chunk["old_lines"],
-                    "new_start": chunk["new_start"],
-                    "new_lines": chunk["new_lines"],
-                    "lines": structured,
-                }
-            )
+            hunks_out.append({
+                "header": chunk["header"],
+                "old_start": chunk["old_start"],
+                "old_lines": chunk["old_lines"],
+                "new_start": chunk["new_start"],
+                "new_lines": chunk["new_lines"],
+                "lines": structured,
+            })
 
         return {
             "path": file_diff.path,
@@ -3193,7 +3494,9 @@ def create_app(
             raise HTTPException(status_code=422, detail="invalid line range")
         if end - start + 1 > 200:
             raise HTTPException(status_code=422, detail="range exceeds 200 lines")
-        worktree, repo_dir, actual_base, actual_head, _branch_head, base_kind = _resolve_diff_range(job, None, None)
+        worktree, repo_dir, actual_base, actual_head, _branch_head, base_kind = _resolve_diff_range(
+            job, None, None
+        )
         changed_files = cr.list_changed_files(worktree, actual_base, actual_head, repo_dir=repo_dir)
         if path not in changed_files:
             raise HTTPException(status_code=404, detail="path not found in diff")
@@ -3231,7 +3534,9 @@ def create_app(
         if job is None:
             raise HTTPException(status_code=404, detail="no such job")
         clamped = max(1, min(500, limit))
-        comments = curator.store.list_review_comments(job_id, draft=draft, verdict_ref=verdict_ref, limit=clamped)
+        comments = curator.store.list_review_comments(
+            job_id, draft=draft, verdict_ref=verdict_ref, limit=clamped
+        )
         return {"comments": [_serialize_comment(c) for c in comments]}
 
     @app.post("/api/jobs/{job_id}/comments", dependencies=auth, status_code=201)
@@ -3375,7 +3680,9 @@ def create_app(
             except Exception:
                 curator.store.release_idempotency("verdict", job_id, key)
                 raise
-            curator.store.store_idempotency_response("verdict", job_id, key, {"status_code": 200, "body": result})
+            curator.store.store_idempotency_response(
+                "verdict", job_id, key, {"status_code": 200, "body": result}
+            )
             return result
 
     def _process_verdict(job: dict[str, Any], body: VerdictRequest) -> dict[str, Any]:
@@ -3399,15 +3706,15 @@ def create_app(
         # Validate all verdict requirements BEFORE finalizing any draft.
         draft_comments = curator.store.list_review_comments(job_id, draft=True, limit=500)
         existing_unresolved = [
-            c
-            for c in curator.store.list_review_comments(job_id, draft=False, limit=500)
+            c for c in curator.store.list_review_comments(job_id, draft=False, limit=500)
             if not int(c.get("resolved") or 0)
         ]
         if body.verdict == "disapprove" and not body.body.strip():
             raise HTTPException(status_code=422, detail="disapprove requires a reason (body)")
         if body.verdict == "send_back":
             has_comment = bool(draft_comments) or any(
-                (c.get("body") or "").strip() or (c.get("suggestion") or "").strip() for c in existing_unresolved
+                (c.get("body") or "").strip() or (c.get("suggestion") or "").strip()
+                for c in existing_unresolved
             )
             if not body.body.strip() and not has_comment:
                 raise HTTPException(
@@ -3443,6 +3750,8 @@ def create_app(
 
         if body.verdict == "approve":
             review = curator.record_review(job_id, "accepted", body.body)
+            if landing.repositories() and current_head:
+                lander.approve(job_id, current_head)
             curator.store.execute(
                 "UPDATE jobs SET state=?, updated_at=? WHERE id=?",
                 ("done", utc_now_iso(), job_id),
@@ -3458,8 +3767,7 @@ def create_app(
         else:
             # send_back: reviews row first, then reuse the queue_fixup closure.
             unresolved = [
-                c
-                for c in curator.store.list_review_comments(job_id, draft=False, limit=500)
+                c for c in curator.store.list_review_comments(job_id, draft=False, limit=500)
                 if not int(c.get("resolved") or 0)
             ]
             original_brief = _job_brief(job)
@@ -3475,7 +3783,9 @@ def create_app(
             for c in unresolved:
                 file_path = c.get("file_path") or ""
                 line_no = int(c.get("line") or c.get("start_line") or 0)
-                code_line = _comment_code_line(worktree, repo_dir, base_sha, actual_head, c)
+                code_line = _comment_code_line(
+                    worktree, repo_dir, base_sha, actual_head, c
+                )
                 detail_parts = []
                 if line_no:
                     detail_parts.append(f"line {line_no}")
@@ -3486,13 +3796,11 @@ def create_app(
                     detail = f"{detail} ({'; '.join(detail_parts)})"
                 if c.get("suggestion"):
                     detail += f" Suggestion: {c.get('suggestion')}"
-                issues.append(
-                    {
-                        "severity": c.get("severity") or "medium",
-                        "file": file_path or "(general)",
-                        "detail": detail,
-                    }
-                )
+                issues.append({
+                    "severity": c.get("severity") or "medium",
+                    "file": file_path or "(general)",
+                    "detail": detail,
+                })
             verdict_payload = {
                 "verdict": "send_back",
                 "summary": body.body,
@@ -3638,53 +3946,43 @@ def create_app(
             try:
                 compile(content, path, "exec")
             except SyntaxError as exc:
-                warnings.append(
-                    {
-                        "path": path,
-                        "line": exc.lineno or 1,
-                        "text": f"Python syntax error: {exc.msg}",
-                    }
-                )
+                warnings.append({
+                    "path": path,
+                    "line": exc.lineno or 1,
+                    "text": f"Python syntax error: {exc.msg}",
+                })
         elif path.endswith(".json"):
             try:
                 json.loads(content)
             except json.JSONDecodeError as exc:
-                warnings.append(
-                    {
-                        "path": path,
-                        "line": exc.lineno or 1,
-                        "text": f"JSON syntax error: {exc.msg}",
-                    }
-                )
+                warnings.append({
+                    "path": path,
+                    "line": exc.lineno or 1,
+                    "text": f"JSON syntax error: {exc.msg}",
+                })
         seen_conflict_start = False
         for idx, line in enumerate(content.splitlines(), start=1):
             if line.startswith("<<<<<<<"):
                 seen_conflict_start = True
-                warnings.append(
-                    {
+                warnings.append({
+                    "path": path,
+                    "line": idx,
+                    "text": f"Conflict marker: {line[:120]}",
+                })
+            elif line.startswith("======="):
+                if seen_conflict_start:
+                    warnings.append({
                         "path": path,
                         "line": idx,
                         "text": f"Conflict marker: {line[:120]}",
-                    }
-                )
-            elif line.startswith("======="):
-                if seen_conflict_start:
-                    warnings.append(
-                        {
-                            "path": path,
-                            "line": idx,
-                            "text": f"Conflict marker: {line[:120]}",
-                        }
-                    )
+                    })
             elif line.startswith(">>>>>>>"):
                 if seen_conflict_start:
-                    warnings.append(
-                        {
-                            "path": path,
-                            "line": idx,
-                            "text": f"Conflict marker: {line[:120]}",
-                        }
-                    )
+                    warnings.append({
+                        "path": path,
+                        "line": idx,
+                        "text": f"Conflict marker: {line[:120]}",
+                    })
                 seen_conflict_start = False
         return warnings
 
@@ -3755,7 +4053,9 @@ def create_app(
                 if stored is not None:
                     return JSONResponse(status_code=stored.get("status_code", 201), content=stored.get("body", {}))
                 return _error_response(409, "running", "an idempotent edit request is in progress")
-            lease = curator.leases.acquire_worktree(worktree, f"review-edit:{job_id}:{uuid.uuid4().hex[:12]}")
+            lease = curator.leases.acquire_worktree(
+                worktree, f"review-edit:{job_id}:{uuid.uuid4().hex[:12]}"
+            )
             if lease is None:
                 curator.store.release_idempotency("edits", job_id, key)
                 return _error_response(409, "running", "job worktree is busy")
@@ -3771,7 +4071,9 @@ def create_app(
                 except Exception:
                     curator.store.release_idempotency("edits", job_id, key)
                     raise
-                curator.store.store_idempotency_response("edits", job_id, key, {"status_code": 201, "body": response})
+                curator.store.store_idempotency_response(
+                    "edits", job_id, key, {"status_code": 201, "body": response}
+                )
                 return JSONResponse(status_code=201, content=response)
             finally:
                 curator.leases.release(lease)
@@ -3831,16 +4133,14 @@ def create_app(
                 if rc_ign == 0:
                     raise HTTPException(status_code=422, detail="file is gitignored")
 
-            validated.append(
-                {
-                    "path": path,
-                    "new_path": new_path,
-                    "content": edit.content,
-                    "blob_sha": edit.blob_sha,
-                    "tracked": tracked,
-                    "actual_blob": actual_blob,
-                }
-            )
+            validated.append({
+                "path": path,
+                "new_path": new_path,
+                "content": edit.content,
+                "blob_sha": edit.blob_sha,
+                "tracked": tracked,
+                "actual_blob": actual_blob,
+            })
             paths_to_stage.append(path)
             snapshot_paths.append(path)
             if new_path:
@@ -3894,7 +4194,9 @@ def create_app(
                     adapted = _adapt_line_endings(content, existing_bytes)
                     target.write_bytes(adapted.encode("utf-8"))
 
-            add_rc, add_out, add_err = cr.run_git_status(worktree, "add", "-A", "--", *paths_to_stage)
+            add_rc, add_out, add_err = cr.run_git_status(
+                worktree, "add", "-A", "--", *paths_to_stage
+            )
             if add_rc != 0:
                 raise HTTPException(status_code=500, detail=f"git add failed: {add_err or add_out}")
             env = os.environ.copy()
@@ -4031,7 +4333,9 @@ def create_app(
         limit: int = 200,
     ) -> dict[str, Any]:
         clamped = max(1, min(500, limit))
-        rows = curator.store.list_subscriptions(status=status, session_id=session_id, job_id=job_id, limit=clamped)
+        rows = curator.store.list_subscriptions(
+            status=status, session_id=session_id, job_id=job_id, limit=clamped
+        )
         return {"count": len(rows), "subscriptions": rows}
 
     @app.get("/api/subscriptions/{subscription_id}", dependencies=auth)
@@ -4047,7 +4351,9 @@ def create_app(
         body = await optional_json_body(request)
         unknown = sorted(set(body) - {"status"})
         if unknown:
-            raise HTTPException(status_code=422, detail=f"unknown subscription fields: {', '.join(unknown)}")
+            raise HTTPException(
+                status_code=422, detail=f"unknown subscription fields: {', '.join(unknown)}"
+            )
         status = _str_field(body, "status", required=True)
         if status not in ("active", "paused"):
             raise HTTPException(status_code=422, detail="status must be active or paused")
@@ -4102,10 +4408,14 @@ def create_app(
         target = resolve_chat_or_404(session_id, harness)
         client = curator.harness_for(target.harness)
         if client is None:
-            raise HTTPException(status_code=503, detail=f"no harness client registered for {target.harness!r}")
+            raise HTTPException(
+                status_code=503, detail=f"no harness client registered for {target.harness!r}"
+            )
         read = getattr(client, "recent_messages", None)
         if not callable(read):
-            raise HTTPException(status_code=501, detail=f"harness {target.harness!r} cannot read session messages")
+            raise HTTPException(
+                status_code=501, detail=f"harness {target.harness!r} cannot read session messages"
+            )
         clamped = max(1, min(CHAT_MESSAGES_LIMIT_MAX, limit))
         try:
             rows = read(target.session_id, cwd=target.cwd, limit=clamped)
@@ -4113,7 +4423,9 @@ def create_app(
             # A harness the operator can still reach usually degrades to an
             # empty list inside the client; this is the hard-failure path.
             log.warning("chat history read for %s failed: %s", target.session_id, str(exc)[:200])
-            raise HTTPException(status_code=502, detail="harness is not reachable; try again shortly") from exc
+            raise HTTPException(
+                status_code=502, detail="harness is not reachable; try again shortly"
+            ) from exc
         messages = sanitize_messages(rows if isinstance(rows, list) else [])
         return {
             "session_id": target.session_id,
@@ -4123,17 +4435,121 @@ def create_app(
             "messages": messages,
         }
 
+    # ---------------------------------------------------------------
+    # Harness registry and session API endpoints
+    # ---------------------------------------------------------------
+
+    @app.get("/api/harnesses", dependencies=auth)
+    def harness_registry() -> dict[str, Any]:
+        """Return the full harness registry state.
+
+        Each harness entry contains: display name, truthful install status,
+        version, sign-in status, capability flags, pricing tier, and an
+        ``allowed`` flag. Subscription harnesses are always reported truthfully
+        but ``allowed`` is false unless named in CURATOR_SUBSCRIPTION_HARNESSES;
+        job submission rejects a disallowed harness with 422.
+        """
+        return curator.harness_registry()
+
+    @app.get("/api/harness-sessions", dependencies=auth)
+    def harness_sessions(
+        harness: str = Query(...),
+        cwd: str | None = Query(default=None),
+        limit: int = Query(default=50),
+        after: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """List sessions for a given harness.
+
+        ``harness`` must be one of the registered harness names.
+        Sessions are limited to worktree roots (``CURATOR_WORKTREE_ROOTS``)
+        plus any operator opt-in folders in ``CURATOR_HISTORY_FOLDERS``.
+        Results are paged with ``after`` cursor (session id).
+        Session text is redacted for chat safety.
+        Returns session summaries and a total count.
+        """
+        if harness not in HARNESS_NAMES:
+            raise HTTPException(status_code=422, detail=f"harness must be one of: {', '.join(HARNESS_NAMES)}")
+        roots = history_roots()
+        result = curator.harness_sessions(harness, cwd=cwd)
+        sessions = result.get("sessions", [])
+        # Filter to the roots a harness session may live in
+        filtered: list[dict[str, Any]] = []
+        for s in sessions:
+            sw = s.get("directory") or s.get("worktree") or ""
+            if harness in IMPORTED_HARNESSES or (sw and _inside(Path(sw), roots)):
+                # Redact sensitive text
+                s = {k: (_redact_line(v) if isinstance(v, str) else v) for k, v in s.items()}
+                filtered.append(s)
+        total = len(filtered)
+        # Simple paging: return all if limit not set, otherwise slice.
+        # The cursor is exclusive: the page after "s2" starts at the session
+        # following it, never at the cursor itself.
+        if limit > 0:
+            start_idx = 0
+            if after:
+                idx = next((i for i, s in enumerate(filtered) if s.get("id") == after), None)
+                start_idx = 0 if idx is None else idx + 1
+            filtered = filtered[start_idx:start_idx + limit]
+        return {
+            "harness": harness,
+            "sessions": filtered,
+            "count": total,
+        }
+
+    def _redact_value(value: Any) -> Any:
+        if isinstance(value, str):
+            return _redact_line(value)
+        if isinstance(value, list):
+            return [_redact_value(v) for v in value]
+        if isinstance(value, dict):
+            return {k: _redact_value(v) for k, v in value.items()}
+        return value
+
+    @app.get("/api/harness-sessions/{harness}/{session_id}/messages", dependencies=auth)
+    def harness_session_messages(
+        harness: str,
+        session_id: str,
+        limit: int = Query(default=40),
+        cwd: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """Read messages from a harness session.
+
+        Returns the newest messages (up to ``limit``) in the shape that
+        ``session_notes.message_text`` already understands, sanitised for
+        chat. Unknown records are skipped; big files are read in parts.
+
+        The ``cwd`` parameter is informational: the harness client resolves
+        a stable runtime directory at send time. Only sessions whose working
+        directory is inside a worktree root or an operator opt-in folder in
+        ``CURATOR_HISTORY_FOLDERS`` are accessible.
+        """
+        roots = history_roots()
+        # Resolve the session by id without listing all sessions.
+        session = find_harness_session(harness, session_id, cwd=cwd)
+        session_dir = ""
+        if session is not None:
+            session_dir = session.directory or ""
+        if session is None:
+            # Fall back to job lookup for backwards compatibility
+            job = curator.job(session_id)  # type: ignore[attr-defined]
+            if job is None or not _inside(Path(job.get("worktree", "")), roots):
+                raise HTTPException(status_code=404, detail="session not found or access denied")
+            session_dir = str(job.get("worktree") or "")
+        # Check access against the session's own working directory.
+        # An imported session was chosen by a person, and its folder is a path on another machine or outside the container.
+        if harness not in IMPORTED_HARNESSES and (not session_dir or not _inside(Path(session_dir), roots)):
+            raise HTTPException(status_code=403, detail="session outside allowed worktree roots")
+        result = curator.harness_session_messages(harness, session_id, cwd=cwd, limit=limit)
+        # Redact any sensitive text in returned messages (recursive).
+        messages = result.get("messages", [])
+        redacted = [_redact_value(m) for m in messages]
+        return {"harness": harness, "session_id": session_id, "messages": redacted, "note": result.get("note", "")}
+
     # Fields a chat message may set. ``harness`` disambiguates a session id
     # that matches several harnesses; it is a selector, not a reminder field.
     CHAT_MESSAGE_FIELDS = {
-        "text",
-        "delivery",
-        "resume",
-        "description",
-        "idempotency_key",
-        "created_by",
-        "requested_by",
-        "harness",
+        "text", "delivery", "resume", "description", "idempotency_key",
+        "created_by", "requested_by", "harness",
     }
 
     @app.post("/api/chat/sessions/{session_id}/messages", dependencies=auth, status_code=201)
@@ -4149,7 +4565,9 @@ def create_app(
         body = await optional_json_body(request)
         unknown = sorted(set(body) - CHAT_MESSAGE_FIELDS)
         if unknown:
-            raise HTTPException(status_code=422, detail=f"unknown chat message fields: {', '.join(unknown)}")
+            raise HTTPException(
+                status_code=422, detail=f"unknown chat message fields: {', '.join(unknown)}"
+            )
         harness_hint = _str_field(body, "harness") or None
         if harness_hint is not None and harness_hint not in REMINDER_HARNESSES:
             raise HTTPException(
@@ -4159,12 +4577,19 @@ def create_app(
         target = resolve_chat_or_404(session_id, harness_hint)
         text = _str_field(body, "text", required=True)
         if len(text) > CHAT_MAX_MESSAGE_CHARS:
-            raise HTTPException(status_code=422, detail=f"text is bounded to {CHAT_MAX_MESSAGE_CHARS} characters")
+            raise HTTPException(
+                status_code=422, detail=f"text is bounded to {CHAT_MAX_MESSAGE_CHARS} characters"
+            )
         delivery = _str_field(body, "delivery", default="queue") or "queue"
         if delivery not in REMINDER_DELIVERIES:
-            raise HTTPException(status_code=422, detail=f"delivery must be one of: {', '.join(REMINDER_DELIVERIES)}")
+            raise HTTPException(
+                status_code=422, detail=f"delivery must be one of: {', '.join(REMINDER_DELIVERIES)}"
+            )
         resume = _bool_field(body, "resume", True)
-        description = _str_field(body, "description", default="Curator chat message") or "Curator chat message"
+        description = (
+            _str_field(body, "description", default="Curator chat message")
+            or "Curator chat message"
+        )
         if len(description) > CHAT_MAX_DESCRIPTION_CHARS:
             raise HTTPException(
                 status_code=422,
@@ -4244,7 +4669,9 @@ def create_app(
                 "note": "this session is not bound to a job",
             }
         clamped = None if limit is None else max(1, min(500, limit))
-        window = curator.store.event_window(target.job_id, max(0, after), limit=clamped, hide_heartbeats=True)
+        window = curator.store.event_window(
+            target.job_id, max(0, after), limit=clamped, hide_heartbeats=True
+        )
         return {
             "session_id": target.session_id,
             "harness": target.harness,
@@ -4451,55 +4878,39 @@ def create_app(
         def writerow(cells: list[Any]) -> None:
             writer.writerow([escape_cell(cell) for cell in cells])
 
-        writerow(
-            [
-                "group",
-                "paid_usd",
-                "would_have_cost_usd",
-                "tokens_input",
-                "tokens_output",
-                "tokens_reasoning",
-                "tokens_cache_read",
-                "tokens_cache_write",
-                "tokens_total",
-                "attempts",
-                "jobs",
-            ]
-        )
+        writerow(["group", "paid_usd", "would_have_cost_usd", "tokens_input", "tokens_output",
+                  "tokens_reasoning", "tokens_cache_read", "tokens_cache_write", "tokens_total",
+                  "attempts", "jobs"])
 
         overall = data["overall"]
-        writerow(
-            [
-                "overall",
-                overall["paid_usd"],
-                overall["would_have_cost_usd"],
-                overall["tokens"]["input"],
-                overall["tokens"]["output"],
-                overall["tokens"]["reasoning"],
-                overall["tokens"]["cache_read"],
-                overall["tokens"]["cache_write"],
-                overall["tokens"]["total"],
-                overall["attempts"],
-                overall["jobs"],
-            ]
-        )
+        writerow([
+            "overall",
+            overall["paid_usd"],
+            overall["would_have_cost_usd"],
+            overall["tokens"]["input"],
+            overall["tokens"]["output"],
+            overall["tokens"]["reasoning"],
+            overall["tokens"]["cache_read"],
+            overall["tokens"]["cache_write"],
+            overall["tokens"]["total"],
+            overall["attempts"],
+            overall["jobs"],
+        ])
 
         for row in data["rows"]:
-            writerow(
-                [
-                    row["group"],
-                    row["paid_usd"],
-                    row["would_have_cost_usd"],
-                    row["tokens"]["input"],
-                    row["tokens"]["output"],
-                    row["tokens"]["reasoning"],
-                    row["tokens"]["cache_read"],
-                    row["tokens"]["cache_write"],
-                    row["tokens"]["total"],
-                    row["attempts"],
-                    row["jobs"],
-                ]
-            )
+            writerow([
+                row["group"],
+                row["paid_usd"],
+                row["would_have_cost_usd"],
+                row["tokens"]["input"],
+                row["tokens"]["output"],
+                row["tokens"]["reasoning"],
+                row["tokens"]["cache_read"],
+                row["tokens"]["cache_write"],
+                row["tokens"]["total"],
+                row["attempts"],
+                row["jobs"],
+            ])
 
         return Response(
             content=output.getvalue(),
@@ -4511,6 +4922,12 @@ def create_app(
     async def missing(_request: Request, exc: KeyError) -> JSONResponse:
         return JSONResponse(status_code=404, content={"detail": f"not found: {exc}"})
 
+    @app.exception_handler(RejectionReasonRequired)
+    async def rejection_needs_reason(_request: Request, exc: RejectionReasonRequired) -> JSONResponse:
+        # A rejection without a reason is refused where it was given, with the
+        # plain words the caller needs to fill it in.
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+
     return app
 
 
@@ -4518,12 +4935,12 @@ def _log_memory_and_exit(signum: int | None = None, frame: Any | None = None) ->
     """Log memory usage and exit code on shutdown."""
     import resource
     import sys
-
     try:
         usage = resource.getrusage(resource.RUSAGE_SELF)
         # maxrss is in KB on Linux
         max_rss_kb = usage.ru_maxrss
-        log.info("curator server shutdown: max_rss=%d KB (%.1f MB), signum=%s", max_rss_kb, max_rss_kb / 1024.0, signum)
+        log.info("curator server shutdown: max_rss=%d KB (%.1f MB), signum=%s",
+                 max_rss_kb, max_rss_kb / 1024.0, signum)
     except Exception:
         log.exception("failed to log memory usage on shutdown")
     if signum is not None:

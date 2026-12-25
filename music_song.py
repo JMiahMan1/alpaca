@@ -8,8 +8,8 @@ audio-prompt mode) so key, tempo and instruments carry over. A chorus is
 written once and repeated, which is what makes it a chorus; verses are new
 each time. Sections are joined with a short equal-power crossfade.
 
-Everything here is pure (numpy only) so it is tested without a GPU; the
-generation itself is passed in as a callable.
+Everything here is numpy (and ffmpeg's loudness meter), so it is tested without
+a GPU; the generation itself is passed in as a callable.
 """
 
 from __future__ import annotations
@@ -170,3 +170,61 @@ def render_song(
     if on_progress:
         on_progress(done, plan.to_generate, "mixing")
     return crossfade_concat(audio, sample_rate)
+
+
+#: The level streaming services play at. An orchestra came out twice as loud as a folk song (Dec 2026).
+TARGET_LUFS = -14.0
+PEAK_LIMIT = 0.84  # 1.5 dB of headroom: what a player makes of a full file clips
+#: Quieter than this is silence; a piece that ended early is not followed by seconds of it.
+SILENCE = 10 ** (-45.0 / 20)
+TAIL_S = 0.8
+
+
+def without_empty_end(samples, sample_rate: int):
+    """The piece without the silence after it (``TAIL_S`` of it stays, faded out)."""
+    import numpy as np
+
+    level = np.abs(samples).max(axis=1) if samples.ndim > 1 else np.abs(samples)
+    heard = np.flatnonzero(level > SILENCE)
+    if not len(heard):
+        return samples
+    end = int(heard[-1]) + 1 + int(TAIL_S * sample_rate)
+    if end >= len(samples):
+        return samples
+    out = np.array(samples[:end])
+    fade = np.linspace(1.0, 0.0, int(TAIL_S * sample_rate), dtype=np.float32)
+    out[-len(fade):] *= fade[:, None] if out.ndim > 1 else fade
+    return out
+
+
+def loudness(samples, sample_rate: int) -> float | None:
+    """Integrated loudness in LUFS (EBU R128, by ffmpeg); None when there is nothing to measure."""
+    import re
+    import subprocess
+
+    import numpy as np
+
+    channels = samples.shape[1] if samples.ndim > 1 else 1
+    try:
+        told = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", "-f", "f32le", "-ar", str(sample_rate), "-ac", str(channels),
+             "-i", "-", "-af", "ebur128", "-f", "null", "-"],
+            input=np.asarray(samples, dtype=np.float32).tobytes(), capture_output=True, timeout=120, check=True,
+        ).stderr.decode(errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = re.findall(r"I:\s+(-?[\d.]+) LUFS", told)
+    value = float(found[-1]) if found else None
+    return value if value is not None and value > -60 else None
+
+
+def evenly_loud(samples, sample_rate: int):
+    """The piece at ``TARGET_LUFS``, or as near as its peaks allow. Only the volume changes, never the sound."""
+    import numpy as np
+
+    now = loudness(samples, sample_rate)
+    if now is None:
+        return samples
+    gain = 10 ** ((TARGET_LUFS - now) / 20)
+    peak = float(np.max(np.abs(samples)))
+    return samples * np.float32(min(gain, PEAK_LIMIT / max(peak, 1e-6)))

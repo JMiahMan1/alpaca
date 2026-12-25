@@ -122,6 +122,29 @@ def test_job_cancel_and_review_are_relayed_with_their_body(client, monkeypatch):
     assert post.call_args.kwargs["json"] == {"verdict": "keep"}
 
 
+def test_continue_is_relayed_with_its_body(client, monkeypatch):
+    monkeypatch.setattr(web_app, "CURATOR_URL", "http://curator.test:11436")
+    monkeypatch.setattr(web_app, "CURATOR_TOKEN", "")
+    with patch("web.app.httpx.post", return_value=_Resp(body={"job_id": "job_43", "existing": False})) as post:
+        res = client.post("/api/curator/jobs/job_42/continue", json={})
+    assert res.status_code == 200
+    assert res.get_json() == {"job_id": "job_43", "existing": False}
+    assert post.call_args.args[0] == "http://curator.test:11436/api/jobs/job_42/continue"
+    assert post.call_args.kwargs["json"] == {}
+    # No body at all: the endpoint accepts it, so the relay forwards the empty object.
+    with patch("web.app.httpx.post", return_value=_Resp(body={"job_id": "job_43", "existing": True})) as post:
+        res = client.post("/api/curator/jobs/job_42/continue")
+    assert res.status_code == 200
+    assert post.call_args.kwargs["json"] == {}
+
+
+def test_continue_refuses_path_traversal(client):
+    with patch("web.app.httpx.post") as post:
+        assert client.post("/api/curator/jobs/../x/continue").status_code == 404
+        assert client.post("/api/curator/jobs/job_42/continue/extra").status_code == 404
+    post.assert_not_called()
+
+
 def test_ai_review_is_relayed_with_90s_timeout(client, monkeypatch):
     monkeypatch.setattr(web_app, "CURATOR_URL", "http://curator.test:11436")
     monkeypatch.setattr(web_app, "CURATOR_TOKEN", "")

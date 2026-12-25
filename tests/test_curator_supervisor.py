@@ -506,23 +506,28 @@ def test_dirty_tree_and_max_context_block_done(store, worktree, harness, tmp_pat
     assert any("context limit" in reason for reason in reasons)
 
 
-def test_verify_completion_rejects_a_reported_commit_that_is_not_head(store, worktree, harness, tmp_path, monkeypatch):
+def test_a_reported_commit_must_be_one_of_the_job(store, worktree, harness, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     clock = Clock()
     supervisor = make_supervisor(store, harness, lambda *a, **k: FakeHandle(exit_after=1), clock)
     job_id = create_job(supervisor, worktree, write_brief(tmp_path))
     job = supervisor.job(job_id) or {}
     job["base_sha"] = git_head(worktree)
-    other = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
-    head = git_head(worktree)
-    report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=other)
+    reported = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+    # Curator commits on top when it restarts; the report then names the commit before it.
     Path(worktree, "more.py").write_text("x = 1\n", encoding="utf-8")
-    supervisor.git(worktree).commit("second", "Curator")
-    assert git_head(worktree) != other
-    assert head == other  # the reported commit was HEAD once, but is not now
-    verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
-    assert not verified
-    assert any("is not HEAD" in reason for reason in reasons)
+    supervisor.git(worktree).commit("WIP: maintenance interrupt", "Curator")
+    assert git_head(worktree) != reported
+    report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=reported)
+    _verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
+    assert not any("is not HEAD" in reason for reason in reasons)
+
+    # A commit that is not the job's own still stops it.
+    for foreign in (str(job["base_sha"]), "0" * 40):
+        report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=foreign)
+        verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
+        assert not verified
+        assert any("is not HEAD" in reason for reason in reasons)
 
 
 # ------------------------------------------------------------- diff detectors
@@ -621,7 +626,7 @@ def test_commit_a_correct_edit_refuses_weak_model_artifacts(store, worktree, har
 
 
 # --------------------------------------------------------------- worktree gate
-def test_a_second_writer_in_the_worktree_rejects_the_job(store, worktree, tmp_path, monkeypatch):
+def test_a_second_writer_in_the_worktree_makes_the_job_wait(store, worktree, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     clock = Clock()
     harness = StubbornHarness(worktree=worktree)
@@ -633,11 +638,15 @@ def test_a_second_writer_in_the_worktree_rejects_the_job(store, worktree, tmp_pa
 
     result = supervisor.run(job_id, selection(local_route_row(MODEL)))
 
-    assert result["status"] == "failed"
-    assert result["reason"] == "a writer is still active in the worktree after 30s wait"
+    assert result["status"] == "requeued" and result["retry_after_s"] > 0
+    assert result["reason"] == "a writer is still active in the worktree after 300s wait"
     assert harness.interrupted == ["ses_duplicate"]
-    assert supervisor.lines[-1].startswith("FAILED")
+    assert supervisor.job(job_id)["state"] == "queued"
     assert store.fetchone("SELECT * FROM attempts WHERE job_id=?", (job_id,)) is None
+    # The next run looks again, and goes on once the other writer has ended.
+    harness.sessions.clear()
+    assert supervisor.run(job_id, selection(local_route_row(MODEL))).get("reason") != result["reason"]
+    assert store.fetchone("SELECT * FROM attempts WHERE job_id=?", (job_id,)) is not None
 
 
 class TouchingHarness(FakeHarness):
@@ -1703,6 +1712,15 @@ def test_a_script_file_whose_braces_no_longer_balance_is_flagged():
     assert files_half_copied({"gone.ts": (old, None)}) == []
 
 
+def test_an_apostrophe_in_a_comment_is_no_open_string():
+    """Two balanced files stopped a finished job for a person (Dec 2026)."""
+    new = """/** The sender's display name (for 'them' messages in groups). */
+export const name = (user: { name: string }) => user.name
+"""
+    assert files_half_copied({"a.tsx": (None, new)}) == []
+    assert files_half_copied({"a.tsx": (None, new.partition("name: string")[0])}) == ["a.tsx"]
+
+
 def test_git_gives_each_changed_file_before_and_after(worktree):
     base = git_head(worktree)
     commit_file(worktree, "fix.py", "print('fixed')\n", "add fix")
@@ -2539,3 +2557,14 @@ def test_default_max_runtime_s_halts_runaway_attempt(store, worktree, harness, t
         if e["type"] == "JOB_WATCHDOG" and e["payload"]["action"] == "runtime_cap"
     )
     assert MAX_RUNTIME_S * 3 <= cap["payload"]["run_s"] < MAX_RUNTIME_S * 3 + 300
+
+
+def test_a_regular_expression_is_not_a_comment_that_hides_brackets():
+    # The Dec 2026 false alarm: a finished job waited for a person because of this correct line.
+    line = "if (/\\/api\\/telemetry\\//.test(p)) return fulfil({ json: { jobs: [] } });\n"
+    assert files_half_copied({"a.spec.ts": ("", line)}) == []
+    assert files_half_copied({"a.spec.ts": ("", "const x = p.replace(/[/(]+/g, '');\nconst y = (a / b) / (c);\n")}) == []
+    # A block that really is cut off is still found, and the file is named.
+    cut = {"a.ts": ("", "if (/x\\//.test(p)) {\n  run();\n")}
+    assert files_half_copied(cut) == ["a.ts"]
+    assert detect_weak_model_artifacts("", files=cut) == ["half_copied_block_unbalanced_brackets: a.ts"]

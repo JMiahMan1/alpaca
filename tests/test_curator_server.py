@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from curator.api import CuratorAPI
 from curator.catalog import Catalog, RefreshReport
 from curator.server import JobQueue, create_app
-from curator.store import Store, utc_now_iso
+from curator.store import Store, epoch_to_iso, utc_now_iso
 from tests.curator_fakes import FakeHarness, init_worktree, local_route_row, seed_probe_ok, seed_route
 
 LOCAL = "qwen3-30b--q4_k_m"
@@ -166,6 +166,25 @@ def test_missing_jobs_are_404(client):
     assert client.get("/api/jobs/job_missing/events").status_code == 404
 
 
+def test_jobs_endpoints_expose_turned_back(client, api, tmp_path):
+    """GET /api/jobs and GET /api/jobs/{id} carry the worktree turned-back count."""
+    brief = tmp_path / "brief.md"
+    brief.write_text("fix it\n", encoding="utf-8")
+    job_id = api.supervisor.create_job(worktree=str(tmp_path), brief_path=str(brief))
+    row = api.store.fetchone("SELECT created_at FROM jobs WHERE id=?", (job_id,))
+    for i in range(4):
+        api.store.execute(
+            "INSERT INTO reviews (job_id, round, decision, created_at) VALUES (?, ?, ?, ?)",
+            (job_id, i + 1, "ai_issues_found", row["created_at"]),
+        )
+
+    listed = client.get("/api/jobs").json()["jobs"][0]
+    assert listed["id"] == job_id
+    assert listed["turned_back"] == 4, listed
+    single = client.get(f"/api/jobs/{job_id}").json()
+    assert single["turned_back"] == 4, single
+
+
 def test_a_configured_token_guards_everything_but_health(api, monkeypatch):
     monkeypatch.setenv("CURATOR_TOKEN", "s3cret")
     client = TestClient(create_app(api))
@@ -248,7 +267,10 @@ def test_a_brief_is_queued_and_run_on_free_models_only(api, tmp_path, worktree, 
     assert request.worktree == str(worktree.resolve())
     assert request.requested_by == "http"
     assert Path(request.brief_path).is_absolute()  # the agent runs in the worktree
-    assert Path(request.brief_path).read_text(encoding="utf-8") == "# Test job\n\nFix the tests."
+    brief_text = Path(request.brief_path).read_text(encoding="utf-8")
+    assert brief_text.startswith("# Test job\n\nFix the tests.")
+    assert "You may write only inside this job's worktree folder." in brief_text
+    assert ".venv or node_modules" in brief_text
     assert client.get(f"/api/jobs/{job_id}").json()["worktree"] == str(worktree.resolve())
 
 
@@ -2299,3 +2321,43 @@ def test_a_restart_closes_the_attempts_whose_process_died(api, store, tmp_path, 
     rows = store.fetchall("SELECT ended_at, result_class FROM attempts WHERE job_id=? ORDER BY attempt_number", (job_id,))
     assert [row["ended_at"][11:16] for row in rows] == ["10:40", "12:05"]
     assert {row["result_class"] for row in rows} == {"maintenance_stop"}
+
+
+def test_a_start_frees_the_reviews_of_the_run_before_it(store, tmp_path):
+    """Two finished jobs waited up to an hour for a reviewer that died with the restart (Dec 2026)."""
+    now = "2026-12-24T10:00:00+00:00"
+    store.execute("INSERT INTO jobs (id, state, created_at, updated_at) VALUES ('j','awaiting_review',?,?)", (now, now))
+    assert store.acquire_review_lock("j", "review:of-the-old-process")
+    api = CuratorAPI(store, harness=FakeHarness())
+    with TestClient(create_app(api, brief_dir=tmp_path / "briefs")):
+        assert store.is_review_locked("j") == (False, None)
+
+
+def test_a_slow_review_holds_up_no_other(api, tmp_path, monkeypatch):
+    """Five finished jobs waited behind one reviewer that took a quarter of an hour."""
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    monkeypatch.setenv("CURATOR_AUTO_AI_REVIEW", "1")
+    release, asked = threading.Event(), []
+
+    def slow(job_id, **_options):
+        asked.append(job_id)
+        release.wait(20)
+        return {"status": "reviewer_failed"}
+
+    monkeypatch.setattr(api, "ai_review_job", slow)
+    app = create_app(api, brief_dir=tmp_path / "briefs")
+    old = epoch_to_iso(time.time() - 3600)
+    for name in ("job_one", "job_two"):
+        folder = tmp_path / name
+        folder.mkdir()
+        api.store.execute(
+            "INSERT INTO jobs (id, state, worktree, privacy, brief_path, created_at, updated_at)"
+            " VALUES (?, 'awaiting_review', ?, 'dev', '', ?, ?)", (name, str(folder), old, old))
+        api.store.append_event(name, "ATTEMPT_STARTED", {})
+    try:
+        app.state.self_recovery_once()
+        app.state.self_recovery_once()
+        assert wait_for(lambda: sorted(asked) == ["job_one", "job_two"])
+        assert app.state.self_recovery_once()["reviews"] == [], "nothing is reviewed twice"
+    finally:
+        release.set()

@@ -402,6 +402,22 @@ def test_local_discovery_uses_per_model_context_from_models(tmp_path):
     store.close()
 
 
+def test_a_picture_model_is_no_route_for_text_work():
+    models = [
+        {"id": "coder", "alpaca": {"capabilities": ["completion"]}},
+        {"id": "says-nothing"},
+        {"id": "painter", "alpaca": {"type": "image", "capabilities": ["image_generation"]}},
+    ]
+
+    def http_get(url, timeout=0.0, **_kw):
+        if url.endswith("/v1/models"):
+            return FakeHttpResponse(200, json.dumps({"data": models}), {})
+        return FakeHttpResponse(0, "", {})
+
+    routes, _report = discover_local(http_get)
+    assert [r.native_id for r in routes] == ["alpaca-local/coder", "alpaca-local/says-nothing"]
+
+
 def test_local_discovery_falls_back_to_props_global_ctx_when_models_missing(tmp_path):
     store = Store(tmp_path / "curator.db")
 

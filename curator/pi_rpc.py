@@ -132,7 +132,8 @@ class PiRpcSession:
     log_path: str | None = None
     session_id: str | None = None
     session_file: str | None = None
-    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    # Taken again by its holder: the message about an ended process reads the kept error output under it.
+    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
     _pending: dict[str, _Pending] = field(default_factory=dict, repr=False)
     _stop: threading.Event = field(default_factory=threading.Event, repr=False)
     _stdout_thread: threading.Thread | None = field(default=None, repr=False)

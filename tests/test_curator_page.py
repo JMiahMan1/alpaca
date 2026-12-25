@@ -163,6 +163,25 @@ assert.ok(out.recent.every(j => !['requested','queued','running','cancelling'].i
     )
 
 
+def test_turned_back_badge():
+    run_node(
+        """
+const badge = c.turnedBackBadge({turned_back: 4});
+assert.ok(badge.includes('turned back 4 times'), badge);
+assert.ok(badge.includes('curator-bad'), badge);
+assert.equal(c.turnedBackBadge({turned_back: 0}), '');
+assert.equal(c.turnedBackBadge({}), '');
+assert.equal(c.turnedBackBadge(null), '');
+const recent = c.renderRecentItem({id: 'j1', state: 'awaiting_review', turned_back: 4, worktree: '/wt'});
+assert.match(recent, /turned back 4 times/);
+const now = c.renderNowItem({id: 'j1', state: 'running', turned_back: 2, worktree: '/wt'});
+assert.match(now, /turned back 2 times/);
+const none = c.renderRecentItem({id: 'j1', state: 'awaiting_review', turned_back: 0, worktree: '/wt'});
+assert.ok(!none.includes('turned back'), none);
+"""
+    )
+
+
 def test_next_poll_delay():
     run_node(
         """
@@ -830,5 +849,81 @@ assert.match(paid, /1 free \\/ 1 paid/);
 const freeOnly = c.pricingBadge({free_providers: [{provider_id: 'opencode'}], paid_providers: [], cheapest_paid: null});
 assert.match(freeOnly, /Free/);
 assert.match(freeOnly, /1 free \\/ 0 paid/);
+"""
+    )
+
+
+def test_rejection_block_shows_reason_who_and_button():
+    run_node(
+        """
+const html = c.rejectionBlock({
+  id: 'job_1', state: 'rejected',
+  rejection: {reason: 'The test skips the edge case.', by: 'person', at: '2026-12-23T10:00:00Z',
+              follow_up_job_id: null,
+              work_kept: {worktree: '/wt/x', branch: 'curator/x', head_sha: 'abcdef1234567890', commits: 2, uncommitted: ['a.py']}},
+});
+assert.match(html, /The test skips the edge case\\./);
+assert.match(html, /by person/);
+assert.match(html, /2026-12-23T10:00:00Z/);
+assert.match(html, /data-continue-job="job_1"/);
+assert.match(html, /Fix it, keep the work/);
+assert.match(html, /branch curator\\/x/);
+assert.match(html, /head abcdef12/);
+assert.match(html, /1 uncommitted file\\(s\\) kept/);
+assert.doesNotMatch(html, /continued by job/);
+"""
+    )
+
+
+def test_rejection_block_links_the_job_that_carried_on():
+    run_node(
+        """
+const html = c.rejectionBlock({
+  id: 'job_1', state: 'rejected',
+  rejection: {reason: 'Wrong output format.', by: 'AI reviewer', at: '2026-12-23T11:00:00Z',
+              follow_up_job_id: 'job_2', work_kept: null},
+});
+assert.match(html, /Wrong output format\\./);
+assert.match(html, /data-job-link="job_2"/);
+assert.match(html, /continued by job job_2/);
+assert.match(html, /Fix it, keep the work/);
+"""
+    )
+
+
+def test_rejection_block_of_an_old_job_does_not_invent_a_reason():
+    run_node(
+        """
+const html = c.rejectionBlock({id: 'job_1', state: 'rejected', rejection: null});
+assert.match(html, /No reason was recorded/);
+assert.match(html, /data-continue-job="job_1"/);
+const noBlock = c.rejectionBlock({id: 'job_1', state: 'rejected'});
+assert.match(noBlock, /No reason was recorded/);
+"""
+    )
+
+
+def test_rejection_block_is_empty_for_other_states():
+    run_node(
+        """
+assert.equal(c.rejectionBlock({id: 'j', state: 'done', rejection: {reason: 'x'}}), '');
+assert.equal(c.rejectionBlock({id: 'j', state: 'awaiting_review'}), '');
+assert.equal(c.rejectionBlock(null), '');
+assert.equal(c.rejectionBlock(undefined), '');
+"""
+    )
+
+
+def test_render_recent_item_carries_the_rejection_block():
+    run_node(
+        """
+const html = c.renderRecentItem({
+  id: 'job_9', state: 'rejected', title: 'Broken thing', model: 'opencode/x',
+  rejection: {reason: 'It crashes on empty input.', by: 'person', at: '2026-12-23T12:00:00Z',
+              follow_up_job_id: null, work_kept: null},
+});
+assert.match(html, /It crashes on empty input\\./);
+assert.match(html, /data-continue-job="job_9"/);
+assert.match(html, /Fix it, keep the work/);
 """
     )

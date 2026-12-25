@@ -1088,6 +1088,15 @@ async def test_restore_models_on_recovery_only_preloads_last():
 
 
 @pytest.mark.asyncio
+async def test_after_a_restart_the_household_model_comes_first(monkeypatch):
+    monkeypatch.setattr(alpaca_proxy, "HOME_MODEL", "home:latest")
+    alpaca_proxy.load_loaded_models_state = AsyncMock(return_value=["home:latest", "model-C:latest"])
+    alpaca_proxy.ensure_model = AsyncMock()
+    await alpaca_proxy.restore_models_on_recovery()
+    alpaca_proxy.ensure_model.assert_called_once_with("home:latest")
+
+
+@pytest.mark.asyncio
 async def test_ensure_model_skip_swap_does_not_unload_other_models():
     alpaca_proxy.ensure_model = REAL_ENSURE_MODEL
     alpaca_proxy.resolve_router_model = AsyncMock(
@@ -4157,6 +4166,19 @@ async def test_the_home_model_never_loads_into_an_empty_card_or_over_itself(home
 
 
 @pytest.mark.asyncio
+async def test_the_home_model_comes_back_after_a_picture_or_song_emptied_the_cards(home_model):
+    async def nothing():
+        return "a picture"
+
+    home_model["resident"] = []
+    assert await alpaca_proxy.make_on_the_cards(nothing, nothing, nothing) == "a picture"
+    just_made = alpaca_proxy._last_inference_at
+    assert await alpaca_proxy.home_model_return_once(now=just_made + 5) == "recent"
+    assert await alpaca_proxy.home_model_return_once(now=just_made + 100) == "returned"
+    assert await alpaca_proxy.home_model_return_once(now=just_made + 200) == "empty"
+
+
+@pytest.mark.asyncio
 async def test_the_home_model_waits_for_work_in_flight_images_and_scans(home_model, monkeypatch):
     monkeypatch.setattr(alpaca_proxy, "active_requests", {"qwen2.5-vl--7b": 1})
     assert await alpaca_proxy.home_model_return_once(now=1100.0) == "busy"
@@ -5780,3 +5802,65 @@ async def test_chat_models_with_a_picture_encoder_are_listed_and_the_loaded_one_
                         lambda model, key, default="", engine=None: "/m/eyes.gguf" if model == "seeing--9b" else default)
     body = json.loads((await alpaca_proxy.list_vision_models()).body)
     assert [(m["id"], m["loaded"]) for m in body["data"]] == [("seeing:9b", True), ("small-vl:7b", False)]
+
+
+# --------------------------------------------------------------------------- read beginnings
+
+
+@pytest.fixture
+def beginnings(monkeypatch, tmp_path):
+    """An engine that saves and restores its first lane in a folder; what was asked of it."""
+    asked = []
+
+    def answer(request):
+        action, name = request.url.params["action"], json.loads(request.content)["filename"]
+        asked.append(action)
+        if action == "save":
+            (tmp_path / name).write_text("read")
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(alpaca_proxy, "PROMPT_KEEPER", True)
+    monkeypatch.setattr(alpaca_proxy, "router_transport", lambda: httpx.MockTransport(answer))
+    monkeypatch.setattr(alpaca_proxy, "SLOTS_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(alpaca_proxy, "BEGINNINGS_MIN_FREE_BYTES", 0)
+    monkeypatch.setattr(alpaca_proxy, "_beginnings_read", {})
+    monkeypatch.setattr(alpaca_proxy, "_inflight_by_backend", {})
+    return asked
+
+
+@pytest.mark.asyncio
+async def test_a_read_beginning_comes_back_after_the_model_was_away(beginnings):
+    voice, model = _KeeperRequest(source="voice/assistant"), "chat-model--latest"
+    assert not await alpaca_proxy.put_beginning_back(model, _voice_question("01"), voice)  # never read before
+    assert await alpaca_proxy.save_beginning(model)
+    assert not await alpaca_proxy.save_beginning(model)  # once is enough
+    assert not await alpaca_proxy.put_beginning_back(model, _voice_question("02"), voice)  # still in the lane
+    alpaca_proxy._beginnings_read.pop(model)  # the model made room for a picture
+    assert await alpaca_proxy.put_beginning_back(model, _voice_question("03"), voice)
+    assert beginnings == ["save", "restore"]
+    other = {"messages": [{"role": "user", "content": "something else"}]}
+    assert not await alpaca_proxy.put_beginning_back(model, other, voice)
+    assert await alpaca_proxy.put_beginning_back(model, _voice_question("04"), voice)
+
+
+@pytest.mark.asyncio
+async def test_other_tools_are_another_beginning_and_a_busy_lane_is_left_alone(beginnings, monkeypatch):
+    voice, model = _KeeperRequest(source="voice/assistant"), "chat-model--latest"
+    question = _voice_question("01")
+    assert alpaca_proxy.beginning_name(model, question) != alpaca_proxy.beginning_name(model, {**question, "tools": [1]})
+    await alpaca_proxy.put_beginning_back(model, question, voice)
+    await alpaca_proxy.save_beginning(model)
+    alpaca_proxy._beginnings_read.clear()
+    speaking = type("Entry", (), {"priority": alpaca_proxy.PRIORITY_HIGH})()
+    monkeypatch.setattr(alpaca_proxy, "_inflight_by_backend", {model: {"a": speaking}})
+    assert not await alpaca_proxy.put_beginning_back(model, question, voice)
+    assert beginnings == ["save"]
+
+
+@pytest.mark.asyncio
+async def test_loading_a_model_forgets_what_its_lane_held(beginnings, monkeypatch):
+    monkeypatch.setattr(alpaca_proxy, "_beginnings_read", {"chat-model--latest": "abc"})
+    monkeypatch.setattr(alpaca_proxy, "client_httpx", AsyncMock())
+    with suppress(Exception):
+        await REAL_POST_ROUTER_MODEL_ACTION("load", {"model": "chat-model--latest"}, engine="main")
+    assert alpaca_proxy._beginnings_read == {}

@@ -454,6 +454,31 @@ def _supports_flash_attn(meta: dict) -> bool:
     return arch not in _FA_UNSUPPORTED_ARCHS
 
 
+#: MiB per card the fitting leaves free for a built-in draft model, whose memory it does not count.
+FIT_TARGET_WITH_DRAFT = "2048"
+
+
+def _moe_placement(engine: str, profile: dict, has_draft: bool) -> dict[str, str]:
+    """How a mixture-of-experts model is laid out over the cards and the processor.
+
+    The main engine measures the cards it finds and fills them (``fit``); a fixed
+    number of layers left most of two cards empty (Dec 2026: 22 tokens a second with
+    7.5 of 24 GB used, 72 when fitted). It only fits what nobody has set, so a profile
+    with its own numbers keeps them.
+    """
+    if engine != ENGINE_MAIN:
+        return {"n-cpu-moe": "40"}
+    if "n-cpu-moe" in profile:
+        return {}
+    if "n-gpu-layers" in profile and str(profile["n-gpu-layers"]) != "auto":
+        # Layers were chosen, the experts were not: they stay in memory.
+        return {"cpu-moe": "true"}
+    placement = {"n-gpu-layers": "auto", "fit": "on"}
+    if has_draft:
+        placement["fit-target"] = FIT_TARGET_WITH_DRAFT
+    return placement
+
+
 def _is_moe(meta: dict) -> bool:
     for key, val in meta.items():
         if key.endswith(".expert_count") and isinstance(val, int) and val > 0:
@@ -985,7 +1010,7 @@ def update_models_ini():
                     model_settings["flash-attn"] = "off"
 
                 if is_moe:
-                    model_settings["n-cpu-moe"] = "40"
+                    model_settings.update(_moe_placement(get_engine(), profile, is_mtp_capable))
                     if is_mtp_capable:
                         model_settings["spec-type"] = "draft-mtp"
                         model_settings["spec-draft-n-max"] = "3"

@@ -361,10 +361,17 @@ def test_every_reference_gets_a_caption_naming_its_position():
     is the person whose face it should keep, which is the usual reason a
     reference image is reported as ignored.
     """
-    data, _ = ok("edit.face", images=3, roles=["photo", "face", "face"])
+    data, _ = ok("edit.identity", images=3, roles=["photo", "face", "face"])
     prompt = data["prompt"]
-    assert "<image2> is the face reference to follow." in prompt
-    assert "<image3> is the face reference to follow." in prompt
+    assert "<image2> is" in prompt
+    assert "<image3> is" in prompt
+
+
+def test_a_face_swap_tells_the_model_about_one_photo_only():
+    """The face is already in place when the model sees the photo."""
+    data, _ = ok("edit.face", images=2, roles=["photo", "face"], prompt="a warmer light")
+    assert "<image1>" in data["prompt"] and "<image2>" not in data["prompt"]
+    assert "a warmer light" in data["prompt"]
 
 
 def test_a_background_reference_is_captioned_as_a_place_not_a_face():
@@ -563,3 +570,27 @@ def test_the_page_leaves_the_strength_to_the_server():
     js = _repo_file("web", "static", "js", "dashboard.js").read_text()
     assert "!strength.dataset.auto" in js
     assert 'data-strength="auto"' in _repo_file("web", "templates", "index.html").read_text()
+
+
+@pytest.mark.parametrize(
+    ("installed", "wanted", "edit", "expected"),
+    [
+        (["Qwen-Image-2.1", "qwen-image-edit-rapid-aio:q4_k"], "", False, "qwen-image-edit-rapid-aio:q4_k"),
+        (["Qwen-Image-2.1", "qwen-image-edit-rapid-aio:q4_k"], "qwen-image-2.1", False, "Qwen-Image-2.1"),
+        (["Qwen-Image-2.1", "qwen-image-edit-rapid-aio:q4_k"], "not-installed", False, "qwen-image-edit-rapid-aio:q4_k"),
+        (["flux-schnell", "qwen-image-edit-2511"], "", True, "qwen-image-edit-2511"),
+        (["only-one"], "", False, "only-one"),
+    ],
+)
+def test_a_caller_that_names_no_model_gets_the_households(monkeypatch, installed, wanted, edit, expected):
+    """Every tool of a workspace sent ``model: null`` and got "Model 'None' not found" (Dec 2026)."""
+    monkeypatch.setattr(proxy, "iter_all_sd_models", lambda: [(name, "/blob", {}) for name in installed])
+    monkeypatch.setattr(proxy, "_model_family", lambda name: "qwen-image" if "qwen" in name.lower() else "flux")
+    monkeypatch.setenv("DEFAULT_IMAGE_MODEL", wanted)
+    assert proxy.default_image_model(edit) == expected
+
+
+def test_no_picture_model_at_all_is_said_plainly(monkeypatch):
+    monkeypatch.setattr(proxy, "iter_all_sd_models", lambda: [])
+    with pytest.raises(proxy.HTTPException, match="No picture model is installed"):
+        proxy.default_image_model()

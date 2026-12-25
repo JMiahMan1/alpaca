@@ -45,15 +45,19 @@ Endpoints:
 import asyncio
 import base64
 import io
+import json
 import logging
 import os
 import re
+import threading
 import time
 import wave
+from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+import tts_helper
 import tts_text
 import voice_clone
 
@@ -68,6 +72,12 @@ TTS_IDLE_UNLOAD_S = int(os.getenv("AUDIO_TTS_IDLE_UNLOAD_S", str(IDLE_UNLOAD_S))
 DEVICE = os.getenv("AUDIO_DEVICE", "cuda")
 TTS_MODEL_ID = os.getenv("TTS_MODEL_ID", "hexgrad/Kokoro-82M")
 MUSIC_MODEL_ID = os.getenv("MUSIC_MODEL_ID", "facebook/musicgen-small")
+#: Where whole songs are made with ACE-Step (through the proxy, which clears the cards for it).
+#: Empty: MusicGen makes everything, as it does when that server is not there.
+SONG_ENGINE_URL = os.getenv("SONG_ENGINE_URL", "")
+#: The shortest piece that engine writes; a shorter request gets the start of one.
+SONG_ENGINE_MIN_S = 10.0
+SONG_ENGINE_AGAIN_S = 20.0
 MAX_MUSIC_SECONDS = float(os.getenv("AUDIO_MAX_MUSIC_S", "30"))
 MAX_TTS_CHARS = int(os.getenv("AUDIO_MAX_TTS_CHARS", "4000"))
 
@@ -222,6 +232,7 @@ MUSIC_PRESETS = [
 
 _state: dict[str, object] = {
     "tts": None,  # KPipeline instance once loaded
+    "tts_helpers": {},  # the same on the other cards, by card number
     "music": None,  # {"model": ..., "processor": ...} once loaded
     "loading": set(),  # model names currently loading
     "last_used": {"tts": 0.0, "music": 0.0, "music_cpu": 0.0},
@@ -250,7 +261,7 @@ def _device() -> str:
 
 
 def _wav_bytes(samples_f32, sample_rate: int, peak_normalize: bool = True) -> bytes:
-    """Encode a mono float32 numpy array (-1..1) as a 16-bit PCM WAV.
+    """Encode float32 samples (-1..1; mono, or one column per channel) as a 16-bit PCM WAV.
 
     Peak normalising scales every request by its own loudest sample, so two
     narrations of the same voice come out at different levels. A caller joining
@@ -265,7 +276,7 @@ def _wav_bytes(samples_f32, sample_rate: int, peak_normalize: bool = True) -> by
     pcm16 = (arr * 32767.0).astype(np.int16)
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
+        wf.setnchannels(1 if arr.ndim == 1 else arr.shape[1])
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
         wf.writeframes(pcm16.tobytes())
@@ -301,17 +312,21 @@ def _card_is_full(error: BaseException) -> bool:
     return "out of memory" in str(error).lower()
 
 
+def _sound(pipe, text: str, **options) -> list:
+    import numpy as np
+
+    return [np.asarray(r.audio, dtype=np.float32) for r in pipe(text, **options) if getattr(r, "audio", None) is not None]
+
+
 def _speak(pipe, text: str, **options) -> list:
     """The sound of `text`, one array per piece. A full card makes speech slower, never silent.
 
     The language model shares the card and is loaded again while people talk. Without room there the voice
     assistant said nothing at all; on the processor a sentence takes about as long as saying it.
     """
-    import numpy as np
 
     def run() -> list:
-        return [np.asarray(r.audio, dtype=np.float32) for r in pipe(text, **options)
-                if getattr(r, "audio", None) is not None]
+        return _sound(pipe, text, **options)
 
     model = getattr(pipe, "model", None)
     if getattr(getattr(model, "device", None), "type", None) == "cpu" and _device() == "cuda":
@@ -336,12 +351,73 @@ def _speak(pipe, text: str, **options) -> list:
     return run()
 
 
+def _speakers(pipe, sentences: int) -> list:
+    """The voices that share a text: the loaded one, and a helper on every other card with room for it."""
+    helpers: dict = _state["tts_helpers"]  # type: ignore[assignment]
+    for card in [card for card, helper in helpers.items() if not helper.alive()]:
+        del helpers[card]
+    on = getattr(getattr(getattr(pipe, "model", None), "device", None), "type", None)
+    if sentences < 2 or on != "cuda" or _device() != "cuda":
+        return [pipe]
+    own = getattr(pipe.model.device, "index", None) or 0
+    for card in range(_torch().cuda.device_count()):
+        try:
+            if card == own or card in helpers or tts_helper.free_mb(card) < TTS_ROOM_MB:
+                continue
+            helpers[card] = tts_helper.Helper(card, TTS_MODEL_ID)
+            logger.info(f"[audio] card {card} helps with long texts")
+        except OSError as error:
+            logger.warning(f"[audio] card {card} cannot help: {error}")
+    return [pipe, *helpers.values()][:sentences]
+
+
+def _speak_all(pipe, sentences: list[str], **options) -> list[list]:
+    """The sound of every sentence, in order. Every card takes the next one as soon as it is free."""
+    speakers = _speakers(pipe, len(sentences))
+    spoken: list = [None] * len(sentences)
+    waiting = iter(range(len(sentences)))
+    counter = threading.Lock()
+    left = len(sentences)
+
+    def take() -> int | None:
+        nonlocal left
+        with counter:
+            left -= 1
+            return next(waiting, None)
+
+    def work(speaker) -> None:
+        if speaker is not pipe and not speaker.wait_ready(lambda: left > 0):
+            return
+        while (number := take()) is not None:
+            if speaker is pipe:
+                spoken[number] = _speak(pipe, sentences[number], **options)
+                continue
+            try:
+                spoken[number] = speaker.say(sentences[number], options)
+            except tts_helper.HelperGone as error:
+                # Something larger moved in there. The first voice says what is still missing.
+                logger.info(f"[audio] card {speaker.card} no longer helps: {error}")
+                speaker.stop()
+                return
+
+    if len(speakers) == 1:
+        work(pipe)
+    else:
+        with ThreadPoolExecutor(len(speakers)) as pool:
+            for done in [pool.submit(work, speaker) for speaker in speakers]:
+                done.result()
+    return [_speak(pipe, text, **options) if sound is None else sound for text, sound in zip(sentences, spoken, strict=True)]
+
+
 async def _unload_model(name: str) -> bool:
     """Drop a loaded model and release its CUDA memory. Returns True if it was loaded."""
     async with _lock:
         if name == "tts" and (_state["tts"] is not None or voice_clone.loaded()):
             # The OpenVoice converter only runs alongside Kokoro, so it shares its lifetime.
             _state["tts"] = None
+            for helper in _state["tts_helpers"].values():  # type: ignore[attr-defined]
+                helper.stop()
+            _state["tts_helpers"].clear()  # type: ignore[attr-defined]
             voice_clone.unload()
         elif name == "music" and _state["music"] is not None:
             if _state.get("music_busy"):
@@ -489,6 +565,7 @@ async def health():
             "max_duration_s": MAX_MUSIC_SECONDS,
             "max_song_s": MAX_SONG_SECONDS,
             "presets": MUSIC_PRESETS,
+            "sings": bool(SONG_ENGINE_URL),
             "queued": len(_music_order),
             "busy": bool(_state.get("music_busy")),
         },
@@ -864,9 +941,6 @@ async def api_tts(request: Request):
         n_chunks = 0
         pairing: dict | None = None
 
-        def _synth(sentence: str):
-            return _speak(pipe, sentence, voice=voice, speed=speed, split_pattern=None)
-
         _render = _base_voice_renderer(pipe, sr)
         if clone_meta and not voice:
             await _measure_base_voices(clone_id, clone_tau)
@@ -899,16 +973,19 @@ async def api_tts(request: Request):
                     return voice_clone.convert(a, sr, src_se, tgt_se, clone_tau, clone_seed,
                                                clone_highband or None)
 
-            for paragraph in tts_text.paragraphs(text):
-                units = (
-                    tts_text.phrase_groups(paragraph, group_chars)
-                    if group_chars
-                    else tts_text.sentences(paragraph)
-                )
+            paragraphs = [
+                tts_text.phrase_groups(paragraph, group_chars) if group_chars else tts_text.sentences(paragraph)
+                for paragraph in tts_text.paragraphs(text)
+            ]
+            sounds = iter(await asyncio.to_thread(
+                _speak_all, pipe, [unit for units in paragraphs for unit in units],
+                voice=voice, speed=speed, split_pattern=None,
+            ))
+            for units in paragraphs:
                 whole = convert is not None and clone_unit == "paragraph"
                 spoken: list = []
-                for sentence in units:
-                    for audio in await asyncio.to_thread(_synth, sentence):
+                for _unit in units:
+                    for audio in next(sounds):
                         if convert is not None and not whole:
                             audio = await asyncio.to_thread(convert, audio)
                         audio = _trim_and_fade(audio, sr)
@@ -1235,10 +1312,128 @@ def _music_job_view(job: dict, with_audio: bool = True) -> dict:
     return view
 
 
+class _SongEngineAway(RuntimeError):
+    """The song engine is not there right now; MusicGen can still do it."""
+
+
+def _ask_song_engine(req: dict):
+    """(samples as [frame, channel], rate, details) from the song engine."""
+    import urllib.error
+    import urllib.request
+
+    import numpy as np
+
+    caption = req["prompt"]
+    if req["kind"] == "song" and req.get("structure"):
+        caption += ". Structure: " + ", ".join(req["structure"])
+    order = {"caption": caption, "lyrics": req["lyrics"], "duration": max(req["duration_s"], SONG_ENGINE_MIN_S)}
+    for name in ("seed", "vocal_language", "bpm", "keyscale"):
+        if req.get(name) is not None:
+            order[name] = req[name]
+    call = urllib.request.Request(
+        f"{SONG_ENGINE_URL}/v1/audio/music", json.dumps(order).encode(), {"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(call, timeout=1800) as answer:
+            wav, details = answer.read(), json.loads(base64.b64decode(answer.headers.get("X-Song") or "e30="))
+    except urllib.error.HTTPError as error:
+        raise _SongEngineAway(f"{error.code}: {error.read().decode(errors='replace')[:300]}") from error
+    except OSError as error:
+        raise _SongEngineAway(str(error)) from error
+    with wave.open(io.BytesIO(wav), "rb") as sound:
+        rate, channels = sound.getframerate(), sound.getnchannels()
+        samples = np.frombuffer(sound.readframes(sound.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
+    samples = samples.reshape(-1, channels)
+    # The engine fills the scale to the top; between two samples a speaker or an MP3 would go over it.
+    samples = samples * min(1.0, 0.84 / max(float(np.abs(samples).max(initial=0.0)), 1e-6))
+    wanted = int(req["duration_s"] * rate)
+    if len(samples) > wanted and req["duration_s"] < SONG_ENGINE_MIN_S:
+        samples = samples[:wanted].copy()
+        if not req.get("loop"):
+            fade = min(rate, wanted // 4)
+            samples[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)[:, None]
+    return samples, rate, details
+
+
+#: A piece shorter than this part of what was asked for is composed again, with the next seed.
+SONG_LONG_ENOUGH = 0.85
+SONG_TRIES = 3
+
+
+def _song_as_long_as_asked(req: dict):
+    """Like ``_ask_song_engine``, without silence at the end and not much shorter than asked for.
+
+    The engine sometimes brings a piece to its end early: a jingle of 10 seconds lasted 5.7 (Dec 2026).
+    """
+    import music_song
+
+    best, order = None, dict(req)
+    for _ in range(SONG_TRIES):
+        try:
+            samples, rate, details = _ask_song_engine(order)
+        except _SongEngineAway:
+            if best is None:
+                raise
+            break
+        if req.get("loop"):
+            return samples, rate, details
+        samples = music_song.without_empty_end(samples, rate)
+        if best is None or len(samples) > len(best[0]):
+            best = (samples, rate, details)
+        if len(samples) >= SONG_LONG_ENOUGH * req["duration_s"] * rate:
+            break
+        seed = order.get("seed") if order.get("seed") is not None else details.get("seed")
+        order["seed"] = int(seed) + 1 if seed is not None else None
+    return best
+
+
+async def _song_from_engine(job: dict) -> None:
+    import music_song
+
+    req = job["request"]
+    started = time.perf_counter()
+    job["progress"] = {"done": 0, "total": 1, "section": "composing"}
+    try:
+        samples, rate, details = await asyncio.to_thread(_song_as_long_as_asked, req)
+    except _SongEngineAway as error:
+        # A restart in between (Dec 2026) is over in seconds. The other engine is no match for this one.
+        logger.warning(f"[audio] song engine: {error}; asked once more in {SONG_ENGINE_AGAIN_S:g} s")
+        await asyncio.sleep(SONG_ENGINE_AGAIN_S)
+        samples, rate, details = await asyncio.to_thread(_song_as_long_as_asked, req)
+    loop_meta: dict = {}
+    if req.get("loop"):
+        import audio_loops
+
+        samples, info = await asyncio.to_thread(audio_loops.loop_to_bars, samples, rate)
+        loop_meta = {"loop": True, **info.to_dict()}
+    samples = await asyncio.to_thread(music_song.evenly_loud, samples, rate)
+    wav = await asyncio.to_thread(_wav_bytes, samples, rate, False)
+    elapsed, duration = time.perf_counter() - started, len(samples) / rate
+    job["progress"] = {"done": 1, "total": 1, "section": "done"}
+    job["audio_b64"] = base64.b64encode(wav).decode("ascii")
+    job["meta"] = {
+        "engine": details.get("engine", "ace-step"), "model": details.get("synth_model") or "ACE-Step 1.5",
+        "prompt": req["prompt"][:200], "kind": req["kind"], "structure": req.get("structure"),
+        "requested_duration_s": req["duration_s"], "duration_s": round(duration, 2), "sample_rate": rate,
+        "channels": samples.shape[1], "seed": details.get("seed"), "lyrics": details.get("lyrics"),
+        "key": details.get("keyscale"), "device": " + ".join(details.get("cards") or []), "fell_back_to_cpu": False,
+        "elapsed_s": round(elapsed, 2), "rtf": round(elapsed / max(duration, 1e-6), 4),
+        **({"bpm": details["bpm"]} if details.get("bpm") else {}), **loop_meta,
+    }
+
+
 async def _run_music_job(job: dict) -> None:
     import music_song
 
     req = job["request"]
+    if SONG_ENGINE_URL:
+        try:
+            return await _song_from_engine(job)
+        except _SongEngineAway as error:
+            if req["lyrics"] != INSTRUMENTAL:
+                # MusicGen cannot sing: an instrumental piece would not be what was asked for.
+                raise RuntimeError(f"the song engine could not make this: {error}") from error
+            logger.warning(f"[audio] song engine: {error}; MusicGen makes this one")
     knobs = {k: req[k] for k in ("temperature", "guidance_scale", "top_k")}
     t0 = time.perf_counter()
     try:
@@ -1359,6 +1554,21 @@ def _ensure_music_worker() -> asyncio.Event:
     return _music_wakeup
 
 
+#: What the song engine reads as "no voice".
+INSTRUMENTAL = "[Instrumental]"
+MAX_LYRICS_CHARS = 6000
+
+
+def _parse_lyrics(value) -> str:
+    """The words to sing. Nothing: instrumental. "auto": the engine writes them."""
+    text = str(value or "").strip()
+    if len(text) > MAX_LYRICS_CHARS:
+        raise ValueError(f"lyrics may have at most {MAX_LYRICS_CHARS} characters")
+    if text and not SONG_ENGINE_URL:
+        raise ValueError("singing needs the song engine (SONG_ENGINE_URL), which is not set up here")
+    return "" if text.lower() == "auto" else text or INSTRUMENTAL
+
+
 def _parse_music_request(data: dict, song: bool) -> dict:
     prompt = str(data.get("prompt", data.get("tags", ""))).strip()
     if not prompt:
@@ -1375,6 +1585,10 @@ def _parse_music_request(data: dict, song: bool) -> dict:
         "guidance_scale": float(data.get("guidance_scale", 3.0)),
         "top_k": int(data.get("top_k", 250)),
         "seed": data.get("seed"),
+        "lyrics": _parse_lyrics(data.get("lyrics")),
+        "vocal_language": data.get("language") or None,
+        "bpm": int(data["bpm"]) if data.get("bpm") else None,
+        "keyscale": data.get("key") or None,
     }
     if not song and "loop" in data:
         if not isinstance(data["loop"], bool):

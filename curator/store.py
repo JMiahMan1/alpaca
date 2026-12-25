@@ -20,6 +20,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .harnesses import REMINDER_HARNESSES
+
 DEFAULT_DB_PATH = Path("data/curator/curator.db")
 
 # Retention from section 4 of docs/MODEL_CURATOR.md. Capability observations
@@ -763,6 +765,89 @@ def _migration_022(conn: sqlite3.Connection) -> None:
 
 
 def _migration_023(conn: sqlite3.Connection) -> None:
+    # check_results_json column on the jobs table (used by supervisor.verify_completion).
+    import contextlib as _cl
+    import sqlite3 as _sq
+
+    with _cl.suppress(_sq.OperationalError):
+        conn.execute("ALTER TABLE jobs ADD COLUMN check_results_json TEXT")
+    # review_locks table (used by acquire_review_lock, release_review_lock, is_review_locked).
+    with _cl.suppress(_sq.OperationalError):
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS review_locks "
+            "(job_id TEXT PRIMARY KEY REFERENCES jobs(id), owner TEXT NOT NULL, acquired_at TEXT NOT NULL, expires_at TEXT NOT NULL)"
+        )
+
+
+def _migration_024(conn: sqlite3.Connection) -> None:
+    # Waiting notes: persist per-job wait state for provider-group slot contention.
+    # lane: the job's lane priority (lower = more urgent)
+    # priority: the job's priority (lower = more urgent)
+    conn.executescript(
+        """
+        CREATE TABLE waiting_notes (
+            id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL,
+            group_id TEXT NOT NULL,
+            lane INTEGER NOT NULL,
+            priority INTEGER NOT NULL,
+            waited_at TEXT NOT NULL,
+            expired INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX waiting_notes_job ON waiting_notes(job_id);
+        CREATE INDEX waiting_notes_group_expired ON waiting_notes(group_id, expired, lane, priority);
+        """
+    )
+
+
+def _migration_025(conn: sqlite3.Connection) -> None:
+    # Rejection tracking and job continuation linkage.
+    # rejection_reason: the human-readable reason for rejection (never empty for new rejections)
+    # rejection_by: 'person' or 'ai'
+    # rejection_at: ISO timestamp when rejected
+    # follow_up_job_id: the job that continued from this rejected job
+    # continues_job_id: the rejected job this job continues from
+    # work_kept_json: JSON with worktree, branch, head_sha, commits, uncommitted files
+    conn.executescript(
+        """
+        ALTER TABLE jobs ADD COLUMN rejection_reason TEXT;
+        ALTER TABLE jobs ADD COLUMN rejection_by TEXT;
+        ALTER TABLE jobs ADD COLUMN rejection_at TEXT;
+        ALTER TABLE jobs ADD COLUMN follow_up_job_id TEXT REFERENCES jobs(id);
+        ALTER TABLE jobs ADD COLUMN continues_job_id TEXT REFERENCES jobs(id);
+        ALTER TABLE jobs ADD COLUMN work_kept_json TEXT;
+        """
+    )
+
+
+def _migration_026(conn: sqlite3.Connection) -> None:
+    # Approved work on its way into the base branch (curator/landing.py). ``sha`` is the reviewed
+    # commit, ``merged_sha`` that commit merged with the base, which is what CI checks and what lands.
+    conn.executescript(
+        """
+        CREATE TABLE landings (
+            job_id TEXT PRIMARY KEY REFERENCES jobs(id),
+            sha TEXT NOT NULL,
+            state TEXT NOT NULL,
+            detail TEXT NOT NULL DEFAULT '',
+            repo TEXT,
+            base TEXT,
+            base_sha TEXT,
+            merged_sha TEXT,
+            tries INTEGER NOT NULL DEFAULT 0,
+            pushed_at REAL,
+            looked_at REAL,
+            queued_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_landings_state ON landings(state);
+        """
+    )
+
+
+def _migration_027(conn: sqlite3.Connection) -> None:
     """Add step and step_size columns to jobs table for step-split briefs."""
     conn.executescript(
         """
@@ -796,11 +881,11 @@ _MIGRATIONS: Sequence = (
     _migration_021,
     _migration_022,
     _migration_023,
+    _migration_024,
+    _migration_025,
+    _migration_026,
+    _migration_027,
 )
-# The harnesses a reminder or subscription may target. Mirrors
-# ``curator.api.HARNESS_NAMES``; the store validates without importing the API
-# layer, which imports this module.
-REMINDER_HARNESSES = ("opencode", "pi")
 
 # Reminder bounds enforced by the store; the HTTP layer validates first so a
 # violation surfaces as a 422 instead of a 500.
@@ -2151,14 +2236,31 @@ class Store:
         return False
 
     def work_events(self, from_iso: str, to_iso: str) -> list[dict[str, Any]]:
-        """The job events the work tally reads inside a UTC range, oldest first."""
+        """The job events the work tally reads inside a UTC range, oldest first, without the commits."""
         return self.fetchall(
             "SELECT job_id, type, payload_json, created_at FROM job_events"
-            " WHERE type IN ('COMMIT', 'REVIEWED', 'AI_REVIEW_APPROVED', 'PUSHED_RECONCILED', 'CANCELLED')"
+            " WHERE type IN ('REVIEWED', 'AI_REVIEW_APPROVED', 'PUSHED_RECONCILED', 'CANCELLED')"
             " AND created_at >= ? AND created_at <= ?"
             " ORDER BY created_at, job_id, sequence",
             (from_iso, to_iso),
         )
+
+    def work_commits(self, from_iso: str, to_iso: str) -> list[tuple[str, str, str | None]]:
+        """(created_at, job_id, sha) of the commits inside a UTC range, oldest first.
+
+        They are nearly all the events, so they come as plain values and SQLite
+        reads the sha out of the payload.
+        """
+        return [
+            tuple(row)
+            for row in self.conn.execute(
+                "SELECT created_at, job_id,"
+                " CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.sha') END"
+                " FROM job_events WHERE type='COMMIT' AND created_at >= ? AND created_at <= ?"
+                " ORDER BY created_at",
+                (from_iso, to_iso),
+            )
+        ]
 
     def work_events_for_jobs(self, job_ids: Sequence[str], types: Sequence[str]) -> list[dict[str, Any]]:
         """Events of the given types for a set of jobs, over all time.
@@ -2304,6 +2406,67 @@ class Store:
     def maintenance_job_clear(self, job_id: str) -> None:
         """Clear a maintenance job record."""
         self.execute("DELETE FROM maintenance_jobs WHERE job_id=?", (job_id,))
+
+    # Review lock: prevent concurrent reviews (AI, human, self-recovery) of the
+    # same job. Taken over an expired lock is one UPDATE with the expiry in its
+    # WHERE clause, so two takers cannot both win. Released in a ``finally``.
+    def acquire_review_lock(self, job_id: str, owner: str, ttl_s: int = 3600) -> bool:
+        """Try to acquire a review lock for a job.
+
+        Returns True if acquired, False if another owner holds a valid lock.
+        The lock expires after ``ttl_s`` seconds (default 1 hour).
+        """
+        now_iso = utc_now_iso()
+        expires_at = epoch_to_iso(iso_to_epoch(now_iso) + ttl_s)
+        try:
+            with self.transaction() as conn:
+                conn.execute(
+                    """INSERT INTO review_locks (job_id, owner, acquired_at, expires_at)
+                       VALUES (?,?,?,?)""",
+                    (job_id, owner, now_iso, expires_at),
+                )
+            return True
+        except sqlite3.IntegrityError:
+            # Expired-takeover: one atomic UPDATE with expiry in WHERE so two
+            # takers cannot both win.
+            cur = self.execute(
+                "UPDATE review_locks SET owner=?, acquired_at=?, expires_at=? WHERE job_id=? AND expires_at <= ?",
+                (owner, now_iso, expires_at, job_id, now_iso),
+            )
+            return cur.rowcount > 0
+
+    def release_review_lock(self, job_id: str, owner: str) -> bool:
+        """Release a review lock if owned by the caller."""
+        cur = self.execute(
+            "DELETE FROM review_locks WHERE job_id=? AND owner=?", (job_id, owner)
+        )
+        return cur.rowcount > 0
+
+    def release_all_review_locks(self) -> int:
+        """At a start of the service nobody reviews yet: every lock belongs to a run that ended."""
+        return self.execute("DELETE FROM review_locks").rowcount
+
+    def is_review_locked(self, job_id: str) -> tuple[bool, str | None]:
+        """Check if a job has an active review lock.
+
+        Returns ``(locked, owner)``. If ``locked`` is True, ``owner`` is the
+        lock holder. Expired locks are cleaned up.
+        """
+        row = self.fetchone(
+            "SELECT owner, expires_at FROM review_locks WHERE job_id=?", (job_id,)
+        )
+        if not row:
+            return (False, None)
+        try:
+            exp_epoch = iso_to_epoch(row["expires_at"])
+            now = iso_to_epoch(utc_now_iso())
+            if exp_epoch and exp_epoch > now:
+                return (True, row["owner"])
+        except Exception:
+            pass
+        # Expired - clean up
+        self.execute("DELETE FROM review_locks WHERE job_id=?", (job_id,))
+        return (False, None)
 
 
 def env_flag(name: str, default: bool = False) -> bool:

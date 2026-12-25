@@ -1,7 +1,8 @@
 FROM python:3.11-slim
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends docker-cli curl && rm -rf /var/lib/apt/lists/*
-RUN pip install fastapi uvicorn httpx psutil python-multipart
+RUN pip install fastapi uvicorn httpx psutil python-multipart \
+    pillow numpy opencv-python-headless
 COPY alpaca-proxy.py .
 COPY alpaca-puller.py .
 COPY alpaca_puller.py .
@@ -9,6 +10,9 @@ COPY benchmark-configs.py .
 COPY analyzer.py .
 COPY telemetry_monitor.py .
 COPY online_providers.py .
+COPY face_swap.py .
+COPY image_loras.py .
+COPY assets/face_detection_yunet_2023mar.onnx assets/
 RUN useradd -u 1000 -m -s /bin/bash alpaca && chown -R alpaca:alpaca /app
 USER alpaca
 CMD ["python", "alpaca-proxy.py"]

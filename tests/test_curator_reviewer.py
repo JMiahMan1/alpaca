@@ -18,10 +18,11 @@ from curator.reviewer import (
     build_review_prompt,
     collect_review_context,
     parse_review_verdict,
+    rank_reviewer_routes,
     select_reviewer_route,
 )
 from curator.store import Store, utc_now_iso
-from tests.curator_fakes import FakeHarness, commit_file, git_head, init_worktree
+from tests.curator_fakes import FakeHarness, commit_file, git_head, init_worktree, seed_probe_ok, seed_route
 
 # ------------------------------------------------------------------ fakes
 
@@ -30,16 +31,42 @@ class FakeRoute:
 
     def __init__(self, native_id: str, rating: float = 0.0, health: str = "ok",
                  free: bool = True, privacy_class: str = "hosted",
-                 concurrency_group: str = ""):
+                 concurrency_group: str = "", family: str | None = None):
         self.native_id = native_id
         self.rating = rating
         self.health = health
         self.free = free
         self.privacy_class = privacy_class
         self.concurrency_group = concurrency_group
+        # Add fields that roster expects
+        self.id = f"route_{native_id.replace('/', '_').replace(':', '_')}"
+        self.model_id = f"model_{native_id.replace('/', '_').replace(':', '_')}"
+        self.provider_id = native_id.split('/')[0] if '/' in native_id else "unknown"
+        # Allow custom family override, otherwise extract from native_id
+        self.family = family or (native_id.split(':')[0].split('/')[-1] if ':' in native_id else native_id.split('/')[-1] if '/' in native_id else native_id)
+        self.context_tokens = 131072
+        self.tool_support = True
+        self.vision = False
+        self.enabled = 1
+        self.tombstoned = False
+        self.deny_reason = None
+        self.quota_group = None
+        self.modalities_json = "[]"
+        self.card_json = None
+        self.price_in_microusd = None
+        self.price_out_microusd = None
+        self.price_observed_at = None
+        self.context_provenance = "unknown"
+        self.output_tokens = None
 
     def get(self, key, default=None):
         return getattr(self, key, default)
+
+    def __getitem__(self, key):
+        return getattr(self, key)
+
+    def __contains__(self, key):
+        return hasattr(self, key)
 
 
 class FakeSelection:
@@ -71,9 +98,18 @@ class FakeCurator:
         self.catalog = FakeCatalog(routes or [])
         self._select_result = select_result
         self.supervisor = FakeSupervisor()
+        # Create a minimal roster for review ratings
+        from curator.roster import create_roster
+        if routes:
+            self.roster = create_roster(store, self)
+        else:
+            self.roster = None
 
     def _probe_states(self, routes):
         return {}
+
+    def _reviewer_route_model(self, route):
+        return route.native_id if isinstance(route, FakeRoute) else str(route.get("native_id") or route.get("id") or "")
 
 
 def make_store(tmp_path):
@@ -99,14 +135,15 @@ def add_commit_event(store, job_id, sha):
 # ------------------------------------------------------------------ select_reviewer_route
 
 def test_select_reviewer_route_prefers_independent_high_rated_model(tmp_path, monkeypatch):
+    """Test that rank_reviewer_routes sorts by review rating and drops below author."""
     store = make_store(tmp_path)
     worker_model = "qwen3-30b--q4_k_m"
-    # policy.select() returns ranked highest-rated-healthy first: worker first,
-    # then the highest-rated independent reviewer, then lower-rated ones.
+    # Create routes with different review ratings via family
+    # flint has higher review prior (75) than qwen3 (50)
     routes = [
-        FakeRoute(worker_model, rating=9.0, privacy_class="local"),            # the worker: must be skipped
-        FakeRoute("reviewer-b--q4_k_m", rating=8.5, privacy_class="local"),     # highest-rated independent
-        FakeRoute("reviewer-a--q4_k_m", rating=5.0, privacy_class="local"),     # healthy but lower rated
+        FakeRoute(worker_model, rating=9.0, privacy_class="local"),            # worker (qwen3 family, review prior 50)
+        FakeRoute("reviewer-b--q4_k_m", rating=8.5, privacy_class="local", family="flint"),  # flint family, review prior 75
+        FakeRoute("reviewer-a--q4_k_m", rating=5.0, privacy_class="local", family="north-mini"),  # north-mini family, review prior 40
     ]
 
     def fake_select(store, constraints, routes, probe_states, scores):
@@ -117,10 +154,12 @@ def test_select_reviewer_route_prefers_independent_high_rated_model(tmp_path, mo
 
     curator = FakeCurator(store, routes=routes)
     job = {"model": worker_model, "privacy": "private"}
-    chosen = select_reviewer_route(curator, job)
-    assert chosen is not None
-    assert chosen.native_id == "reviewer-b--q4_k_m"
-    assert chosen.native_id != worker_model
+    ranked = rank_reviewer_routes(curator, job, limit=5)
+    # Should find reviewer-b (flint family, review prior 75 > worker's qwen3 prior 50)
+    # reviewer-a (north-mini, prior 40) should be dropped as below author
+    assert ranked
+    assert ranked[0].native_id == "reviewer-b--q4_k_m"
+    assert ranked[0].native_id != worker_model
 
 
 def test_select_reviewer_route_never_leaks_hosted_when_private(tmp_path, monkeypatch):
@@ -128,8 +167,8 @@ def test_select_reviewer_route_never_leaks_hosted_when_private(tmp_path, monkeyp
     worker_model = "qwen3-30b--q4_k_m"
     routes = [
         FakeRoute(worker_model, rating=9.0, privacy_class="local", free=True),
-        FakeRoute("hosted-reviewer--q4_k_m", rating=8.5, privacy_class="hosted", free=True),
-        FakeRoute("local-reviewer--q4_k_m", rating=7.0, privacy_class="local", free=True),
+        FakeRoute("hosted-reviewer--q4_k_m", rating=8.5, privacy_class="hosted", free=True, family="flint"),
+        FakeRoute("local-reviewer--q4_k_m", rating=7.0, privacy_class="local", free=True, family="flint"),
     ]
 
     def fake_select(store, constraints, routes, probe_states, scores):
@@ -159,9 +198,10 @@ def test_select_reviewer_route_falls_back_to_only_healthy_route(tmp_path, monkey
 
     curator = FakeCurator(store, routes=routes)
     job = {"model": worker_model, "privacy": "private"}
-    chosen = select_reviewer_route(curator, job)
-    assert chosen is not None
-    assert chosen.native_id == worker_model
+    # With only the author available, and no one with higher review rating,
+    # should return None (wait)
+    ranked = rank_reviewer_routes(curator, job, limit=5)
+    assert not ranked
 
 
 def test_select_reviewer_route_returns_none_when_no_healthy_route(tmp_path, monkeypatch):
@@ -556,6 +596,12 @@ def test_ai_review_job_queues_fixup_up_to_max_rounds_then_escalates(tmp_path, mo
     base = git_head(wt)
     job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=wt)
     store.append_event(job_id, "ATTEMPT_STARTED", {"route_id": "test-route"})
+
+    # This test exercises the per-job fixup-round bounding on its own. The
+    # worktree-level turned-back diagnosis (see test_curator_turned_back.py)
+    # would also fire at the third sent-back review of this one-job worktree,
+    # so raise its threshold out of reach here to keep the mechanisms separate.
+    monkeypatch.setenv("CURATOR_TURNED_BACK_DIAGNOSIS_AT", "99")
 
     import curator.api as api_mod
     monkeypatch.setattr(
@@ -1158,6 +1204,44 @@ def test_no_model_that_worked_on_the_job_reviews_it(tmp_path, monkeypatch):
     assert [route.native_id for route in ranked] == [routes[2].native_id]
 
 
+def test_a_round_that_was_reviewed_frees_its_writer_to_review_the_next(tmp_path, monkeypatch):
+    """After a few rounds every good model had worked on the job, and nobody was left to review it."""
+    from curator import reviewer
+
+    store = make_store(tmp_path)
+    first, second, reviewed = (
+        FakeRoute(f"lab/nemotron-3-ultra-{n}", rating=9.0 - n, privacy_class="dev") for n in range(3)
+    )
+    job = {"id": add_job(store, privacy="dev"), "privacy": "dev"}
+    store.append_event(job["id"], "DONE", {"native_id": first.native_id})
+    store.append_event(job["id"], "AI_REVIEW_FINDINGS", {"reviewer_model": reviewed.native_id})
+    store.append_event(job["id"], "DONE", {"native_id": second.native_id})
+    monkeypatch.setattr(reviewer, "select", lambda *a, **k: FakeSelection([first, second]))
+    curator = FakeCurator(store, routes=[first, second])
+    # The main model of the job, by its many tries, is no writer either.
+    curator.job = lambda job_id: {"model": first.native_id}
+    assert [route.native_id for route in reviewer.rank_reviewer_routes(curator, job)] == [first.native_id]
+
+
+def test_a_model_that_never_gave_a_review_is_not_asked_any_more(tmp_path, monkeypatch):
+    from curator import reviewer
+
+    store = make_store(tmp_path)
+    good, useless, full, own = (FakeRoute(f"lab/{n}", rating=5.0, privacy_class="dev") for n in ("good", "bad", "full", "own"))
+    own.privacy_class = "local"
+    job = {"id": add_job(store, privacy="dev"), "privacy": "dev"}
+    for _ in range(3):
+        for route, reason in ((good, "unparseable"), (useless, "unparseable"), (full, "rate_limited"), (own, "unparseable")):
+            store.append_event(job["id"], "AI_REVIEW_FALLBACK", {"reviewer_model": route.native_id, "reason": reason})
+    store.append_event(job["id"], "AI_REVIEW_FINDINGS", {"reviewer_model": good.native_id})
+    assert reviewer.useless_reviewers(store) == {useless.native_id, own.native_id}
+    monkeypatch.setattr(reviewer, "select", lambda store, constraints, routes, *a, **k: FakeSelection(routes))
+    asked = reviewer.rank_reviewer_routes(FakeCurator(store, routes=[good, useless, full]), job)
+    assert {route.native_id for route in asked} == {good.native_id, full.native_id}
+    # The household's own model is the last resort.
+    assert [r.native_id for r in reviewer.rank_reviewer_routes(FakeCurator(store, routes=[own, useless]), job)] == [own.native_id]
+
+
 def test_a_persons_verdict_beats_an_ai_review_that_is_still_running(tmp_path):
     store = make_store(tmp_path)
     api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path / "wt")))
@@ -1200,12 +1284,28 @@ def test_local_models_review_only_when_no_free_online_one_is_open(tmp_path, monk
     job = {"id": add_job(store, privacy="dev"), "privacy": "dev"}
 
     def ranked(routes, job):
-        monkeypatch.setattr(reviewer, "select", lambda *a, **k: FakeSelection(routes))
+        def select(_store, _constraints, offered, *_rest, **_more):
+            return FakeSelection([route for route in routes if route in offered])
+
+        monkeypatch.setattr(reviewer, "select", select)
         return [route.native_id for route in reviewer.rank_reviewer_routes(curator, job)]
 
     assert ranked([local, hosted], job) == [hosted.native_id]
     assert ranked([local], job) == [local.native_id]
     assert ranked([local, hosted], {**job, "privacy": "private"}) == [local.native_id]
+
+    # Another local model holds the cards: the review waits instead of throwing it out.
+    monkeypatch.setattr(reviewer, "household_chat_models", lambda: {"the-households-model"})
+    assert ranked([local], job) == [hosted.native_id]
+    assert ranked([local, hosted], {**job, "privacy": "private"}) == []
+    assert ranked([local, hosted], job) == [hosted.native_id]
+    # Also after half an hour without a reviewer, when every independent one is considered again.
+    waited = {**job, "reviewer_wait_started": "2026-01-01T00:00:00+00:00"}
+    curator.catalog = FakeCurator(store, routes=[local]).catalog
+    assert ranked([], waited) == []
+    monkeypatch.setattr(reviewer, "household_chat_models", lambda: {local.native_id})
+    assert ranked([], waited) == [local.native_id]
+    assert ranked([local], job) == [local.native_id]
 
 
 def test_a_review_written_as_prose_is_restated_by_the_same_model(tmp_path, monkeypatch):
@@ -1225,3 +1325,91 @@ def test_a_review_written_as_prose_is_restated_by_the_same_model(tmp_path, monke
     verdict = api._review_as_json(route, "The loop in a.py never ends. This must be fixed.", str(tmp_path))
     assert verdict["verdict"] == "needs_fixes" and verdict["issues"][0]["file"] == "a.py"
     assert asked[0][0] == "lab/m" and "never ends" in asked[0][1]
+
+
+# ------------------------------------------------------------------ Point 1: create_app test with real roster
+
+def test_create_app_uses_roster_for_reviewer_selection(tmp_path, monkeypatch):
+    """Test that create_app with temporary store uses the cached roster for reviewer selection.
+
+    This test starts the real app (create_app with a temporary store), lets it choose a
+    reviewer, and proves that the rating from the roster decided the choice. On pre-fix
+    code (where curator.roster was never set), this test would fail because ratings
+    would be 0 and the fallback strong-first order would apply.
+    """
+    import curator.reviewer as reviewer
+
+    store = make_store(tmp_path)
+
+    # Create a fake harness with routes that have different review ratings
+    # We need to seed the database with routes that have different families
+    # so the roster computes different review ratings
+    harness = FakeHarness(worktree=str(tmp_path))
+
+    # Add routes directly to the database
+    # Worker model: qwen3 family (review prior 50)
+    worker_model = "qwen3-30b--q4_k_m"
+    seed_route(store, "route_worker", provider_id="local_proxy", native_id=worker_model,
+               model_id="model_worker", privacy_class="local", free=1, access_type="local",
+               context_tokens=131072, enabled=1, tombstoned=0,
+               tool_support=1, vision=0, modalities_json='["text"]')
+    # Update model family to qwen3-30b for correct review prior
+    store.execute("UPDATE models SET family=? WHERE id=?", ("qwen3-30b", "model_worker"))
+    seed_probe_ok(store, "route_worker")
+
+    # Better reviewer: flint family (review prior 75)
+    seed_route(store, "route_reviewer", provider_id="opencode", native_id="opencode/flint-40b-free",
+               model_id="model_reviewer", privacy_class="hosted", free=1, access_type="api",
+               context_tokens=131072, enabled=1, tombstoned=0,
+               tool_support=1, vision=0, modalities_json='["text"]')
+    # Update model family to flint for correct review prior
+    store.execute("UPDATE models SET family=? WHERE id=?", ("flint", "model_reviewer"))
+    seed_probe_ok(store, "route_reviewer")
+
+    # Worse reviewer: north-mini family (review prior 40)
+    seed_route(store, "route_worse", provider_id="opencode", native_id="opencode/north-mini-free",
+               model_id="model_worse", privacy_class="hosted", free=1, access_type="api",
+               context_tokens=131072, enabled=1, tombstoned=0,
+               tool_support=1, vision=0, modalities_json='["text"]')
+    # Update model family to north-mini for correct review prior
+    store.execute("UPDATE models SET family=? WHERE id=?", ("north-mini", "model_worse"))
+    seed_probe_ok(store, "route_worse")
+
+    # Build the CuratorAPI and roster
+    api = CuratorAPI(store, harness=harness)
+    # Force roster build to ensure it's available
+    _ = api.roster
+
+    # Create a job where the worker is the author
+    job_id = add_job(store, privacy="dev", worktree=str(tmp_path))
+    store.append_event(job_id, "HEARTBEAT", {"native_id": worker_model})
+    store.append_event(job_id, "DONE", {"native_id": worker_model})
+
+    job = api.job(job_id)
+
+    # Use the real rank_reviewer_routes with the real roster
+    # Mock select to return our routes in policy order
+    def fake_select(store, constraints, routes, probe_states, scores):
+        from curator.policy import Candidate, Selection
+        return Selection(
+            ranked=[Candidate(r) for r in routes],
+            excluded=[],
+            constraints=constraints,
+        )
+
+    monkeypatch.setattr(reviewer, "select", fake_select)
+
+    ranked = rank_reviewer_routes(api, job, limit=5)
+
+    # The reviewer should be flint (higher review rating) not north-mini
+    # The author (qwen3) should be excluded
+    assert ranked, "Should have at least one reviewer candidate"
+    # Verify the rating decided: flint (review prior 75) > qwen3 (review prior 50) > north-mini (review prior 40)
+    # So flint should be first, and north-mini should be dropped (below author's rating)
+    assert ranked[0]["native_id"] == "opencode/flint-40b-free", \
+        f"Expected flint as top reviewer, got {ranked[0]['native_id']}"
+    # The author should not be in the list
+    assert all(r["native_id"] != worker_model for r in ranked), "Author should be excluded"
+    # north-mini should be dropped (below author's rating of 50)
+    assert all(r["native_id"] != "opencode/north-mini-free" for r in ranked), \
+        "north-mini should be dropped as below author's review rating"

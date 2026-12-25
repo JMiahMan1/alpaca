@@ -13,7 +13,6 @@ Phase 1 commands::
     python -m curator serve [--host 127.0.0.1] [--port 11436]
     python -m curator reminders list|create|cancel|subscriptions
 
-
 The run command is an API client, not a second database writer. It accepts a
 preferred free model and never a paid first model. Events are persisted first
 and then projected: structured JSON lines, plus the compatibility lines
@@ -27,17 +26,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 from collections.abc import Callable, Sequence
 from typing import Any
 
 from . import __version__
-from .api import HARNESS_NAMES, CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher
+from .api import HARNESS_NAMES, HARNESS_REGISTRY, CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher
 from .events import event_line, event_payload
 from .harness import OpenCodeClient
+from .harnesses import REMINDER_HARNESSES
 from .pi_client import PiClient
 from .store import Store
-from .supervisor import TERMINAL_STATES, resolve_step_size
+from .supervisor import TERMINAL_STATES
 
 
 class RunInterrupted(Exception):
@@ -77,7 +78,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--harness",
         default="opencode",
-        choices=list(HARNESS_NAMES),
+        choices=[n for n in HARNESS_NAMES if HARNESS_REGISTRY[n].can_run_job],
         help="harness the job runs on (default: opencode)",
     )
 
@@ -112,12 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     maintenance_drain = maintenance_sub.add_parser("drain", help="enter maintenance drain mode")
     maintenance_drain.add_argument("--minutes", type=int, default=10, help="minutes to wait for running jobs (1-1440)")
     maintenance_drain.add_argument("--reason", default="maintenance drain", help="reason for drain")
-    maintenance_drain.add_argument(
-        "--after-restart",
-        choices=["resume", "stay"],
-        default="resume",
-        help="behavior after restart: resume (clear drain) or stay (keep draining)",
-    )
+    maintenance_drain.add_argument("--after-restart", choices=["resume", "stay"], default="resume", help="behavior after restart: resume (clear drain) or stay (keep draining)")
     maintenance_sub.add_parser("status", help="show maintenance status")
     maintenance_sub.add_parser("cancel", help="cancel maintenance drain mode")
 
@@ -129,12 +125,12 @@ def build_parser() -> argparse.ArgumentParser:
     reminders_sub = reminders.add_subparsers(dest="reminders_command", required=True)
     reminders_list = reminders_sub.add_parser("list", help="list reminders, newest first")
     reminders_list.add_argument("--status", default=None)
-    reminders_list.add_argument("--harness", default=None, choices=list(HARNESS_NAMES))
+    reminders_list.add_argument("--harness", default=None, choices=list(REMINDER_HARNESSES))
     reminders_list.add_argument("--session-id", default=None)
     reminders_list.add_argument("--job-id", default=None)
     reminders_list.add_argument("--limit", type=int, default=50)
     reminders_create = reminders_sub.add_parser("create", help="schedule one reminder")
-    reminders_create.add_argument("--harness", required=True, choices=list(HARNESS_NAMES))
+    reminders_create.add_argument("--harness", required=True, choices=list(REMINDER_HARNESSES))
     reminders_create.add_argument("--session-id", required=True)
     reminders_create.add_argument("--text", required=True)
     reminders_create.add_argument(
@@ -209,14 +205,6 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
     harness = api.harness_for(args.harness)
     if harness is None:
         raise RuntimeError(f"unknown harness {args.harness!r}: not registered with the curator")
-
-    # Determine step info from the brief: resolve step_size from environment.
-    # This is shared logic that must also apply to the API/service path (server.py).
-    # Note: step=1 always, and step splitting is handled by step_size and the
-    # brief's numbered points count in _total_steps/_step_instruction.
-    step_size = resolve_step_size()
-    step = 1
-
     request = RunRequest(
         brief_path=args.brief,
         worktree=args.worktree,
@@ -248,8 +236,6 @@ def cmd_run(args: argparse.Namespace, store: Store) -> int:
         small_fix=args.small_fix,
         owner_scope=args.owner_scope,
         harness=args.harness,
-        step=step,
-        step_size=step_size,
     )
     # This process runs one job: the supervisor drives the harness the job
     # names, and its launcher starts attempts through that same client.
@@ -341,7 +327,8 @@ def cmd_catalog(args: argparse.Namespace, store: Store) -> int:
                 "tombstoned": report.tombstoned,
                 "routes": report.routes,
                 "sources": [
-                    {"source": item.source, "count": item.count, "errors": item.errors} for item in report.sources
+                    {"source": item.source, "count": item.count, "errors": item.errors}
+                    for item in report.sources
                 ],
             }
         )
@@ -417,7 +404,9 @@ def cmd_sweep(args: argparse.Namespace, store: Store) -> int:
     if not harnesses and api.harness is not None:
         harnesses = {"opencode": api.harness}
     for name in sorted(harnesses):
-        result = cleanup_sweep(harnesses[name], job_dirs=job_dirs, dry_run=args.dry_run, keep=store.sessions_in_use())
+        result = cleanup_sweep(
+            harnesses[name], job_dirs=job_dirs, dry_run=args.dry_run, keep=store.sessions_in_use()
+        )
         # A standalone sweep has no job to attach to: it lands in sweep_log,
         # not in a job's event list.
         record_sweep(store, result, dry_run=args.dry_run)
@@ -452,8 +441,14 @@ def cmd_maintenance(args: argparse.Namespace, store: Store) -> int:
 
 
 def cmd_serve(args: argparse.Namespace, store: Store) -> int:
+    from .opencode_setup import confine_shell_path
     from .server import serve
 
+    # Every agent and OpenCode service started from here runs its commands as ``$SHELL -c <command>``.
+    # This one lets a command write only in the folder of its job (curator/confine.py).
+    shell = confine_shell_path()
+    if os.access(shell, os.X_OK):
+        os.environ["SHELL"] = str(shell)
     serve(args.host, args.port, store=store)
     return 0
 
