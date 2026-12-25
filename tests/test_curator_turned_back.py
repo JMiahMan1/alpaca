@@ -295,3 +295,31 @@ def test_a_serious_fault_is_never_waved_through_as_small(work):
     assert work.review()["status"] == "fixup_queued"
     work.curator.review_executor = lambda *_a: small("")
     assert work.review()["status"] != "approved"
+
+
+@pytest.mark.parametrize(("second", "status", "asked_n"), [
+    (json.dumps({"verdict": "approved", "summary": "fine", "issues": []}), "approved", 2),
+    (REVIEW, "fixup_queued", 2),
+    (RuntimeError("throttled"), "fixup_queued", 2),
+])
+def test_a_weak_reviewers_complaint_needs_a_second_reviewer(work, monkeypatch, second, status, asked_n):
+    """2026-12-25: a small model sent a finished job back for two missing imports that were there."""
+    monkeypatch.setattr(api_mod, "approval_counts", lambda _api, _job, route: route["native_id"] == "strong-model")
+    monkeypatch.setattr(CuratorAPI, "_next_reviewer", lambda _self, _job, routes: routes.pop(
+        next((i for i, r in enumerate(routes) if r["native_id"] != "strong-model"), 0)))
+    asked = []
+
+    def answer(route, _cwd, _path):
+        asked.append(route["native_id"])
+        if route["native_id"] != "strong-model":
+            return REVIEW
+        if isinstance(second, Exception):
+            raise second
+        return second
+
+    work.curator.review_executor = answer
+    assert work.review()["status"] == status
+    assert len(asked) == asked_n and asked[-1] == "strong-model"
+    kinds = [event["type"] for event in work.store.events("job_x")]
+    assert kinds.count("AI_REVIEW_WEAK") == 1
+    assert kinds.count("AI_REVIEW_FINDINGS") == (status != "approved")

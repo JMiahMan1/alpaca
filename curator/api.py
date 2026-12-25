@@ -4174,6 +4174,14 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             session_id = ""
             open_to_ask = list(ranked)
             asked: set[str] = set()
+            objection: tuple[str, dict[str, Any], dict[str, Any]] | None = None
+
+            def judged(model: str, route: dict[str, Any], answer: dict[str, Any]) -> dict[str, Any] | None:
+                return self._handle_reviewer_verdict(
+                    job, job_id, model, route, answer, commit_sha, auto_fixup, max_fixup_rounds, on_queue_fixup,
+                    worktree, effective_worktree,
+                )
+
             while open_to_ask or (open_to_ask := self._reviewers_not_asked(job, asked, tried)):
                 candidate = self._next_reviewer(job, open_to_ask)
                 reviewer_model = self._reviewer_route_model(candidate)
@@ -4286,24 +4294,28 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                         verdict = again
                 self.lessons.record_broken(job_id, verdict.get("lessons_broken"))
                 verdict["seconds"] = round(time.monotonic() - review_started, 1)
+                if (verdict["verdict"] in {"needs_fixes", "rejected"} and objection is None
+                        and not approval_counts(self, job, candidate)):
+                    # A weak reviewer's "looks fine" decides nothing, so neither does its complaint alone: the five
+                    # smallest had sent back every one of 29 jobs, finished ones for faults they did not have.
+                    # The next one reads the work for itself, without having read this answer.
+                    objection = (reviewer_model, candidate, verdict)
+                    self.store.append_event(job_id, "AI_REVIEW_WEAK", {
+                        "reviewer_model": reviewer_model, "verdict": verdict["verdict"], "commit_sha": commit_sha,
+                        "summary": verdict.get("summary") or "", "issues": verdict.get("issues") or [],
+                    })
+                    tried.append({"model": reviewer_model, "error": "its complaint needs a second reviewer"})
+                    session_id, review_began = "", time.time()
+                    continue
                 # A valid verdict: proceed as before and stop trying candidates.
-                handled = self._handle_reviewer_verdict(
-                    job,
-                    job_id,
-                    reviewer_model,
-                    candidate,
-                    verdict,
-                    commit_sha,
-                    auto_fixup,
-                    max_fixup_rounds,
-                    on_queue_fixup,
-                    worktree,
-                    effective_worktree,
-                )
+                handled = judged(reviewer_model, candidate, verdict)
                 if handled is not None:
                     return handled
                 # Should not happen for a valid verdict, but keep trying defensively.
                 tried.append({"model": reviewer_model, "error": "unhandled_verdict"})
+
+            if objection is not None and (handled := judged(*objection)) is not None:
+                return handled  # nobody else could be asked: better its complaint than a job that waits
 
             # Every candidate failed, timed out, or returned unparseable output:
             # no bogus review row, no bogus fixup, no unhandled traceback.

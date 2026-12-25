@@ -512,6 +512,8 @@ The orchestrator's own card includes:
 
 The old boolean `is_strong_reviewer` (family in `STRONG_REVIEW_FAMILIES`) is no longer used for ranking; `approval_counts` retains its meaning for when a reviewer's approval may finish a job.
 
+The same rule holds for a complaint: when a reviewer whose approval would not count finds faults, the next reviewer reads the work for itself (`AI_REVIEW_WEAK`), and only a second complaint, or nobody else to ask, sends the job back.
+
 ### 5.3.5 Worker Selection
 
 Worker selection is **the router's responsibility**, not the roster's. The roster provides ratings; `curator/policy.py` and `curator/router.py` choose workers based on capability floor, free-first, privacy, and capacity.
