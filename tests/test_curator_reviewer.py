@@ -1217,8 +1217,10 @@ def test_a_round_that_was_reviewed_frees_its_writer_to_review_the_next(tmp_path,
     store.append_event(job["id"], "AI_REVIEW_FINDINGS", {"reviewer_model": reviewed.native_id})
     store.append_event(job["id"], "DONE", {"native_id": second.native_id})
     monkeypatch.setattr(reviewer, "select", lambda *a, **k: FakeSelection([first, second]))
-    ranked = reviewer.rank_reviewer_routes(FakeCurator(store, routes=[first, second]), job)
-    assert [route.native_id for route in ranked] == [first.native_id]
+    curator = FakeCurator(store, routes=[first, second])
+    # The main model of the job, by its many tries, is no writer either.
+    curator.job = lambda job_id: {"model": first.native_id}
+    assert [route.native_id for route in reviewer.rank_reviewer_routes(curator, job)] == [first.native_id]
 
 
 def test_a_model_that_never_gave_a_review_is_not_asked_any_more(tmp_path, monkeypatch):
