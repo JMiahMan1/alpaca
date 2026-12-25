@@ -27,6 +27,14 @@ A model's `.profile.json` next to `models.ini` holds its own `extra_args` and `i
 |---|---|---|
 | Qwen-Image-Edit Rapid AIO | `--llm_vision <mmproj>` | 6 steps, cfg 1 |
 | Qwen-Image-Edit 2511 | `--llm_vision <mmproj> --model-args qwen_image_zero_cond_t=true` | 20 steps, cfg 2.5 |
+| FLUX.3 Image Klein | `--vae-tiling` | 16 steps, cfg 1 |
+
+FLUX.3 Image Klein (`flux3-image-klein:q8_0`) needs `"vae": "flux2-vae.safetensors"` and
+`"llm": "Qwen3VL-4B-Instruct-Q8_0.gguf"` in its profile, both in `companions/`. At 1216x832 it draws in about
+37 seconds where Qwen-Image 2.1 needs about 100, and with cleaner lettering. Set `DEFAULT_IMAGE_MODEL` to it.
+
+`"reads_photos": <number>` in a profile says that the model reads up to that many photos, so it is offered for
+edits; `0` says that it reads none. Without it the name decides (`-edit-`).
 
 `qwen_image_zero_cond_t` belongs to 2511 only. On the Rapid model it draws dark outlines around everything and
 instructions about light are ignored.
@@ -104,3 +112,14 @@ bash /app/curator/curator-studio.sh picture --size 896x1152 --model "Qwen-Image-
 The prompt names both lines of text in exact capitals; reading the result back gives
 "GARDEN DAY" and "SATURDAY 9 AM" spelled exactly. The drawing took about 5 minutes
 (297 seconds). The saved file was resized to 700x900 and kept below 200 KB.
+
+## Stopping a picture
+
+A picture is made only as long as somebody waits for it. When the caller closes the connection, or the
+page's **Stop** button is pressed, or the page is closed, the request leaves the line. A drawing that has
+begun is stopped the same way as when somebody speaks to the house: the picture model leaves the cards.
+Loading a model is never broken off halfway. The same holds for songs.
+
+A program that closes its connection needs nothing else. One behind another server can send
+`X-Stop-Name: <name>` with its request and stop it with `POST /admin/stop/<name>`; the request then answers
+with status 499.

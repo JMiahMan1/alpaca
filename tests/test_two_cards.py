@@ -421,12 +421,79 @@ async def test_a_picture_is_finished_after_a_few_interruptions(drawing):
 
 @pytest.mark.asyncio
 async def test_a_picture_nobody_waits_for_any_more_stops(drawing):
-    _done, _finish, draw = drawing
+    """Closing the connection alone left the engine drawing for minutes, so it has to leave the cards."""
+    done, _finish, draw = drawing
     picture = asyncio.create_task(draw())
     await asyncio.sleep(0.01)
     picture.cancel()
     with pytest.raises(asyncio.CancelledError):
         await picture
+    assert done == ["draw", "leave"] and not proxy.backend_swap_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_also_after_the_last_interruption_a_picture_stops(drawing, monkeypatch):
+    done, _finish, draw = drawing
+    monkeypatch.setattr(proxy, "VOICE_BREAKS", 0)
+    picture = asyncio.create_task(draw())
+    await asyncio.sleep(0.01)
+    picture.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await picture
+    assert done == ["draw", "leave"]
+
+
+@pytest.mark.asyncio
+async def test_a_model_is_loaded_to_the_end_although_nobody_waits():
+    loaded, go_on = [], asyncio.Event()
+
+    async def load():
+        await go_on.wait()
+        loaded.append(True)
+
+    work = asyncio.create_task(proxy._to_the_end(load()))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    work.cancel()
+    await asyncio.sleep(0.01)
+    assert not work.done()
+    go_on.set()
+    with pytest.raises(asyncio.CancelledError):
+        await work
+    assert loaded == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/images/generations", "/v1/images/edits", "/v1/audio/music"])
+@pytest.mark.parametrize("by_name", [True, False])
+async def test_whoever_leaves_or_presses_stop_ends_the_work(path, by_name):
+    ended, sent, hang_up = [], [], asyncio.Event()
+
+    async def works(scope, receive, send):
+        try:
+            await asyncio.sleep(30)
+        finally:
+            ended.append(True)
+
+    async def receive():
+        await hang_up.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "method": "POST", "path": path, "headers": [(b"x-stop-name", b"page-1")]}
+    call = asyncio.create_task(proxy.EndWithCaller(works)(scope, receive, send))
+    await asyncio.sleep(0.01)
+    if by_name:
+        assert (await proxy.admin_stop("somebody-else")) == {"stopped": False}
+        assert (await proxy.admin_stop("page-1")) == {"stopped": True}
+    else:
+        hang_up.set()
+    await asyncio.wait_for(call, timeout=2)
+    assert ended == [True] and "page-1" not in proxy._named_callers
+    # Who pressed Stop still waits for an answer; who hung up does not.
+    assert [m.get("status") for m in sent if m["type"] == "http.response.start"] == ([499] if by_name else [])
 
 
 @pytest.mark.asyncio

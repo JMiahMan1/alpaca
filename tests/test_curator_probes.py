@@ -5,6 +5,8 @@ from __future__ import annotations
 import time
 from datetime import UTC
 
+import pytest
+
 from curator.harness import CommandResult
 from curator.probes import (
     PROBE_STATES,
@@ -369,9 +371,9 @@ def test_a_rejected_sign_in_is_an_account_failure():
     assert classify_output("> build\nError: Invalid username or password.", 1).state == "auth_error"
 
 
-def test_a_used_up_daily_allowance_comes_back_at_utc_midnight():
+def test_a_used_up_daily_allowance_names_midnight_and_is_asked_again_before():
     from curator.probes import classify_output
-    from curator.router import cooldown_seconds
+    from curator.router import MAX_COOLDOWN_S, cooldown_seconds
 
     text = (
         "AiError: you have used up your daily free allocation of 10,000 neurons, please upgrade to "
@@ -381,7 +383,20 @@ def test_a_used_up_daily_allowance_comes_back_at_utc_midnight():
     assert outcome.state == "quota_exhausted"
     assert outcome.reset_at is not None and outcome.reset_at % 86400 == 0
     ten_pm = 1_800_000_000 // 86400 * 86400 + 22 * 3600
-    assert cooldown_seconds("quota_exhausted", text, now=ten_pm) == 2 * 3600
+    assert cooldown_seconds("quota_exhausted", text, now=ten_pm) == MAX_COOLDOWN_S
+
+
+@pytest.mark.parametrize(("age_s", "used"), [(60, False), (16 * 60, True)])
+def test_an_old_refusal_does_not_keep_a_model_out(age_s, used):
+    from curator.policy import Constraints, eligible_free_routes
+    from curator.probes import RouteProbeState
+    from tests.curator_fakes import route_row
+
+    route, now = route_row("provA/strong-model"), 1_800_000_000.0
+    told = {route["id"]: RouteProbeState(route["id"], tool_state="quota_exhausted", tool_at=now - age_s)}
+    eligible, _ = eligible_free_routes([route], told, Constraints(kind="backend_agentic", privacy="dev"),
+                                       purpose="agent_job", now_epoch=now)
+    assert bool(eligible) is used
 
 
 def test_research_and_robot_models_are_not_coding_assistants():

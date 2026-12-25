@@ -59,6 +59,7 @@ from .pricing import (
     resolve_commercial_rates,
 )
 from .probes import (
+    DIRECT_PROBE_MAX_CONCURRENT,
     RECOVERABLE_STATES,
     RECOVERY_CADENCE_S,
     RECOVERY_CADENCE_WAITING_S,
@@ -75,6 +76,7 @@ from .reviewer import (
     RESTATE_TIMEOUT_S,
     approval_counts,
     build_finish_prompt,
+    build_lost_mention_prompt,
     build_restate_prompt,
     build_review_prompt,
     build_takeover_prompt,
@@ -82,6 +84,7 @@ from .reviewer import (
     parse_review_verdict,
     rank_reviewer_routes,
     reviewer_timeout,
+    verdict_mentions_lost,
     write_fixup_brief,
 )
 from .roster import ModelRoster, create_roster
@@ -175,6 +178,10 @@ OVERVIEW_DEFAULT_LIMIT = 30
 # discovery passes. The re-selection itself always runs against the catalog
 # as it stands, so a throttled refresh only skips the discovery pass.
 RECHECK_REFRESH_COOLDOWN_S = 30.0
+#: How long one model's answer to "are you there" counts for every job.
+ASK_AGAIN_AFTER_S = 45.0
+#: A provider that cannot be asked is tried with a real job at most this often.
+ASK_BY_TRYING_S = 300.0
 OVERVIEW_MAX_LIMIT = 200
 LOG_TAIL_DEFAULT = 20
 LOG_TAIL_MAX = 200
@@ -545,6 +552,8 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         # Epoch of the last recheck-triggered catalog refresh, for the
         # recheck refresh cooldown (RECHECK_REFRESH_COOLDOWN_S).
         self._last_recheck_refresh = 0.0
+        self._asked_lock = threading.Lock()
+        self._asked: dict[str, tuple[float, bool]] = {}
         # Per-concurrency-group probe locks: at most one probe per group at a
         # time. Local routes share ``local:single-gpu``, so this serializes all
         # local probes on the single GPU and prevents GGUF VRAM thrashing.
@@ -570,6 +579,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             probe_runner=self.probes,
             harness_for=self.harness_for,
         )
+        self.supervisor.answering_now = self.answering_now
         self.lessons = LessonBook(self.store, redact=_redact_line)
         # Roster cache: built at first use, kept for 60s, rebuilt in background
         self._roster: ModelRoster | None = None
@@ -2255,6 +2265,49 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             "comparison": comparison,
         }
 
+    def model_ratings(
+        self,
+        *,
+        period: str = "all",
+        kind: str = "all",
+    ) -> dict[str, Any]:
+        """Read-only model ratings over a period.
+
+        Per-model: output tokens per second, median time to finish a job,
+        finished jobs, share of work accepted without fixes (accuracy),
+        share finished with all checks passing (completeness), confirmed
+        reviewer findings, and an all-round score. Plus the best writer,
+        reviewer, fastest, and all-round model. ``kind`` selects a single
+        winner category (writer, reviewer, fastest, allround) or ``all``
+        for all four.
+
+        One query per table, not one per model. Read-only: it never writes.
+        Unknown values are reported as ``"unknown"``, never zero.
+        """
+        from .model_stats import (
+            MIN_JOBS_TO_WIN,
+            model_stats,
+            period_days,
+            winners,
+        )
+
+        period_days(period)  # validate, raises ValueError on a bad period
+        if kind not in ("all", "writer", "reviewer", "fastest", "allround"):
+            raise ValueError(
+                f"unknown kind: {kind!r} (use all, writer, reviewer, fastest, allround)"
+            )
+        stats = model_stats(self.store, period=period)
+        result: dict[str, Any] = {
+            "period": period,
+            "count": len(stats),
+            "min_jobs_to_win": MIN_JOBS_TO_WIN,
+            "models": [st.as_dict() for st in stats.values()],
+        }
+        all_winners = winners(stats)
+        result["winners"] = all_winners if kind == "all" else {kind: all_winners[kind]}
+        # Read-only surface: never expose the raw unknown sentinel as a number.
+        return result
+
     # ------------------------------------------------- monitoring overview
 
     def _job_report(self, job: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
@@ -3521,6 +3574,40 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             return parse_review_verdict("")
         return parse_review_verdict(str(getattr(result, "stdout", result)))
 
+    def _ask_again_about_lost(
+        self, reviewer_route: dict[str, Any], lost: Sequence[str], cwd: str, session_id: str = ""
+    ) -> dict[str, Any]:
+        """Ask the same reviewer once more about the abilities its review left out.
+
+        The reviewer keeps its own session, so it answers from what it has
+        already read. When this second answer is no better, the first verdict
+        stands: one re-ask, never a loop.
+        """
+        if self.review_executor is not None:
+            return parse_review_verdict("")
+        try:
+            with self._local_probe_guard(reviewer_route):
+                if session_id:
+                    result = self.harness.probe(
+                        self._reviewer_route_model(reviewer_route),
+                        build_lost_mention_prompt(lost),
+                        cwd=cwd,
+                        timeout=RESTATE_TIMEOUT_S,
+                        session_id=session_id,
+                    )
+                else:
+                    from .probes import harness_executor
+
+                    result = harness_executor(self.harness, cwd)(
+                        self._reviewer_route_model(reviewer_route),
+                        build_lost_mention_prompt(lost),
+                        RESTATE_TIMEOUT_S,
+                        cwd,
+                    )
+        except (OSError, subprocess.TimeoutExpired, LocalProbeBusy, RuntimeError):
+            return parse_review_verdict("")
+        return parse_review_verdict(str(getattr(result, "stdout", result)))
+
     def _review_as_json(self, reviewer_route: dict[str, Any], review: str, cwd: str) -> dict[str, Any]:
         """Ask a reviewer that answered in prose to restate its own review as JSON."""
         if self.review_executor is not None:
@@ -4119,6 +4206,35 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                     )
                     tried.append({"model": reviewer_model, "error": "unparseable"})
                     continue
+                # Capture the review session after the verdict is parsed so a
+                # normal first review can be re-asked in that same session.
+                if not session_id:
+                    session_id, _failed = self._unfinished_review(effective_worktree, review_began)
+                # An approval that leaves a lost test or a hidden page part unmentioned
+                # is not accepted: the same reviewer is asked once more with that list.
+                lost = list(ctx.get("lost") or [])
+                if verdict["verdict"] == "approved" and lost and verdict_mentions_lost(verdict, lost):
+                    self.store.append_event(
+                        job_id, "AI_REVIEW_ASKED_AGAIN", {"reviewer_model": reviewer_model, "lost": lost}
+                    )
+                    again = self._ask_again_about_lost(
+                        candidate, lost, effective_worktree, session_id=session_id
+                    )
+                    if again["verdict"] != "unparseable":
+                        again["seconds"] = round(time.monotonic() - review_started, 1)
+                        still_missing = verdict_mentions_lost(again, lost)
+                        if still_missing:
+                            self.store.append_event(
+                                job_id,
+                                "AI_REVIEW_ASKED_AGAIN",
+                                {
+                                    "reviewer_model": reviewer_model,
+                                    "lost": lost,
+                                    "still_missing": still_missing,
+                                    "note": "second answer still omits lost entries",
+                                },
+                            )
+                        verdict = again
                 self.lessons.record_broken(job_id, verdict.get("lessons_broken"))
                 verdict["seconds"] = round(time.monotonic() - review_started, 1)
                 # A valid verdict: proceed as before and stop trying candidates.
@@ -4204,6 +4320,45 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
 
     def _probe_states(self, routes: Sequence[dict[str, Any]]) -> dict[str, RouteProbeState]:
         return {str(route["id"]): self.probes.state_for(str(route["id"])) for route in routes}
+
+    def answering_now(self, routes: list[dict[str, Any]]) -> set[str]:
+        """Which of these models are worth a try now, although they are cooling down.
+
+        Each is asked one short question, several at a time. An answer is shared for a moment,
+        so that ten jobs do not ask the same model ten times. Where a provider cannot be asked
+        this way, one of its models is tried for real, at most every ASK_BY_TRYING_S.
+        """
+        now = self.clock()
+        worth: set[str] = set()
+        ask: list[dict[str, Any]] = []
+        with self._asked_lock:
+            for route in routes:
+                told = self._asked.get(str(route["id"]))
+                if told and now - told[0] < ASK_AGAIN_AFTER_S:
+                    if told[1]:
+                        worth.add(str(route["id"]))
+                else:
+                    ask.append(route)
+
+        def put(route: dict[str, Any]) -> tuple[dict[str, Any], Any]:
+            return route, self.probes.probe_direct_text(route)
+
+        with ThreadPoolExecutor(max_workers=DIRECT_PROBE_MAX_CONCURRENT) as pool:
+            answers = list(pool.map(put, ask))
+        with self._asked_lock:
+            for route, outcome in answers:
+                route_id = str(route["id"])
+                if outcome.error_code == "no_endpoint":
+                    group = "by trying:" + str(route.get("quota_group") or route.get("concurrency_group") or route_id)
+                    tried = self._asked.get(group)
+                    if tried is None or now - tried[0] >= ASK_BY_TRYING_S:
+                        self._asked[group] = (now, True)
+                        worth.add(route_id)
+                    continue
+                self._asked[route_id] = (now, outcome.state == "ok")
+                if outcome.state == "ok":
+                    worth.add(route_id)
+        return worth
 
     # ------------------------------------------------------------------- run
     def capable_model_recheck(self, job_id: str, request: RunRequest, *, reason: str) -> Selection:

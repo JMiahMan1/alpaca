@@ -78,6 +78,7 @@ from .store import (
     new_id,
     record_route_failure,
     record_route_success,
+    set_route_cooldown,
     utc_now_iso,
 )
 from .studio import add_studio_instructions
@@ -165,7 +166,7 @@ REQUEUE_BACKOFF_S = 60.0
 REQUEUE_BACKOFF_MAX_S = 900.0
 #: Wait when no route could be tried at all.
 REQUEUE_IDLE_MIN_S = 15.0
-REQUEUE_IDLE_MAX_S = 120.0
+REQUEUE_IDLE_MAX_S = 30.0
 
 #: Cooldown threshold for LOCAL_LAST: a route cooling down for more than this
 #: many seconds is considered EXHAUSTED (quota/outage), not BUSY (temporary).
@@ -238,6 +239,11 @@ RUNTIME_PROGRESS_S = 10 * 60
 RUNTIME_HARD_FACTOR = 3
 #: How many such nudges one route gets; after that it is left to work.
 MAX_NUDGES = 2
+#: Threshold for detecting a slow first word from a provider queue.
+#: When the last two steps each waited longer than this, the route is considered
+#: "queued" (slow first word) and the job is rotated to another free route.
+#: Configurable via CURATOR_SLOW_FIRST_WORD_S. Default 90 seconds.
+SLOW_FIRST_WORD_S = 90
 #: A model still streaming (a long planning step, stored empty until it ends)
 #: is not nudged for up to this much longer: a nudge interrupts the step and
 #: throws the plan away (Dec 2026: a 13 minute plan cut off just before it
@@ -248,7 +254,7 @@ STREAMING_RECENT_S = 90
 #: For high-priority jobs (lane 0-1 or priority 1-2), wait up to this many
 #: minutes for a strong route before starting on a weaker one. Default 5 minutes.
 #: Configurable via CURATOR_STRONG_ROUTE_WAIT_S.
-STRONG_ROUTE_WAIT_S = 5 * 60
+STRONG_ROUTE_WAIT_S = 0
 #: Where in its worktree a worker writes its report: inside the worktree,
 #: because OpenCode asks before writing anywhere else and an unattended
 #: worker cannot answer. Kept out of git (``.git/info/exclude``).
@@ -439,6 +445,9 @@ AUTONOMY_NOTE = (
     " Your turn is over only when the work is committed and the report is written."
     "\nYou may write only inside this job's worktree folder. Put packages in this folder's own .venv or node_modules;"
     " a refused write outside the worktree is not fatal, so do not end the job because of it."
+    # Dec 2026: a job of some 300 lines came back as 2,000, because whole files had gone through a formatter.
+    "\nChange only lines the task needs. Never run a formatter (ruff format, black, prettier) over a file that was"
+    " there before: it hides the real change and conflicts with everybody else's work."
 )
 
 _QUESTION_RE = re.compile(
@@ -650,6 +659,61 @@ def provider_wait(message: dict[str, Any] | None, now: float) -> str:
     except (TypeError, ValueError):
         until = 0.0
     return text if max(until, parse_reset(text, now) or 0.0) - now > PROVIDER_WAIT_S else ""
+
+
+def first_word_wait_s(message: dict[str, Any] | None, now: float) -> float:
+    """Calculate the wait time for a model's first word.
+
+    A step still waiting for its first word has no ``firstToken``.
+    Returns the wait time in seconds: (firstToken - created) / 1000 if firstToken
+    is present, else (now - created) / 1000 for a still-waiting step.
+    Returns 0 if the message has no time data or is missing required fields.
+
+    Times are in milliseconds as stored by OpenCode.
+    """
+    if not isinstance(message, dict):
+        return 0.0
+    time_data = message.get("time")
+    if not isinstance(time_data, dict):
+        return 0.0
+    created = time_data.get("created")
+    if not isinstance(created, (int, float)):
+        return 0.0
+    created_s = created / 1000.0
+    first_token = time_data.get("firstToken")
+    if isinstance(first_token, (int, float)):
+        return max(0.0, (first_token / 1000.0) - created_s)
+    # No firstToken yet: step is still waiting
+    return max(0.0, now - created_s)
+
+
+def steps_slow_first_word(
+    messages: list[dict[str, Any]], now: float, threshold_s: float, since: float = 0.0
+) -> tuple[int, float, float]:
+    """Check if the last two steps each waited longer than threshold for their first word.
+
+    Returns (count, wait1, wait2) where count is the number of slow steps (0, 1, or 2),
+    and wait1, wait2 are the wait times of the last two assistant steps in seconds.
+    If there are fewer than 2 assistant steps, count will be less than 2.
+
+    ``since`` is when this model took over. One session goes from model to model, so steps
+    from before belong to another model and must never count against this one.
+    """
+    def mine(message: dict[str, Any]) -> bool:
+        created = (message.get("time") or {}).get("created")
+        return since <= 0 or (isinstance(created, (int, float)) and created / 1000.0 >= since)
+
+    assistant_steps = [m for m in messages if isinstance(m, dict) and m.get("type") == "assistant" and mine(m)]
+    if len(assistant_steps) < 2:
+        return 0, 0.0, 0.0
+    # Get the last two assistant steps
+    last_two = assistant_steps[-2:]
+    waits = []
+    for msg in last_two:
+        wait = first_word_wait_s(msg, now)
+        waits.append(wait)
+    slow_count = sum(1 for w in waits if w > threshold_s)
+    return slow_count, waits[0], waits[1]
 
 
 class StallWatchdog:
@@ -1217,6 +1281,8 @@ class SupervisorConfig:
     first_edit_grace_s: int = FIRST_EDIT_GRACE_S
     #: Subsequent gap limit between edits/commits (default 10 minutes).
     subsequent_gap_s: int = SUBSEQUENT_GAP_S
+    #: Threshold for detecting slow first word on a queued route (default 90 seconds).
+    slow_first_word_s: int = SLOW_FIRST_WORD_S
 
 
 def _env_int(name: str, default: int) -> int:
@@ -1254,6 +1320,7 @@ def supervisor_config_from_env() -> SupervisorConfig:
         max_runtime_s=max_runtime_s_raw if max_runtime_s_raw > 0 else None,
         first_edit_grace_s=_env_int("CURATOR_FIRST_EDIT_GRACE_S", FIRST_EDIT_GRACE_S),
         subsequent_gap_s=_env_int("CURATOR_SUBSEQUENT_GAP_S", SUBSEQUENT_GAP_S),
+        slow_first_word_s=_env_int("CURATOR_SLOW_FIRST_WORD_S", SLOW_FIRST_WORD_S),
     )
 
 
@@ -1290,6 +1357,12 @@ class AttemptState:
     no_progress_terminated: bool = False
     #: The provider's refusal this attempt was silently waiting on.
     limit_text: str = ""
+    #: Set when the attempt ends due to slow first word on a queued route.
+    slow_route: bool = False
+    #: The route is currently queued waiting for first words (suppress nudge).
+    queued_first_word: bool = False
+    #: The submitter-named model for this job (None means any free route).
+    requested_native_id: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -1400,6 +1473,8 @@ class Supervisor:
         #: Jobs a maintenance drain is stopping: every loop of the job looks here.
         self.maintenance_stopping: set[str] = set()
         self._job_launchers: dict[str, Launcher] = {}
+        #: Submitter-named model per running job (exempts named route from slow rotation).
+        self._requested_native_id_by_job: dict[str, str | None] = {}
         # A default router shares these leases and the quiesce callback, or a
         # lease acquired through the supervisor is never released and quiesce
         # does nothing.
@@ -1408,6 +1483,8 @@ class Supervisor:
         # Hook wired by the server: True while the dispatcher still holds a
         # queued job. The watchdog only kicks jobs nobody holds any more.
         self.dispatcher_tracks: Callable[[str], bool] | None = None
+        #: Asks models that were passed over whether they answer now; gives back the ids of those worth a try.
+        self.answering_now: Callable[[list[dict[str, Any]]], set[str]] | None = None
         self.clock = clock
         self.sleep = sleep
         self.config = config or SupervisorConfig()
@@ -2341,6 +2418,7 @@ class Supervisor:
             return self._dispatch_routes(job_id, job, selection, worktree, carry_session, carry_why)
         finally:
             self._worktree_leases.pop(job_id, None)
+            self._requested_native_id_by_job.pop(job_id, None)
             if worktree_lease is not None and self.leases is not None:
                 self.leases.release(worktree_lease)
 
@@ -2355,6 +2433,7 @@ class Supervisor:
     ) -> dict[str, Any]:
         """Run the ranked plan until one route finishes, or all fall through."""
         requested = getattr(getattr(selection, "constraints", None), "requested_native_id", None)
+        self._requested_native_id_by_job[job_id] = requested
         remaining = self._demote_silent_routes(job_id, self.router.build_plan(selection), keep=requested)
         fallthroughs: list[dict[str, Any]] = []
         attempts = 0
@@ -2367,8 +2446,8 @@ class Supervisor:
         # Capacity/exhaustion tracking for LOCAL_LAST:
         # - EXHAUSTED: quota_exhausted, unavailable, paid_only, too_large, safety_blocked, cooldown > threshold
         # - BUSY: capacity_limited, rate_limited, cooldown <= threshold
-        # A local model runs only when ALL remote routes are EXHAUSTED.
-        # If ANY remote route is BUSY, wait (requeue).
+        # A job never waits for a remote route: one that is cooling down or full cannot
+        # run it now, so the next one is tried, and the local model when none is left.
         exhausted_skips = 0
         busy_skips = 0
         exhausted_fallthroughs = 0
@@ -2389,7 +2468,18 @@ class Supervisor:
         strong_route = remaining[0] if remaining else None
         strong_route_waited = False
 
-        while remaining:
+        passed_over: list[PlanEntry] = []  # online models that could not take the job on the first round
+        rechecked = False
+
+        while True:
+            if not rechecked and passed_over and not self._has_a_model_before_the_local_one(job, remaining, requested):
+                # Every one of them is asked again before the local model gets the job.
+                rechecked = True
+                back = self._ask_again(job_id, passed_over)
+                remaining = [*back, *remaining]
+                throttled_groups.clear()
+            if not remaining:
+                break
             entry = remaining.pop(0)
             is_local_route = str(entry.route.get("privacy_class") or "") == "local"
             # Persisted and in-memory cooldowns are honored across jobs and
@@ -2410,6 +2500,7 @@ class Supervisor:
                 else:
                     busy_skips += 1
                 soonest_cooldown_s = min(soonest_cooldown_s, cooldown_remaining)
+                passed_over.append(entry)
                 continue
             if is_route_cooling(self.store, entry.route_id, now):
                 health = self.store.fetchone(
@@ -2432,19 +2523,23 @@ class Supervisor:
                 else:
                     busy_skips += 1
                 soonest_cooldown_s = min(soonest_cooldown_s, cooldown_remaining)
+                passed_over.append(entry)
                 continue
             # Check if this entry's route, quota group, or provider is throttled
             entry_quota_group = entry.route.get("quota_group") or entry.concurrency_group
             if (entry.route_id in throttled_groups or
                 entry_quota_group in throttled_groups or
                 account_scope(entry) in throttled_groups):
+                # The provider just said "not now": go on with the next model.
+                busy_skips += 1
+                soonest_cooldown_s = min(soonest_cooldown_s, THROTTLE_COOLDOWN_S)
                 self.emit(
                     job_id,
-                    "THROTTLE_COOLDOWN",
-                    {"native_id": entry.native_id, "group": entry.concurrency_group,
-                     "cooldown_s": THROTTLE_COOLDOWN_S},
+                    "ROUTE_SKIPPED_CAPACITY",
+                    {"native_id": entry.native_id, "group": entry.concurrency_group, "why": "throttled"},
                 )
-                self.sleep(THROTTLE_COOLDOWN_S)
+                passed_over.append(entry)
+                continue
             job_lane = urgency(job.get("lane"))
             job_priority = urgency(job.get("priority"))
             if not self.router.acquire(entry, self.leases, job_id,
@@ -2514,30 +2609,18 @@ class Supervisor:
                 else:
                     # Not a high-priority job waiting for strong route, or already waited:
                     # continue to next route
+                    if not is_local_route:
+                        passed_over.append(entry)
                     continue
-            # LOCAL_LAST: a local model runs only when every remote route is
-            # spent. One that is merely busy is waited for, one not tried yet
-            # goes first. Exceptions: a vision question for the local vision model,
-            # and the model the job asks for by name.
+            # LOCAL_LAST: a remote route not tried yet goes first. One that is busy or
+            # cooling down is not waited for. Exceptions: a vision question for the
+            # local vision model, and the model the job asks for by name.
             named = entry.native_id == requested
             if is_local_route and not named and not (job.get("needs_vision") and entry.route.get("vision")):
-                total_busy = busy_skips + busy_fallthroughs
                 if any(str(e.route.get("privacy_class") or "") != "local" for e in remaining):
                     self.router.release(entry)
                     remaining.append(entry)
                     continue
-                if total_busy > 0:
-                    self.emit(
-                        job_id,
-                        "LOCAL_LAST_REQUEUE",
-                        {"job_id": job_id, "native_id": entry.native_id,
-                         "exhausted_skips": exhausted_skips, "busy_skips": busy_skips,
-                         "exhausted_fallthroughs": exhausted_fallthroughs, "busy_fallthroughs": busy_fallthroughs},
-                    )
-                    # Nothing else is left but local routes: leave the loop and
-                    # let the common requeue below wait for the busy ones.
-                    self.router.release(entry)
-                    break
                 # Loading another model would throw out the one the household talks to: its voice
                 # assistant then waits a minute for each answer. Only that one is used.
                 household = household_chat_models()
@@ -2682,6 +2765,15 @@ class Supervisor:
                             "attempts": attempts,
                             "fallthroughs": fallthroughs,
                         }
+                    # SLOW_FIRST_WORD: rotate to next route without counting against limits.
+                    # The route is already cooled with 15-minute cooldown.
+                    if outcome.terminal.error_class == "slow_first_word":
+                        attempts -= entry.attempt_numbers - attempts_before
+                        entry.attempt_numbers = attempts_before
+                        carry_session = str((outcome.terminal.evidence or {}).get("session_id") or "")
+                        carry_why = "the previous route was slow to produce first words"
+                        remaining = self._fitting_first(job, remaining, keep=requested)
+                        break
                     # FALLTHROUGH with evidence for the free exhaustion certificate.
                     classification = self.router.evidence_class(outcome)
                     fallthroughs.append(
@@ -2867,6 +2959,39 @@ class Supervisor:
         reason = "every eligible route recorded a terminal outcome"
         self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
         return {"status": "failed", "reason": reason, "attempts": attempts, "fallthroughs": fallthroughs}
+
+    @staticmethod
+    def _has_a_model_before_the_local_one(job: dict[str, Any], remaining: list[PlanEntry], requested: str | None) -> bool:
+        """True while something is left that goes before a local model picked as the last one."""
+        return any(
+            str(entry.route.get("privacy_class") or "") != "local"
+            or entry.native_id == requested
+            or (job.get("needs_vision") and entry.route.get("vision"))
+            for entry in remaining
+        )
+
+    def _ask_again(self, job_id: str, entries: list[PlanEntry]) -> list[PlanEntry]:
+        """The passed-over models that can take the job after all, in their old order.
+
+        One that was only full is tried again as it is. One that was cooling down is
+        asked: many a cooldown is a guess, and the provider is back long before it ends.
+        """
+        now = self.clock()
+        cooling = [e for e in entries if e.is_cooling(now) or is_route_cooling(self.store, e.route_id, now)]
+        answering: set[str] = set()
+        if cooling and self.answering_now is not None:
+            try:
+                answering = self.answering_now([{**e.route, "id": e.route_id} for e in cooling])
+            except Exception:
+                log.exception("job %s: the models passed over could not be asked again", job_id)
+        for entry in cooling:
+            if entry.route_id in answering:
+                entry.cooldown_until = 0.0
+                self.store.execute("UPDATE route_health SET cooldown_until=NULL WHERE route_id=?", (entry.route_id,))
+        waiting = {entry.route_id for entry in cooling} - answering
+        back = [entry for entry in entries if entry.route_id not in waiting]
+        self.emit(job_id, "ROUTES_ASKED_AGAIN", {"asked": len(entries), "back": [entry.native_id for entry in back]})
+        return back
 
     def _requeues_after_attempts(self, job_id: str) -> int:
         """Requeues of runs that tried a route. Waiting for a slot is not a loop."""
@@ -3135,7 +3260,8 @@ class Supervisor:
             nudge = ""
             go_on = ""
             state = AttemptState(attempt_id=new_id("att"), entry=entry, started_at=self.clock(), prompt=prompt,
-                                 continue_session_id=carried)
+                                 continue_session_id=carried,
+                                 requested_native_id=self._requested_native_id_by_job.get(str(job["id"])))
             entry.attempt_numbers += 1
             # Parallel jobs each bind their own launcher (worktree log path);
             # the shared default serves inline runs that install none.
@@ -3185,6 +3311,8 @@ class Supervisor:
             exit_code = self._exit_code(handle)
             outcome = self._terminal_result(job, state, exit_code, report_path)
             error_class = outcome.terminal.error_class or ("ok" if outcome.terminal.ok else "unknown")
+            if stall_exhausted and state.slow_route:
+                error_class = "slow_first_word"
             self._close_attempt(job, state, exit_code, error_class)
             if restart and state.nudge_note:
                 entry.nudges += 1
@@ -3270,6 +3398,19 @@ class Supervisor:
                     ),
                 )
             if stall_exhausted:
+                if state.slow_route:
+                    # Slow first word on a queued route: fall through without counting
+                    # against attempt or fallthrough limits; route is already cooled.
+                    state.slow_route = False  # Reset for next attempt
+                    return AttemptOutcome(
+                        exit_code=exit_code,
+                        terminal=TerminalResult(
+                            ok=False,
+                            error_class="slow_first_word",
+                            detail="slow first word on queued route, rotating to next available",
+                            evidence={"session_id": state.session_id},
+                        ),
+                    )
                 # Two fresh restarts on this model already happened: fall
                 # through to the next route with evidence.
                 return AttemptOutcome(
@@ -3460,7 +3601,57 @@ class Supervisor:
                             None,
                         ),
                     )
-            if state.session_id:
+            if state.session_id and not state.slow_route:
+                # Slow-first-word probe: rotate only when another free route can take over.
+                # Never applies to local models or to a route the submitter named.
+                is_local_route = str(state.entry.route.get("privacy_class") or "") == "local"
+                requested = state.requested_native_id
+                is_named_route = bool(requested) and state.entry.native_id == requested
+                if not is_local_route and not is_named_route:
+                    slow_first_word_threshold = self.config.slow_first_word_s
+                    try:
+                        messages = self.harness.recent_messages(state.session_id, cwd=worktree, limit=20)
+                        slow_count, wait1, wait2 = steps_slow_first_word(
+                            messages, now, slow_first_word_threshold, since=state.started_at)
+                        state.queued_first_word = slow_count >= 2
+                        if slow_count == 2:
+                            plan = self._plans.get(job_id, [])
+                            has_other = any(
+                                other.route_id != state.entry.route_id and not other.is_cooling(now)
+                                for other in plan
+                            )
+                            if has_other:
+                                state.slow_route = True
+                                self.emit(
+                                    job_id,
+                                    "SLOW_ROUTE",
+                                    {
+                                        "native_id": state.entry.native_id,
+                                        "session_id": state.session_id,
+                                        "wait1_s": round(wait1, 1),
+                                        "wait2_s": round(wait2, 1),
+                                        "threshold_s": slow_first_word_threshold,
+                                    },
+                                )
+                                self.harness.interrupt_session(state.session_id, cwd=worktree)
+                                if handle is not None:
+                                    handle.terminate()
+                                self._cool_route(job_id, state.entry, 900.0)
+                                return False, True
+                            # No other route: stay put and suppress nudges while queued.
+                    except Exception as err:
+                        self.emit(
+                            job_id,
+                            "SLOW_ROUTE_PROBE_ERROR",
+                            {
+                                "native_id": state.entry.native_id,
+                                "session_id": state.session_id,
+                                "error": sanitize_error(str(err)),
+                            },
+                        )
+                else:
+                    state.queued_first_word = False
+
                 decision = watchdog.evaluate(state.session_id, worktree)
                 if now - watchdog.last_change >= PROVIDER_WAIT_S:
                     waiting = provider_wait(self._last_message(job_id, state), now)
@@ -3630,6 +3821,7 @@ class Supervisor:
                 state.session_id
                 and now - last_progress >= no_progress_limit
                 and state.entry.nudges < MAX_NUDGES
+                and not state.queued_first_word
                 and not self._busy_with_tool(job_id, state, now)
                 and not (
                     self._streaming(state, now)
@@ -3673,6 +3865,7 @@ class Supervisor:
             if (
                 not is_exempt_kind
                 and state.session_id
+                and not state.queued_first_word
                 and last_commit_at is not None
                 and last_worktree_edit_at is not None
                 and now - last_commit_at >= self.config.no_progress_terminate_s
@@ -4243,6 +4436,24 @@ class Supervisor:
                     None,
                 ),
             )
+
+    def _cool_route(self, job_id: str, entry: PlanEntry, cooldown_seconds: float) -> None:
+        """Set a cooldown on a route in store and in-memory plan entries."""
+        now = self.clock()
+        until = now + cooldown_seconds
+        set_route_cooldown(
+            self.store,
+            entry.route_id,
+            until,
+            now_epoch=now,
+            error_class="slow_first_word",
+            detail="slow_first_word",
+        )
+        # Update in-memory cooldown so the same job does not reselect this route.
+        entry.cooldown_until = until
+        for plan_entry in self._plans.get(job_id, []):
+            if plan_entry.route_id == entry.route_id:
+                plan_entry.cooldown_until = until
 
     def _session_for(self, job: dict[str, Any], entry: PlanEntry, wanted: str) -> tuple[str, str]:
         """The session this launch continues, or "" and the reason for a new one."""

@@ -3187,6 +3187,10 @@ DIRECT_LLAMA_FIELDS = {
     "repeat_penalty",
     "presence_penalty",
     "frequency_penalty",
+    "dry_multiplier",
+    "dry_base",
+    "dry_allowed_length",
+    "dry_penalty_last_n",
     "mirostat",
     "mirostat_tau",
     "mirostat_eta",
@@ -4405,7 +4409,18 @@ app = FastAPI(lifespan=lifespan)
 
 
 #: Requests that keep a model busy. When their caller hangs up, the work ends too.
-_ENDS_WITH_CALLER = {"/v1/chat/completions", "/v1/completions", "/api/chat", "/api/generate"}
+_ENDS_WITH_CALLER = {
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/api/chat",
+    "/api/generate",
+    "/v1/images/generations",
+    "/v1/images/edits",
+    "/v1/audio/music",
+}
+#: A page behind another server cannot hang up here itself. It names its request in this header and stops it by name.
+_CALLER_NAME_HEADER = b"x-stop-name"
+_named_callers: dict[str, asyncio.Event] = {}
 
 
 class EndWithCaller:
@@ -4425,13 +4440,18 @@ class EndWithCaller:
             await self.app(scope, receive, send)
             return
         messages: asyncio.Queue[dict] = asyncio.Queue()
-        left, answered = asyncio.Event(), False
+        left, answered, hung_up = asyncio.Event(), False, False
+        name = dict(scope.get("headers") or []).get(_CALLER_NAME_HEADER, b"").decode("latin-1")[:100]
+        if name:
+            _named_callers[name] = left
 
         async def pump() -> None:
+            nonlocal hung_up
             while True:
                 message = await receive()
                 messages.put_nowait(message)
                 if message["type"] == "http.disconnect":
+                    hung_up = True
                     left.set()
                     return
 
@@ -4457,9 +4477,13 @@ class EndWithCaller:
                 work.cancel()
                 with suppress(asyncio.CancelledError):
                     await work
+                if not hung_up:
+                    await JSONResponse(status_code=499, content={"error": "Stopped."})(scope, receive, send)
                 return
             await work
         finally:
+            if _named_callers.get(name) is left:
+                del _named_callers[name]
             for task in (work, reading, gone):
                 task.cancel()
             await asyncio.gather(work, reading, gone, return_exceptions=True)
@@ -6843,8 +6867,21 @@ _REFERENCE_IMAGE_FAMILIES = frozenset({"qwen-image"})
 _REFERENCE_MODEL_MARKERS = ("image-edit", "image_edit", "-edit-")
 
 
+def _photos_a_model_reads(model_name: str) -> int | None:
+    """How many photos the model's own profile says it reads (``reads_photos``), None when it says nothing."""
+    path = find_local_model_file(model_name) if model_name else None
+    said = get_model_profile(path).get("reads_photos") if path else None
+    return int(said) if isinstance(said, int) else None
+
+
 def _is_reference_model(model_name: str) -> bool:
-    """True only for models that can actually read a reference image."""
+    """True only for models that can actually read a reference image.
+
+    The model's own profile decides; without a word there, its name does.
+    """
+    said = _photos_a_model_reads(model_name)
+    if said is not None:
+        return said > 0
     normalized = (model_name or "").lower()
     if _model_family(model_name) not in _REFERENCE_IMAGE_FAMILIES:
         return False
@@ -6859,7 +6896,7 @@ def model_capabilities(model_name: str) -> dict[str, Any]:
         "model": model_name,
         "family": family or "unknown",
         "reference_images": can_reference,
-        "max_reference_images": 4 if can_reference else 0,
+        "max_reference_images": (_photos_a_model_reads(model_name) or 4) if can_reference else 0,
         "negative_prompt": family != "qwen-image",
     }
 
@@ -8215,7 +8252,7 @@ async def edit_images(request: Request) -> Response:
         # the picture server, which killed the picture somebody else was waiting for.
         my_turn = await sd_execution_lock.acquire()
         await let_people_go_first()
-        await ensure_sd_model_loaded(requested_model)
+        await _to_the_end(ensure_sd_model_loaded(requested_model))
         request_id = str(uuid.uuid4())[:8]
         register_active_request(
             request_id,
@@ -8424,7 +8461,7 @@ async def generate_images(request: Request) -> JSONResponse:
         # the picture server, which killed the picture somebody else was waiting for.
         my_turn = await sd_execution_lock.acquire()
         await let_people_go_first()
-        await ensure_sd_model_loaded(requested_model)
+        await _to_the_end(ensure_sd_model_loaded(requested_model))
 
         # Translate the OpenAI-shaped quality fields into the native block sd-server
         # actually reads (see extract_sd_native_params). Without this, steps, CFG,
@@ -8642,6 +8679,15 @@ async def admin_sd_health():
         "vram_used_mb": used_vram,
         "vram_free_mb": free_vram,
     }
+
+
+@app.post("/admin/stop/{name}")
+async def admin_stop(name: str):
+    """End the request that was sent with this name in ``X-Stop-Name``, as if its caller had hung up."""
+    left = _named_callers.get(name)
+    if left is not None:
+        left.set()
+    return {"stopped": left is not None}
 
 
 @app.post("/admin/sd/unload")
@@ -12189,14 +12235,32 @@ async def _unless_somebody_speaks(making):
     raise _SomebodySpeaks
 
 
+async def _to_the_end(doing):
+    """Loading or leaving a model is never broken off halfway: a cancelled request waits for it, then ends."""
+    work = asyncio.ensure_future(doing)
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait({work})
+        if not work.cancelled() and work.exception():
+            logger.warning("While a request ended: %r", work.exception())
+        raise
+
+
+async def _give_the_cards_back(leave) -> None:
+    async with backend_swap_lock:
+        await leave()
+
+
 async def _lend_the_cards(leave, lowest: int, needed) -> None:
     """Give the cards to requests from this priority on for as long as ``needed()`` says.
 
     The caller keeps its turn among the pictures.
     """
     global _cards_lent_from
-    async with backend_swap_lock:
-        await leave()
+    await _to_the_end(_give_the_cards_back(leave))
     try:
         async with active_sd_requests_lock:
             _cards_lent_from = lowest
@@ -12265,8 +12329,16 @@ async def _make_on_the_cards(prepare, make, leave):
         except _SomebodySpeaks:
             logger.info("Somebody speaks: the picture or song steps aside and is made again afterwards.")
             await _let_them_speak(leave)
-            await prepare()
-    return await make()
+            await _to_the_end(prepare())
+        except asyncio.CancelledError:
+            break
+    else:
+        with suppress(asyncio.CancelledError):
+            return await make()
+    # Closing the connection does not stop the engine: it would draw on, minutes long, for nobody.
+    logger.info("Nobody waits for the picture or song any more: it is stopped.")
+    await _to_the_end(_give_the_cards_back(leave))
+    raise asyncio.CancelledError
 
 
 async def _leave_picture_server() -> None:
@@ -15508,8 +15580,9 @@ async def list_vision_models() -> JSONResponse:
             if name:
                 loaded[name] = loaded.get(name, False) or router_entry_status(entry) == "loaded"
     names = sorted(loaded, key=lambda name: not loaded[name])
+    home = public_model_name((await resolve_router_model(HOME_MODEL, reload=False))["backend_model"]) if HOME_MODEL else ""
     return JSONResponse(content={"object": "list", "data": [
-        {"id": name, "object": "model", "loaded": loaded[name]} for name in names]})
+        {"id": name, "object": "model", "loaded": loaded[name], "home": name == home} for name in names]})
 
 
 async def loaded_models_from_router():

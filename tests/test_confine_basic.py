@@ -486,3 +486,18 @@ def test_a_marker_above_the_job_folders_does_not_open_them_all(tmp_path: Path, o
     r = _run(job, _write_probe(neighbour / "x.txt"), env_extra={"CURATOR_WORKTREE_ROOTS": str(roots)})
     assert r.returncode != 0
     assert not (neighbour / "x.txt").exists()
+
+
+def test_a_jobs_commands_do_not_reach_the_service_that_runs_the_jobs(tmp_path: Path) -> None:
+    """Curator's tests, run by a job, interrupted every review at work beside them (Dec 2026)."""
+    job = _make_job(tmp_path, "job")
+    outside = tmp_path.parent
+    env = {"CURATOR_WORKTREE_ROOTS": str(tmp_path), "OPENCODE_BIN": "opencode"}
+    assert _run(job, ["-c", "echo $OPENCODE_BIN"], env_extra=env).stdout.strip() == "/nonexistent/opencode"
+    assert _run(outside, ["-c", "echo $OPENCODE_BIN"], env_extra=env).stdout.strip() == "opencode"
+
+
+def test_this_suite_does_not_reach_the_live_service() -> None:
+    from curator.harness import OPENCODE_BIN
+
+    assert not Path(OPENCODE_BIN).exists() and shutil.which(OPENCODE_BIN) is None

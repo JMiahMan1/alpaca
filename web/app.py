@@ -318,6 +318,9 @@ def get_proxy_headers(extra_headers: dict[str, str] | None = None) -> dict[str, 
     # A job or tool that says it can wait is also background work for the model behind this page.
     if has_request_context() and request.headers.get("X-Priority"):
         headers.setdefault("X-Priority", request.headers["X-Priority"])
+    # Lets the page stop what it asked for (see /api/stop).
+    if has_request_context() and request.headers.get("X-Stop-Name"):
+        headers.setdefault("X-Stop-Name", request.headers["X-Stop-Name"])
     key = os.environ.get("ALPACA_API_KEY", "").strip()
     if key:
         headers.setdefault("Authorization", f"Bearer {key}")
@@ -3275,6 +3278,20 @@ def _with_qr_codes(answer: dict, qr_text: str, position: str, label: str) -> dic
     return answer
 
 
+@app.route("/api/stop/<name>", methods=["POST"])
+def stop_api(name: str):
+    """The Stop button, or the page being closed: end the request sent with this name in ``X-Stop-Name``."""
+    import httpx
+
+    if not re.fullmatch(r"[A-Za-z0-9-]{8,100}", name):
+        return jsonify({"error": "Not a name of a request."}), 400
+    try:
+        resp = httpx.post(f"{PROXY_URL}/admin/stop/{name}", headers=get_proxy_headers(), timeout=10.0)
+        return jsonify(resp.json()), resp.status_code
+    except Exception as e:
+        return jsonify({"error": f"It could not be stopped: {e}"}), 502
+
+
 @app.route("/api/sd/generate", methods=["POST"])
 def sd_generate_api():
     """Forward an image generation request to the proxy (auto-loads SD model and embeds QR code if requested)."""
@@ -3451,26 +3468,31 @@ def vision_ocr_api():
                     {"type": "text", "text": prompt},
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{page}"}},
                 ]
+                order = {
+                    "model": proxy_model,
+                    "messages": [{"role": "user", "content": content}],
+                    "max_tokens": 4000,
+                    "temperature": 0.1,
+                    # Copying words needs no thinking first, and thinking would use up the room.
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    # The engine then writes nothing but these fields, properly quoted.
+                    "response_format": {"type": "json_schema", "json_schema": {
+                        "name": "page", "strict": True, "schema": _OCR_SCHEMA}},
+                }
                 try:
-                    resp = client.post(
-                        f"{PROXY_URL}/v1/chat/completions",
-                        json={
-                            "model": proxy_model,
-                            "messages": [{"role": "user", "content": content}],
-                            "max_tokens": 4000,
-                            "temperature": 0.1,
-                            # Copying words needs no thinking first, and thinking would use up the room.
-                            "chat_template_kwargs": {"enable_thinking": False},
-                            # The engine then writes nothing but these fields, properly quoted.
-                            "response_format": {"type": "json_schema", "json_schema": {
-                                "name": "page", "strict": True, "schema": _OCR_SCHEMA}},
-                        },
-                        headers=get_proxy_headers(),
-                    )
-                    if resp.status_code == 200:
-                        raw_text = resp.json()["choices"][0]["message"]["content"] or ""
-                    else:
-                        error_details = f"Vision proxy returned HTTP {resp.status_code}: {resp.text[:200]}"
+                    # Written until the room was full: it repeats itself (a poster of two words, Dec 2026).
+                    # Once more then, this time with a penalty on repeating whole phrases.
+                    for more in ({}, {"dry_multiplier": 0.8, "dry_allowed_length": 6, "temperature": 0.3}):
+                        resp = client.post(
+                            f"{PROXY_URL}/v1/chat/completions", json={**order, **more}, headers=get_proxy_headers(),
+                        )
+                        if resp.status_code != 200:
+                            error_details = f"Vision proxy returned HTTP {resp.status_code}: {resp.text[:200]}"
+                            break
+                        choice = resp.json()["choices"][0]
+                        raw_text = choice["message"]["content"] or ""
+                        if choice.get("finish_reason") != "length":
+                            break
                 except Exception as exc:
                     error_details = str(exc)
 
@@ -4046,6 +4068,7 @@ def get_vision_models():
 
     # The proxy knows which models have a picture encoder and which one is in memory; names do not tell.
     in_memory: set[str] = set()
+    home = ""
     try:
         import httpx
 
@@ -4057,10 +4080,13 @@ def get_vision_models():
                 vision_models.append(name)
             if entry.get("loaded"):
                 in_memory.add(name)
+            if entry.get("home"):
+                home = name
     except Exception as e:
         print(f"Warning: vision model list unavailable: {e}")
 
-    # The one in memory answers in seconds; after that by parameter count, largest first.
+    # The home model reads on both cards; right after a picture it is back in seconds, while the small
+    # reader on the processor needs minutes. Then the one in memory, then by parameter count, largest first.
     def _sort_key(name: str) -> int:
         name_lower = name.lower()
         if "70b" in name_lower:
@@ -4077,7 +4103,7 @@ def get_vision_models():
             return 2
         return 1
 
-    vision_models.sort(key=lambda name: (name in in_memory, _sort_key(name)), reverse=True)
+    vision_models.sort(key=lambda name: (name == home, name in in_memory, _sort_key(name)), reverse=True)
     return jsonify({"models": vision_models})
 
 

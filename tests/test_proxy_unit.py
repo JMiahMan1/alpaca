@@ -5864,3 +5864,9 @@ async def test_loading_a_model_forgets_what_its_lane_held(beginnings, monkeypatc
     with suppress(Exception):
         await REAL_POST_ROUTER_MODEL_ACTION("load", {"model": "chat-model--latest"}, engine="main")
     assert alpaca_proxy._beginnings_read == {}
+
+
+def test_the_penalty_on_repeated_phrases_reaches_the_engine():
+    payload = {}
+    alpaca_proxy.apply_direct_llama_fields(payload, {"dry_multiplier": 0.8, "dry_allowed_length": 6, "unknown": 1})
+    assert payload == {"dry_multiplier": 0.8, "dry_allowed_length": 6}

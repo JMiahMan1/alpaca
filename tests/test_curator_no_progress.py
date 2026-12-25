@@ -55,7 +55,7 @@ def test_strong_route_wait_config(store):
 
     config = SupervisorConfig()
     assert config.strong_route_wait_s == STRONG_ROUTE_WAIT_S
-    assert config.strong_route_wait_s == 5 * 60  # 5 minutes default
+    assert config.strong_route_wait_s == 0  # a job never waits unless a person sets this
 
     os.environ["CURATOR_STRONG_ROUTE_WAIT_S"] = "600"  # 10 minutes
     try:
