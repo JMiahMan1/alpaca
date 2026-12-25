@@ -163,6 +163,68 @@ def test_every_script_of_a_game_can_be_read_by_a_browser(name, tmp_path):
         assert checked.returncode == 0, checked.stderr[:600]
 
 
+@pytest.fixture
+def phone_page(client):
+    """A page in a hidden browser, on a server of its own."""
+    from werkzeug.serving import make_server
+
+    sync_api = pytest.importorskip("playwright.sync_api")
+    server = make_server("127.0.0.1", 0, arcade_app.app, threaded=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    with sync_api.sync_playwright() as pw:
+        try:
+            browser = pw.chromium.launch()
+        except sync_api.Error:
+            try:
+                browser = pw.chromium.launch(channel="chrome")
+            except sync_api.Error:
+                server.shutdown()
+                pytest.skip("no browser here")
+
+        def start(game: str, width: int, height: int, start: str = "[data-fk=go]"):
+            page = browser.new_context(viewport={"width": width, "height": height}, is_mobile=True, has_touch=True).new_page()
+            page.goto(f"http://127.0.0.1:{server.server_port}/game/family-{game}/index.html?embed=1")
+            page.tap(start)
+            return page
+
+        yield start
+        browser.close()
+    server.shutdown()
+
+
+@pytest.mark.parametrize(("width", "height"), [(320, 568), (360, 740), (780, 360)])
+def test_a_garden_fills_the_phone_and_can_always_be_watered(phone_page, width, height):
+    page = phone_page("garden-pipes", width, height)
+    page.wait_for_function("window.__pipes && window.__pipes.board()")
+    found = page.evaluate("""() => {
+      const P = window.__pipes, a = P.area(), l = P.limits(), b = P.board();
+      let bad = 0;
+      for (let level = 1; level <= 8; level++) for (let i = 0; i < 6; i++) {
+        const g = P.generate(level, l.maxCols, l.maxRows, l.landscape);
+        if (!P.allWatered(g, P.flow(g, true)) || P.allWatered(g, P.flow(g, false))) bad++;
+      }
+      return { long: Math.max(b.L.W / a.w, b.L.H / a.h), fits: b.L.W <= a.w + 1 && b.L.H <= a.h + 1, cell: P.cellSize(), bad };
+    }""")
+    assert found["long"] >= 0.72 and found["fits"], found
+    assert found["cell"] >= 44, "a finger hits a pipe"
+    assert found["bad"] == 0
+
+
+def test_a_round_of_memory_meadow_is_won_by_tapping_and_leads_to_the_next(phone_page):
+    page = phone_page("memory-meadow", 360, 740)
+    page.wait_for_function("window.__meadow && window.__meadow.phase === 'play'")
+    page.wait_for_timeout(900)
+    faces: dict[str, list[dict]] = {}
+    for card in page.evaluate("window.__meadow.cards()"):
+        faces.setdefault(card["face"], []).append(card)
+    for pair in faces.values():
+        for card in pair:
+            page.touchscreen.tap(card["x"], card["y"])
+            page.wait_for_timeout(450)
+        page.wait_for_timeout(800)
+    page.wait_for_function("window.__meadow.level === 2", timeout=15000)
+
+
 def _hop(page, path):
     """Taps a move square by square, where the page draws them."""
     for square in path:
