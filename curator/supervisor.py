@@ -1242,8 +1242,8 @@ class MaintenanceStop(Exception):
 class WriterSurvived(Exception):
     """A writer is still active in the worktree after an interrupt.
 
-    Two models must never edit one worktree, so the job fails closed rather
-    than relaunching beside a live writer.
+    Two models must never edit one worktree, so the job goes back in line
+    rather than relaunching beside a live writer.
     """
 
 
@@ -2104,12 +2104,23 @@ class Supervisor:
             state = str(row["state"]) if row else "queued"
             return {"status": state, "maintenance_stop": True}
         except WriterSurvived:
-            self._set_state(job_id, "failed")
-            reason = "a writer is still active in the worktree after an interrupt"
-            self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
-            return {"status": "failed", "reason": reason}
+            return self._wait_for_the_old_writer(job_id, "a writer is still active in the worktree after an interrupt")
         finally:
             self._job_client.client = None
+
+    def _wait_for_the_old_writer(self, job_id: str, reason: str) -> dict[str, Any]:
+        """Back in line: a session that winds down is no fault of the job (61 jobs failed of it in Dec 2026).
+
+        Nothing starts beside a live writer; the next run looks again. The limit on
+        requeues stops a job whose writer never ends.
+        """
+        retry_after_s = min(REQUEUE_BACKOFF_MAX_S, REQUEUE_BACKOFF_S * 2 ** min(10, self._requeues_after_attempts(job_id)))
+        self._set_state(job_id, "queued")
+        self.emit(
+            job_id, "CAPACITY_REQUEUE",
+            {"job_id": job_id, "reason": reason, "attempts": 1, "retry_after_s": retry_after_s},
+        )
+        return {"status": "requeued", "reason": reason, "retry_after_s": retry_after_s}
 
     def _run(self, job_id: str, selection: Any) -> dict[str, Any]:
         job = self.job(job_id)
@@ -2187,11 +2198,9 @@ class Supervisor:
                     )
                     break
             else:
-                # Max wait exceeded - fail the job
-                self._set_state(job_id, "failed")
-                reason = f"a writer is still active in the worktree after {self.config.writer_max_wait_s}s wait"
-                self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
-                return {"status": "failed", "reason": reason}
+                return self._wait_for_the_old_writer(
+                    job_id, f"a writer is still active in the worktree after {self.config.writer_max_wait_s}s wait"
+                )
 
         # One job per worktree is a hard limit across processes, not just
         # inside the scheduler: a second run beside the first would have two

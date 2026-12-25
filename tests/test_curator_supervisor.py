@@ -626,7 +626,7 @@ def test_commit_a_correct_edit_refuses_weak_model_artifacts(store, worktree, har
 
 
 # --------------------------------------------------------------- worktree gate
-def test_a_second_writer_in_the_worktree_rejects_the_job(store, worktree, tmp_path, monkeypatch):
+def test_a_second_writer_in_the_worktree_makes_the_job_wait(store, worktree, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     clock = Clock()
     harness = StubbornHarness(worktree=worktree)
@@ -638,11 +638,15 @@ def test_a_second_writer_in_the_worktree_rejects_the_job(store, worktree, tmp_pa
 
     result = supervisor.run(job_id, selection(local_route_row(MODEL)))
 
-    assert result["status"] == "failed"
+    assert result["status"] == "requeued" and result["retry_after_s"] > 0
     assert result["reason"] == "a writer is still active in the worktree after 300s wait"
     assert harness.interrupted == ["ses_duplicate"]
-    assert supervisor.lines[-1].startswith("FAILED")
+    assert supervisor.job(job_id)["state"] == "queued"
     assert store.fetchone("SELECT * FROM attempts WHERE job_id=?", (job_id,)) is None
+    # The next run looks again, and goes on once the other writer has ended.
+    harness.sessions.clear()
+    assert supervisor.run(job_id, selection(local_route_row(MODEL))).get("reason") != result["reason"]
+    assert store.fetchone("SELECT * FROM attempts WHERE job_id=?", (job_id,)) is not None
 
 
 class TouchingHarness(FakeHarness):
