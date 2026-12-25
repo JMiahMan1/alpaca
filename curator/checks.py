@@ -486,6 +486,9 @@ def _report_field(report: Any, name: str, default: Any) -> Any:
     return getattr(report, name, default)
 
 
+_RUNS_TESTS = re.compile(r"(?i)test|spec|jest|mocha|playwright|cypress|gradle")
+
+
 def detect_test_failure_in_report(report: Any) -> list[str]:
     """Detect phrases in a worker report that indicate tests were not run or failed.
 
@@ -499,7 +502,8 @@ def detect_test_failure_in_report(report: Any) -> list[str]:
     # Check test_counts for 0 passed
     test_counts = _report_field(report, "test_counts", {}) or {}
     for cmd, count in test_counts.items():
-        if isinstance(count, int) and count == 0:
+        # A command that runs no tests has none that passed: `git diff --check` is not a failure.
+        if count == 0 and not isinstance(count, bool) and _RUNS_TESTS.search(str(cmd)):
             flags.append(f"test_counts.{cmd}: 0 passed")
 
     # Check remaining_issues for failure phrases (only the explicit ones)
