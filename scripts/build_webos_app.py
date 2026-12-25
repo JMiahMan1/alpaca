@@ -31,7 +31,7 @@ from PIL import Image, ImageDraw
 #: One source of truth for the app id.
 APP_ID = "com.alpaca.familygames"
 APP_TITLE = "Family Games"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 APP_VENDOR = "Alpaca"
 
 
@@ -238,7 +238,9 @@ def main():
       // The screensaver came up in the middle of a game: nobody presses the remote while a room plays on
       // phones. The TV asks before it starts one; while a game says it is being played (every half
       // minute) the answer is no. The menu alone still lets the screen rest.
-      var playedAt = 0, screenSaver = null;
+      // Under a new name each start: the TV keeps the name of a page that is gone, refuses it to the next
+      // one ("already registered") and then asks nobody.
+      var playedAt = 0, screenSaver = null, saverName = CLIENT + "." + Date.now();
       function ask (method, params, answer) {
         var Bridge = window.WebOSServiceBridge || window.PalmServiceBridge;
         if (!Bridge) return null;
@@ -252,10 +254,10 @@ def main():
         return call;
       }
       try {
-        screenSaver = ask("registerScreenSaverRequest", { subscribe: true, clientName: CLIENT }, function (reply) {
+        screenSaver = ask("registerScreenSaverRequest", { subscribe: true, clientName: saverName }, function (reply) {
           window.__screenSaver = reply;
           if (reply.timestamp === undefined) return;
-          ask("responseScreenSaverRequest", { clientName: CLIENT, ack: Date.now() - playedAt > 120000, timestamp: reply.timestamp });
+          ask("responseScreenSaverRequest", { clientName: saverName, ack: Date.now() - playedAt > 120000, timestamp: reply.timestamp });
         });
       } catch (e) {}
 
