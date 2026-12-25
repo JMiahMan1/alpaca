@@ -6867,8 +6867,21 @@ _REFERENCE_IMAGE_FAMILIES = frozenset({"qwen-image"})
 _REFERENCE_MODEL_MARKERS = ("image-edit", "image_edit", "-edit-")
 
 
+def _photos_a_model_reads(model_name: str) -> int | None:
+    """How many photos the model's own profile says it reads (``reads_photos``), None when it says nothing."""
+    path = find_local_model_file(model_name) if model_name else None
+    said = get_model_profile(path).get("reads_photos") if path else None
+    return int(said) if isinstance(said, int) else None
+
+
 def _is_reference_model(model_name: str) -> bool:
-    """True only for models that can actually read a reference image."""
+    """True only for models that can actually read a reference image.
+
+    The model's own profile decides; without a word there, its name does.
+    """
+    said = _photos_a_model_reads(model_name)
+    if said is not None:
+        return said > 0
     normalized = (model_name or "").lower()
     if _model_family(model_name) not in _REFERENCE_IMAGE_FAMILIES:
         return False
@@ -6883,7 +6896,7 @@ def model_capabilities(model_name: str) -> dict[str, Any]:
         "model": model_name,
         "family": family or "unknown",
         "reference_images": can_reference,
-        "max_reference_images": 4 if can_reference else 0,
+        "max_reference_images": (_photos_a_model_reads(model_name) or 4) if can_reference else 0,
         "negative_prompt": family != "qwen-image",
     }
 
