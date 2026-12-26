@@ -660,6 +660,7 @@
     var kinds = [], done = {}, i;
     for (i = 0; i < lines.length; i++) {
       var kind = lineSound(String(lines[i] || ""));
+      if (kind === "coin" && board && board.lapSound) continue;   // it sounds on the corner itself
       if (kind && !done[kind]) { done[kind] = true; kinds.push(kind); }   // one of each per update
     }
     if (!done.pay && !done.bankrupt && paid(room, lines)) kinds.push("pay");
@@ -1394,13 +1395,21 @@
      amounts change when they arrive. It waits for the piece to finish its walk. */
   function moneyMoves(room) {
     var was = board.cash, now = room.players.map(function (p) { return Number(p.cash) || 0; }), up = [], down = [], i;
+    var laps = lapPay(room);
     board.cash = now;
     if (!was || was.length !== now.length) { board.cashShown = now.slice(); return; }
+    // What Jubilee! pays is handed over on the corner itself (lapPaid); only the rest waits for the end of the walk.
+    if (TV.canShow()) {
+      was = was.slice();
+      for (var seat in laps) { was[seat] += laps[seat]; board.tokens[seat].pay = laps[seat]; }
+    }
     for (i = 0; i < now.length; i++) { if (now[i] > was[i]) up.push(i); else if (now[i] < was[i]) down.push(i); }
     if (!up.length && !down.length) return;
     var wait = walkSeconds() * 1000;
     if (!TV.canShow()) { settle(); return; }
     function settle() { board.cashShown = now.slice(); paintCash(); }
+    // The final amount holds what the corner paid: coins still on their way from there add nothing more.
+    function arrived(seat) { board.cashShown[seat] = now[seat]; if (board.tokens[seat]) board.tokens[seat].paying = 0; paintCash(); }
     setTimeout(function () {
       if (!board) return;
       var bank = board.pillsEl.querySelector(".pot") || board.center;
@@ -1409,7 +1418,7 @@
       down.forEach(function (seat) {
         var card = playerCard(seat); if (!card) return;
         TV.rise(card, "-$" + fmt(amount(seat)), "#ff8a8a");
-        board.cashShown[seat] = now[seat]; paintCash();
+        arrived(seat);
         if (!up.length) TV.coins(card, bank, { count: many(amount(seat)) });
         else up.forEach(function (to) { TV.coins(card, playerCard(to), { count: many(amount(to)) }); });
       });
@@ -1417,11 +1426,40 @@
         var card = playerCard(seat); if (!card) return;
         if (!down.length) TV.coins(bank, card, { count: many(amount(seat)) });
         setTimeout(function () {
-          board.cashShown[seat] = now[seat]; paintCash();
+          arrived(seat);
           var c = playerCard(seat); TV.bump(c); TV.rise(c, "+$" + fmt(amount(seat)), "#7ef0c8");
         }, 860);
       });
     }, wait);
+  }
+  /* Who has just passed Jubilee! and what it paid, for pieces that still have to step onto the corner. */
+  function lapPay(room) {
+    var seq = room.log_seq || 0, fresh = board.lapSeq == null ? 0 : seq - board.lapSeq, log = room.log || [], pay = {};
+    board.lapSeq = seq;
+    (fresh > 0 ? log.slice(-Math.min(fresh, log.length)) : []).forEach(function (line) {
+      var m = /^(.*) passes Jubilee! and collects \$(\d+)/.exec(String(line || ""));
+      if (m) room.players.forEach(function (p) {
+        var t = board.tokens[p.seat], ahead = t ? t.queue.map(placeOf).concat(t.dur ? [t.to] : []) : [];
+        if (p.name === m[1] && ahead.indexOf(0) >= 0) pay[p.seat] = Number(m[2]);
+      });
+    });
+    board.lapSound = Object.keys(pay).length > 0;
+    return pay;
+  }
+  /* The piece steps onto the corner: a small feast, and the money goes to its owner. */
+  function lapPaid(t, seat) {
+    var amount = t.pay, corner = tilePoint(0), card = playerCard(seat);
+    t.pay = 0; t.paying = amount;
+    TV.confetti(corner, { count: LOWFX ? 14 : 30, power: 24, colors: ["#ffc83d", "#fff8e7", seatColor(seat)] });
+    // Beside the corner, over the dark middle of the board: on the square it covered the name.
+    TV.rise({ x: corner.x - window.innerHeight * 0.45, y: corner.y - window.innerHeight * 0.16 }, "+$" + fmt(amount), "#ffd76a");
+    if (!card) return;
+    TV.coins(corner, card, { count: 8 });
+    setTimeout(function () {
+      if (!board) return;
+      if (t.paying) { t.paying = 0; board.cashShown[seat] += amount; paintCash(); }
+      TV.bump(playerCard(seat));
+    }, 860);
   }
   function paintCash() {
     if (!board || !lastRoom) return;
@@ -1576,6 +1614,7 @@
           t.shown = t.to; t.dur = 0; t.lift = 0;
           // Each hop pops; the last one lands; onto Jubilee, the coin.
           if (t.to === 0) playSfx("coin"); else walkSound(t);
+          if (t.to === 0 && t.pay) lapPaid(t, Number(seat));
           if (t.queue.length) nextHop(t);
         }
         if (!t.dur && t.queue.length && now >= t.next) nextHop(t);
