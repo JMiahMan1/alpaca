@@ -199,7 +199,7 @@ def main():
       // Back on the page's first screen: the page itself cannot close the app.
       window.addEventListener("message", function (event) {
         if (event.origin !== new URL(SERVER).origin || !event.data) return;
-        if (event.data.familyGames === "back") exitApp();
+        if (event.data.familyGames === "back" || event.data.familyGames === "exit") exitApp();
         if (event.data.familyGames === "playing") playedAt = Date.now();
       });
 
@@ -293,7 +293,6 @@ def main():
   <tizen:privilege name="http://tizen.org/privilege/tv.inputdevice"/>
   <tizen:privilege name="http://tizen.org/privilege/power"/>
   <access origin="{server_addr}" subdomains="true"/>
-  <access origin="*" subdomains="true"/>
 </widget>"""
 
         config_path = build_dir / "config.xml"

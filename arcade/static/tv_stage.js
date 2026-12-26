@@ -184,14 +184,17 @@
   S.keyName = function (e) { return e.key === "GoBack" || e.key === "BrowserBack" ? "back" : KEYS[e.keyCode] || ""; };
   S.remoteSeen = S.inApp;
   var onKey = null;
-  /* fn(name) returns true when it used the key. Back that nobody uses leads out of the page. */
+  /* fn(name) returns true when it used the key. Back that nobody uses means "go back", and only on the
+     app's first page does it mean "close the app" (see S.exitApp). */
   S.onKey = function (fn) { onKey = fn; };
   document.addEventListener("keydown", function (e) {
     var name = S.keyName(e);
     if (!name) return;
     S.remoteSeen = true;
-    if (onKey && onKey(name)) e.preventDefault();
-    else if (name === "back" && S.inApp) { e.preventDefault(); S.leave(); }
+    if (onKey && onKey(name)) { e.preventDefault(); return; }
+    if (name !== "back" || !S.inApp) return;
+    e.preventDefault();
+    if (firstPage) S.exitApp(); else S.leave();
   });
   /* Samsung Tizen: register media/colour keys when available. Back (10009) is already in KEYS. */
   (function registerSamsungKeys() {
@@ -238,16 +241,29 @@
     clearTimeout(saverOver);
     saverOver = setTimeout(function () { tizenScreensaver(true); }, 120000);
   };
+  /* Leave this room or this game: tell the app (and the TV home inside it) that we are going back.
+     Nothing more: a game page, a room being left and the end of a game all come through here, and none
+     of them may close the app. */
   S.leave = function () {
     tizenScreensaver(true);
     clearTimeout(saverOver);
     window.parent.postMessage({ familyGames: "back" }, "*");
-    /* Samsung Tizen app: exit when Back is pressed on an unhandled first page. */
+  };
+  /* The app's own first page (the TV home) says so once; a game page never does. Back that the first
+     page leaves unused closes the app; Back on any other page only asks to go back. */
+  var firstPage = false;
+  S.isFirstPage = function () { firstPage = true; };
+  S.exitApp = function () {
+    tizenScreensaver(true);
+    clearTimeout(saverOver);
+    /* Samsung Tizen app: close it. LG and other TVs are closed by their own app page. */
     try {
       if (window.tizen && window.tizen.application && window.tizen.application.getCurrentApplication) {
         window.tizen.application.getCurrentApplication().exit();
+        return;
       }
     } catch (e) { /* not a Tizen app */ }
+    try { window.top.postMessage({ familyGames: "exit" }, "*"); } catch (e) { /* not in an app */ }
   };
   /* The nearest of ``items`` ({x, y}) from ``from`` in the direction of an arrow key. */
   S.nearest = function (items, from, key) {
