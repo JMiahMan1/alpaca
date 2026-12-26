@@ -199,22 +199,32 @@ env.result.registered = registered;
 env.result.back10009 = env.window.TVStage.keyName({ keyCode: 10009, key: '' });
 env.result.goBack = env.window.TVStage.keyName({ keyCode: 0, key: 'GoBack' });
 
-// Back walks from a game to the list and then exits the app.
-// Simulate: app in TV mode (inApp true by setting parent!=window already), first key handled by game (returns true),
-// second key not handled -> S.leave() posts back and exits.
+// Back from a game page: never closes the app. Leaving a room and the end of a game alike only go back.
+// Simulate: a game page handles the first back itself, then leaves the rest to the shared fallback.
 env.window.TVStage.onKey(function(name) {
   // First back is consumed by the game (e.g. goes from game screen to list)
   if (name === 'back' && !env.result.gameHandledOnce) { env.result.gameHandledOnce = true; return true; }
   return false;
 });
-// First back: handled by game.
+// First back: handled by the game.
 env.fireKey(10009, '');
 env.result.exitedAfterGameBack = exited;
 env.result.messagesAfterGameBack = env.result.messages.slice();
-// Second back: not handled by game, falls through to leave() which posts + exits.
+// Second back: not handled by the game. A game page is on screen, so it only asks to go back.
 env.fireKey(10009, '');
 env.result.exitedAfterSecondBack = exited;
 env.result.messagesAfterSecondBack = env.result.messages.slice();
+
+// The same for the helpers a game page calls: leaving a room and the end of a game.
+env.window.TVStage.leave();
+env.result.exitedAfterLeave = exited;
+env.result.messagesAfterLeave = env.result.messages.slice();
+
+// The app's first page: Back that it leaves unused closes the app, exactly once.
+env.window.TVStage.isFirstPage();
+env.fireKey(10009, '');
+env.result.exitedAfterFirstPageBack = exited;
+env.result.messagesAfterFirstPageBack = env.result.messages.slice();
 
 // Screensaver: playing() turns off, leaving/resting turns on again.
 env.window.TVStage.playing();
@@ -241,9 +251,14 @@ console.log(JSON.stringify({ missing: missing.result, throwing: throwing.result,
     assert env["goBack"] == "back"
     # first back consumed by game, no exit
     assert env["exitedAfterGameBack"] == 0
-    # second back exits app
-    assert env["exitedAfterSecondBack"] == 1
+    # a game page is still on screen: the next back only asks to go back, never closes the app
+    assert env["exitedAfterSecondBack"] == 0
     assert {"familyGames": "back"} in env["messagesAfterSecondBack"]
+    # leaving a room and the end of a game never close the app either
+    assert env["exitedAfterLeave"] == 0
+    assert {"familyGames": "back"} in env["messagesAfterLeave"]
+    # only the app's own first page closes it, and it does so exactly once
+    assert env["exitedAfterFirstPageBack"] == 1
     # screensaver turned off in a game and on again after leaving
     assert 0 in env["screensaverAfterPlaying"]
     assert env["screensaverAfterLeave"][-1] == 1
