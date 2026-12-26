@@ -687,6 +687,34 @@ class TestCodeReviewAPIIntegration:
         backlog = response.json()
         assert backlog["awaiting_review_count"] >= 1
 
+    def test_approved_work_can_be_sent_back_until_it_is_merged(self, tmp_path: Path):
+        client, store, _api = create_test_app(tmp_path)
+        repo_path, _remote_path, base_sha = setup_git_repo_with_remote(tmp_path)
+        head_sha = commit_file_to_repo(repo_path, "feature.py", "x = 1\n", "Add feature")
+        store.execute(
+            """INSERT INTO jobs (id, worktree, branch, base_sha, state, brief_path, created_at, updated_at, kind, title)
+               VALUES ('job_back', ?, 'feature-branch', ?, 'done', '/tmp/brief.md', '2024-01-01', '2024-01-01', 'backend_agentic', 'T')""",
+            (repo_path, base_sha),
+        )
+
+        def verdict(kind, key):
+            return client.post("/api/jobs/job_back/verdict", json={
+                "verdict": kind, "body": "It gives the key to everybody", "head_sha": head_sha, "author": "p", "idempotency_key": key})
+
+        def facts():
+            return client.get("/api/jobs/job_back/diff").json()["review"]
+
+        assert verdict("send_back", "1").status_code == 409, "nothing waits to be merged"
+        store.execute("INSERT INTO landings (job_id, sha, state, queued_at, updated_at) VALUES ('job_back', ?, 'checks', '2024', '2024')", (head_sha,))
+        assert facts()["can_take_back"] is True
+        assert verdict("approve", "2").status_code == 409
+        assert verdict("send_back", "3").json()["state"] == "queued"
+        assert store.fetchone("SELECT state FROM landings")["state"] == "taken back"
+        store.execute("UPDATE jobs SET state='done'")
+        store.execute("UPDATE landings SET state='merged'")
+        assert facts()["can_take_back"] is False
+        assert verdict("disapprove", "4").status_code == 409, "it is merged"
+
     def test_stale_local_main_with_newer_origin_main(self, tmp_path: Path):
         """
         Test b: a stale local main with a newer origin/main.

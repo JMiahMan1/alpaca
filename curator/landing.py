@@ -23,6 +23,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.request
 from collections.abc import Callable
@@ -83,12 +84,17 @@ class GitError(RuntimeError):
     pass
 
 
+#: Approved, and not on the base branch yet.
+_ON_THE_WAY = ("waiting", "checks", "needs a person", "reviewed again")
+
+
 class Landing:
     def __init__(self, store: Store, send_back: SendBack, needs_person: Callable[[str, str], None],
                  *, fetch: Fetch = read_github, address: Callable[[str], str] = push_address,
                  now: Callable[[], float] = time.time) -> None:
         self.store, self.send_back, self.needs_person = store, send_back, needs_person
         self.fetch, self.address, self.now = fetch, address, now
+        self._busy = threading.Lock()  # nobody can take work back while it is being pushed
 
     # What to land ---------------------------------------------------------
 
@@ -100,6 +106,22 @@ class Landing:
             " queued_at=excluded.queued_at, updated_at=excluded.updated_at WHERE landings.sha<>excluded.sha",
             (job_id, sha, utc_now_iso(), utc_now_iso()),
         )
+
+    def on_the_way(self, job_id: str) -> str:
+        """In which state the approved work waits to be merged; empty when it is merged or was never queued."""
+        row = self.store.fetchone("SELECT state FROM landings WHERE job_id=?", (job_id,)) or {}
+        return str(row.get("state") or "") if row.get("state") in _ON_THE_WAY else ""
+
+    def take_back(self, job_id: str) -> bool:
+        """A person changed their mind: approved work that is not merged yet does not land. False: it is too late."""
+        with self._busy:
+            row = self.store.fetchone("SELECT * FROM landings WHERE job_id=?", (job_id,))
+            if not row or row["state"] not in _ON_THE_WAY:
+                return False
+            if row.get("merged_sha"):
+                self._remove_branch(row, self._folder(row))
+            self._set(row, "taken back", "a person took the approval back")
+            return True
 
     def _find_approved(self) -> None:
         """Work that Curator's own review approved since landing was switched on."""
@@ -163,7 +185,10 @@ class Landing:
 
     def _guarded(self, row: dict[str, Any], step: Callable[[dict[str, Any]], None]) -> None:
         try:
-            step(row)
+            with self._busy:
+                now = self.store.fetchone("SELECT state FROM landings WHERE job_id=?", (row["job_id"],)) or {}
+                if now.get("state") == row["state"]:  # not taken back since the list was read
+                    step(row)
         except Exception as exc:  # the network or GitHub: looked at again on the next pass
             log.warning("landing of %s: %s", row["job_id"], str(exc)[:300])
 

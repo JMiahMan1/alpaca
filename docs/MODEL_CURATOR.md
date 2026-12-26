@@ -1717,6 +1717,8 @@ recorded session ids. OpenCode session behavior is unchanged.
   Red: one more run, then the same job gets the failing checks back. A conflict goes back to the same job too.
   Sent back and finished again without a new commit counts as not done: it goes back with the same points, and after
   the third time a person looks at it.
+  A person can take an approval back until the work is on the base branch: "Send back to AI" and "Disapprove" stay on the
+  review page of a finished job that is still on its way, and the verdict API accepts them (409 once it is merged).
   Changes to `.github/workflows` always wait for a person. One job at a time per repository. Work approved before landing
   was switched on is left alone, and so is work a person finished (`accepted_with_fixes`). Deploying is not part of it.
 - **AI review** runs once per finished job, skips reviewers that are cooling down, and records
