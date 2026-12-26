@@ -57,7 +57,7 @@ from .harness import (
 from .harness import session_id as raw_session_id
 from .lessons import job_lessons
 from .look import add_ui_job_instructions, household_chat_models
-from .lost_code import lost_code
+from .lost_code import lost_breakpoints, lost_code
 from .own_changes import comparison_point, own_commits, project_from_worktree
 from .pricing import calculate_cost_microusd, extract_session_tokens, resolve_commercial_rates
 from .probes import ProbeRunner, classify_output, parse_reset, provider_words, sanitize_error
@@ -4363,6 +4363,7 @@ class Supervisor:
         except OSError:
             brief = ""
         reasons.extend(lost_code(files, brief))
+        reasons.extend(lost_breakpoints(files))
         leaks = _task_brief_artifacts(
             worktree,
             job.get("brief_path") or "",
