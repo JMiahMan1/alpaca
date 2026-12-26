@@ -1881,6 +1881,21 @@ It uses the same routes as the dashboard (`ALPACA_WEB_URL`, default `http://alpa
 only inside the job's folder, and asks for everything as background work: people and the voice assistant go
 first.
 
+## 23.5 Looking back on merged work
+
+When no job waits or runs, Curator reads its merged work once more, the newest first (`curator/look_back.py`).
+A free online reviewer that neither wrote nor reviewed the change sees it beside the project as it is today and names
+at most one fault, the worst. A second, different reviewer is asked whether exactly that happens. Only when it says so
+does an ordinary job repair it, in a fresh folder, with a test that fails first, its own review and its own merge.
+One such repair is open at a time.
+
+It never holds up a job: it takes no coder's place, and a job that arrives in the meantime starts at once. Every
+merged work is looked at once. At most `CURATOR_LOOK_BACKS_A_DAY` works are read in 24 hours (default 8, 0 turns it
+off), because the reviewers share their free requests with the jobs. Private work is never sent anywhere.
+
+The job overview shows it as `look_back`: `nothing found`, `named` (waits for the second opinion), `not confirmed`,
+`confirmed` with the job that repairs it, or `not looked at` with the reason. The event is `LOOKED_BACK`.
+
 ## 24. Brief rules on this change
 
 The Samsung TV app work (`scripts/build_tizen_app.py`, `scripts/app_icon.py`, `arcade/static/tv_stage.js`, `docs/family_games.md`) follows the standing brief rules:

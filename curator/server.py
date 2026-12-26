@@ -87,7 +87,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import __version__, landing, leftovers, self_recovery
+from . import __version__, landing, leftovers, look_back, self_recovery
 from .api import (
     HARNESS_NAMES,
     HARNESS_REGISTRY,
@@ -1065,6 +1065,9 @@ def create_app(
             threading.Thread(
                 target=landing_loop, args=(stop_sweep, 30.0), name="curator-landing", daemon=True
             ).start()
+            threading.Thread(
+                target=look_back_loop, args=(stop_sweep, 60.0), name="curator-look-back", daemon=True
+            ).start()
         # Maintenance drain loop: its own thread (not the watchdog). At the
         # deadline it stops each running job through stop_for_maintenance.
         threading.Thread(
@@ -1810,6 +1813,23 @@ def create_app(
     lander = landing.Landing(curator.store, send_back_from_landing, landing_needs_person)
     app.state.lander = lander
 
+    def nothing_to_do() -> bool:
+        with pending_lock:
+            if pending or is_drain_active():
+                return False
+        return not curator.store.fetchone(
+            "SELECT 1 FROM jobs WHERE state NOT IN ('done','cancelled','failed','rejected','needs_human','awaiting_review') LIMIT 1")
+
+    looker = look_back.LookBack(curator, nothing_to_do, lambda body: app.state.submit_job(body))
+
+    def look_back_loop(stop: threading.Event, interval: float) -> None:
+        while not stop.wait(interval):
+            try:
+                looker.tick()
+            except Exception:
+                log.exception("looking back on merged work failed")
+                looker.rest_until = time.time() + look_back.NOBODY_S
+
     def landing_loop(stop: threading.Event, interval: float) -> None:
         while not stop.wait(interval):
             if is_drain_active():
@@ -2450,6 +2470,8 @@ def create_app(
             "title": job.get("title") or run.title,
             "links": {"job": f"/api/jobs/{job_id}", "events": f"/api/jobs/{job_id}/events"},
         }
+
+    app.state.submit_job = submit_job_payload
 
     @app.post("/api/jobs", dependencies=auth, status_code=202)
     async def submit_job(request: Request) -> dict[str, Any]:
