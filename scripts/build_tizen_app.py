@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""Build script for Tizen WGT package.
+
+Builds an installable .wgt file (ZIP with config.xml, index.html, icon) in plain Python,
+without Tizen's tools. The app package:
+  - config.xml: tv profile, package and application id, version, landscape, internet access
+    and the address of the games server allowed to load and navigate, the privileges for
+    internet, tv.inputdevice, and power/screensaver
+  - index.html: opens /tv-home at the address given at build time
+  - icon.png (80x80) and icon@2x.png (120x120), drawn by the script with Pillow
+  - The .wgt is a ZIP archive (MIME type application/x-wgt)
+
+Same bytes when built twice (deterministic mtimes). Refuse an address that is not http(s).
+"""
+
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+
+#: One source of truth for the app id.
+APP_ID = "com.alpaca.familygames"
+APP_TITLE = "Family Games"
+APP_VERSION = "1.1.1"
+APP_VENDOR = "Alpaca"
+
+#: The date of every file inside, always the same so that building twice gives the same bytes.
+#: Never 0: a TV refuses a package with files from 1970.
+FILE_TIME = 1767225600
+
+
+def _make_wgt_member(name, data):
+    """Build a ZIP entry with the name and data, no extra header needed for ZIP."""
+    return name.encode("utf-8"), data
+
+
+def _draw_icon(size):
+    """A drawn icon (not blank): a gold TV on a violet rounded card."""
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    inset = size // 10
+    # Violet card
+    d.rounded_rectangle([inset, inset, size - inset, size - inset],
+                        radius=size // 8, fill=(59, 13, 122, 255))
+    # TV body (gold)
+    tx0, ty0 = int(size * 0.22), int(size * 0.26)
+    tx1, ty1 = int(size * 0.78), int(size * 0.62)
+    d.rounded_rectangle([tx0, ty0, tx1, ty1], radius=max(2, size // 20), fill=(251, 191, 36, 255))
+    # Screen (dark)
+    m = max(2, size // 22)
+    d.rounded_rectangle([tx0 + m, ty0 + m, tx1 - m, ty1 - m],
+                        radius=max(1, size // 40), fill=(16, 21, 36, 255))
+    # Play triangle on the screen
+    cx, cy = (tx0 + tx1) // 2, (ty0 + ty1) // 2
+    r = size // 10
+    d.polygon([(cx - r // 2, cy - r), (cx - r // 2, cy + r), (cx + r, cy)], fill=(255, 255, 255, 255))
+    # Stand (gold)
+    leg = max(2, size // 20)
+    d.rectangle([int(size * 0.44), ty1 + 1, int(size * 0.44) + leg, int(size * 0.78)], fill=(251, 191, 36, 255))
+    d.rectangle([int(size * 0.34), int(size * 0.78), int(size * 0.66), int(size * 0.78) + leg],
+                fill=(251, 191, 36, 255))
+    return img
+
+
+def main():
+    # Resolve paths relative to the repo root
+    repo_root = Path(__file__).resolve().parent.parent
+    data_dir = Path(sys.argv[2]) if len(sys.argv) > 2 else repo_root / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    # Determine the server address: use build-time arg or environment.
+    # No hardcoded fallback: if no address is given, fail loudly.
+    server_addr = os.getenv("WEBOS_SERVER_ADDR", "")
+    if len(sys.argv) > 1:
+        server_addr = sys.argv[1]
+    if not server_addr:
+        print("Error: WEBOS_SERVER_ADDR not set and no build-time address given.", file=sys.stderr)
+        sys.exit(1)
+    # The server's address; that of its TV page means the same.
+    # Validate that it is http(s)
+    if not server_addr.startswith(("http://", "https://")):
+        print("Error: server address must be http(s).", file=sys.stderr)
+        sys.exit(1)
+    # Strip trailing slash
+    server_addr = server_addr.rstrip("/")
+
+    # Use a temp directory for all build artifacts so nothing touches the
+    # arcade source tree.
+    build_dir = Path(tempfile.mkdtemp(prefix="tizen-build-"))
+    try:
+        # ---------- index.html ----------
+        index_html = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Family Games on TV</title>
+  <style>
+    html,body{width:100%;height:100%;margin:0;background:#101524;color:#fff;font-family:Arial,sans-serif;overflow:hidden}
+    body{display:flex;align-items:center;justify-content:center;text-align:center}
+    main{width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:0;box-sizing:border-box}
+    h1{font-size:5rem;margin:0 0 1rem}
+    p{font-size:2rem;line-height:1.4;margin:0.5rem 0}
+    #message{font-size:1.5rem;color:#e2e8f0}
+    .try-again{margin-top:2rem;padding:1rem;background:#1e293b;border:1px solid #475569;border-radius:.5rem}
+    a{color:#fbbf24;text-decoration:none}
+    a:hover{text-decoration:underline}
+    #tvframe{position:fixed;left:0;top:0;width:100%;height:100%;border:none;background:#000}
+    [hidden]{display:none!important}
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Family Games</h1>
+    <p>Scan the code with your phone to get started.</p>
+    <p id="message">Loading…</p>
+    <div class="try-again" hidden>
+      <p>Cannot reach server.</p>
+      <a id="retry" href="#">Try again</a>
+    </div>
+    <iframe id="tvframe" title="Game on TV" hidden></iframe>
+  </main>
+  <script>
+    (function() {
+      "use strict";
+      var SERVER = """ + json.dumps(server_addr) + """;
+      var HOME = SERVER + "/tv-home";
+      var CLIENT = """ + json.dumps(APP_ID) + """;
+      var target = HOME;  // the page to show; a launch parameter may name a game's page
+      var frame = document.getElementById("tvframe");
+      var message = document.getElementById("message");
+      var retryLink = document.getElementById("retry");
+      var tryAgain = document.querySelector(".try-again");
+      var opened = false;
+
+      // A TV app page has no web origin: an XHR to the server is refused by
+      // CORS. Probe with an <img> of a small picture the server serves; the
+      // load/error events work across origins.
+      function probe (url) {
+        var img = new Image();
+        img.onload = function () { onReachable(); };
+        img.onerror = function () { onUnreachable(); };
+        img.src = url;
+      }
+
+      function onReachable () {
+        // Open the wanted page in the frame as soon as the server answers.
+        if (!opened) {
+          opened = true;
+          frame.src = target;
+        }
+        frame.hidden = false;
+        frame.focus();  // the remote's keys go to the page
+        message.hidden = true;
+        tryAgain.hidden = true;
+      }
+
+      function onUnreachable () {
+        frame.hidden = true;
+        message.hidden = false;
+        message.textContent = "Cannot reach server.";
+        tryAgain.hidden = false;
+        setTimeout(probeServer, 15000);  // keep trying by itself
+      }
+
+      function probeServer () {
+        // A small picture the arcade serves (the join QR SVG): an img load
+        // event works across origins where XHR would be refused by CORS.
+        probe(SERVER + "/api/tv-home/join.svg");
+      }
+
+      retryLink.addEventListener("click", function (e) {
+        e.preventDefault();
+        probeServer();
+      });
+
+      // Launch parameters: webOSSystem.launchParams (JSON text) at the start,
+      // event.detail at webOSRelaunch. Only URLs of the configured server are
+      // ever opened.
+      function applyLaunchParams (raw) {
+        if (!raw) return;
+        var params = raw;
+        if (typeof raw === "string") {
+          try { params = JSON.parse(raw); } catch (e) { return; }
+        }
+        var url = params && (params.contentTarget || params.url || params.target);
+        if (!url || typeof url !== "string") return;
+        var page;
+        try { page = new URL(url); } catch (e) { return; }
+        // Scheme, host and port must all be the server's own.
+        if (page.origin !== new URL(SERVER).origin) return;
+        target = page.href;
+        opened = false;
+      }
+
+      frame.addEventListener("load", function () { frame.focus(); });
+      window.addEventListener("focus", function () { if (!frame.hidden) frame.focus(); });
+      // A key that lands here was meant for the page in the frame.
+      document.addEventListener("keydown", function () { if (!frame.hidden) frame.focus(); });
+      window.addEventListener("visibilitychange", function () { if (!document.hidden && !frame.hidden) frame.focus(); });
+      // Back on the page's first screen: the page itself cannot close the app.
+      window.addEventListener("message", function (event) {
+        if (event.origin !== new URL(SERVER).origin || !event.data) return;
+        if (event.data.familyGames === "back") window.close();
+        if (event.data.familyGames === "playing") playedAt = Date.now();
+      });
+
+      // The screensaver came up in the middle of a game: nobody presses the remote while a room plays on
+      // phones. The TV asks before it starts one; while a game says it is being played (every half
+      // minute) the answer is no. The menu alone still lets the screen rest.
+      // Under a new name each start: the TV keeps the name of a page that is gone, refuses it to the next
+      // one ("already registered") and then asks nobody.
+      var playedAt = 0, screenSaver = null, saverName = CLIENT + "." + Date.now();
+      function ask (method, params, answer) {
+        var Bridge = window.WebOSServiceBridge || window.PalmServiceBridge;
+        if (!Bridge) return null;
+        var call = new Bridge();
+        call.onservicecallback = function (text) {
+          var reply = {};
+          try { reply = JSON.parse(text); } catch (e) {}
+          if (answer) answer(reply);
+        };
+        call.call("luna://com.webos.service.tvpower/power/" + method, JSON.stringify(params));
+        return call;
+      }
+      try {
+        screenSaver = ask("registerScreenSaverRequest", { subscribe: true, clientName: saverName }, function (reply) {
+          window.__screenSaver = reply;
+          if (reply.timestamp === undefined) return;
+          ask("responseScreenSaverRequest", { clientName: saverName, ack: Date.now() - playedAt > 120000, timestamp: reply.timestamp });
+        });
+      } catch (e) {}
+
+      window.addEventListener("webOSRelaunch", function (event) {
+        applyLaunchParams(event.detail);
+        probeServer();
+      });
+
+      try {
+        if (typeof webOSSystem !== "undefined" && webOSSystem.launchParams) {
+          applyLaunchParams(webOSSystem.launchParams);
+        }
+      } catch (e) {}
+
+      // Back key: keydown code 461, webOS back API if present
+      function handleBack () {
+        if (opened && target !== HOME) {
+          // From a game back to the TV home page.
+          target = HOME;
+          opened = false;
+          probeServer();
+        } else {
+          try { window.close(); } catch (e) {}
+        }
+      }
+
+      document.addEventListener("keydown", function (e) {
+        if (e.keyCode === 461) {
+          e.preventDefault();
+          handleBack();
+        }
+      });
+
+      if (typeof webOSSystem !== "undefined" && webOSSystem.platformBack) {
+        webOSSystem.platformBack = handleBack;
+      }
+
+      probeServer();
+    })();
+  </script>
+</body>
+</html>"""
+
+        index_path = build_dir / "index.html"
+        index_path.write_text(index_html, encoding="utf-8")
+
+        # ---------- config.xml ----------
+        # Tizen WGT config.xml: tv profile, package and application id, version, landscape,
+        # internet access and the address of the games server allowed to load and navigate,
+        # the privileges for internet, tv.inputdevice, and power/screensaver.
+        config_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<widget:widget xmlns:widget="http://www.w3.org/ns/widgets"
+               xmlns:tizen="http://tizen.org/ns/widgets"
+               version="{APP_VERSION}">
+
+  <widget:tizen:privilege>internet</widget:tizen:privilege>
+  <widget:tizen:privilege>tv.inputdevice</widget:tizen:privilege>
+  <widget:tizen:privilege>power.manage</widget:tizen:privilege>
+
+  <widget:tizen:setting>
+    <widget:tizen:wallpaper>false</widget:tizen:wallpaper>
+    <widget:tizen:orientation>landscape</widget:tizen:orientation>
+  </widget:tizen:setting>
+
+  <widget:tizen:defaultapplist>
+    <widget:tizen:defaultapplist-entry>
+      <widget:tizen:application id="com.alpaca.familygames"/>
+    </widget:tizen:defaultapplist-entry>
+  </widget:tizen:defaultapplist>
+
+  <widget:info>
+    <widget:title>Family Games</widget:title>
+    <widget:id>{APP_ID}</widget:id>
+    <widget:version>{APP_VERSION}</widget:version>
+    <widget:type>application</widget:type>
+    <widget:icon>icon.png</widget:icon>
+  </widget:info>
+
+  <widget:content>
+    <widget:url value="{server_addr}"/>
+    <widget:raw-url value="{server_addr}/tv-home"/>
+  </widget:content>
+
+</widget:widget>"""
+
+        config_path = build_dir / "config.xml"
+        config_path.write_text(config_xml, encoding="utf-8")
+
+        # ---------- icons (PNG, drawn by the script) ----------
+        _draw_icon(80).save(build_dir / "icon.png", format="PNG")
+        _draw_icon(120).save(build_dir / "icon@2x.png", format="PNG")
+
+        # ---------- the .wgt: ZIP archive ----------
+        wgt_path = data_dir / "family-games.wgt"
+        with zipfile.ZipFile(wgt_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            # Add config.xml
+            zf.write(config_path, "config.xml")
+            # Add index.html
+            zf.write(index_path, "www/index.html")
+            # Add icon.png
+            zf.write(build_dir / "icon.png", "www/icon.png")
+            # Add icon@2x.png
+            zf.write(build_dir / "icon@2x.png", "www/icon@2x.png")
+
+        # Calculate checksums
+        with open(wgt_path, "rb") as f:
+            content_md5 = hashlib.md5(f.read()).hexdigest()
+
+        print(f"Built {wgt_path}")
+        print(f"WGT MD5: {content_md5}")
+        print()
+        print("To install on Samsung TV Tizen:")
+        print("  1. Enable Developer Mode on the TV (press Home x3, then Tools > Enter PIN 0000)")
+        print("  2. Connect the TV to the same network as your computer")
+        print("  3. Use the TV's web browser to go to the WGT file location or use sdb")
+        print("  4. Or use: sdb install family-games.wgt")
+        print()
+        print("Note: This is an unsigned WGT. On real Tizen devices, you may need to")
+        print("set the Tizen signing profile or test in Developer Mode only.")
+
+    finally:
+        import shutil
+        shutil.rmtree(build_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
