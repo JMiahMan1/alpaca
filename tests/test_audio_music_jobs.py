@@ -269,3 +269,64 @@ def test_loop_must_be_a_boolean():
     bad = client.post("/api/music", json={"prompt": "x", "loop": "yes"})
     assert bad.status_code == 400 and "loop" in bad.json()["error"]
     assert audio._music_order == []
+
+
+def _old_song(seconds=20):
+    import base64
+
+    return base64.b64encode(audio._wav_bytes(np.full(SR * seconds, 0.1, dtype=np.float32), SR)).decode()
+
+
+@pytest.fixture
+def desk(monkeypatch):
+    monkeypatch.setattr(audio, "SONG_ENGINE_URL", "http://engine")
+    monkeypatch.setattr("audio_edit.seconds_of_bytes", lambda sound: len(sound) // (2 * SR))
+    return lambda **data: audio._parse_song_change({"source_b64": _old_song(), "prompt": "folk", **data})
+
+
+def test_the_changes_of_a_song_reach_the_engine_in_its_words(desk):
+    assert desk(change="style")["task_type"] == "cover-nofsq"
+    part = desk(change="section", from_s=5, to_s=9, lyrics="[Verse]\nHome")
+    assert (part["repainting_start"], part["repainting_end"], part["lyrics"]) == (5, 9, "[Verse]\nHome")
+    more = desk(change="longer", seconds=30)
+    assert (more["repainting_start"], more["repainting_end"], more["duration_s"]) == (20, 50, 50)
+    front = desk(change="longer", seconds=5, at="start")
+    assert (front["repainting_start"], front["repainting_end"]) == (-5, 0)
+    assert desk(change="add", track="Strings")["track"] == "strings"
+    assert desk(change="separate", track="vocals", prompt="")["task_type"] == "extract"
+
+
+@pytest.mark.parametrize("wrong,why", [
+    ({"change": "eat"}, "change must"), ({"change": "style", "prompt": ""}, "prompt is required"),
+    ({"change": "section"}, "from_s is required"), ({"change": "section", "from_s": 5, "to_s": 90}, "within the song"),
+    ({"change": "longer", "seconds": 500}, "seconds must"), ({"change": "add", "track": "spoons"}, "track must"),
+    ({"change": "separate", "track": "vocals|drums"}, "track must"), ({"change": "style", "closeness": 3}, "closeness"),
+])
+def test_a_wrong_change_is_refused_before_it_waits(desk, wrong, why):
+    with pytest.raises(ValueError, match=why):
+        desk(**wrong)
+
+
+def test_a_change_is_asked_of_the_engine_without_a_length_and_is_kept_whole(desk, monkeypatch):
+    asked = []
+
+    class Answer:
+        def __init__(self):
+            self.headers = {"X-Song": ""}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return audio._wav_bytes(np.full(SR * 3, 0.1, dtype=np.float32), SR)
+
+    import json as _json
+    import urllib.request
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda call, timeout: asked.append(_json.loads(call.data)) or Answer())
+    samples, rate, _details = audio._song_as_long_as_asked(desk(change="separate", track="vocals"))
+    assert len(asked) == 1 and "duration" not in asked[0] and asked[0]["task_type"] == "extract"
+    assert asked[0]["source_b64"] and len(samples) == 3 * rate, "a quiet or short result of a change is not composed again"

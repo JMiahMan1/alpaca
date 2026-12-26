@@ -1327,9 +1327,12 @@ def _ask_song_engine(req: dict):
     if req["kind"] == "song" and req.get("structure"):
         caption += ". Structure: " + ", ".join(req["structure"])
     order = {"caption": caption, "lyrics": req["lyrics"], "duration": max(req["duration_s"], SONG_ENGINE_MIN_S)}
-    for name in ("seed", "vocal_language", "bpm", "keyscale"):
+    for name in ("seed", "vocal_language", "bpm", "keyscale", *SONG_CHANGE_FIELDS):
         if req.get(name) is not None:
             order[name] = req[name]
+    if req.get("task_type"):
+        order["caption"] = req["prompt"]
+        order.pop("duration")  # the song that exists says how long it is
     call = urllib.request.Request(
         f"{SONG_ENGINE_URL}/v1/audio/music", json.dumps(order).encode(), {"Content-Type": "application/json"}
     )
@@ -1346,6 +1349,8 @@ def _ask_song_engine(req: dict):
     samples = samples.reshape(-1, channels)
     # The engine fills the scale to the top; between two samples a speaker or an MP3 would go over it.
     samples = samples * min(1.0, 0.84 / max(float(np.abs(samples).max(initial=0.0)), 1e-6))
+    if req.get("task_type"):
+        return samples, rate, details
     wanted = int(req["duration_s"] * rate)
     if len(samples) > wanted and req["duration_s"] < SONG_ENGINE_MIN_S:
         samples = samples[:wanted].copy()
@@ -1375,7 +1380,7 @@ def _song_as_long_as_asked(req: dict):
             if best is None:
                 raise
             break
-        if req.get("loop"):
+        if req.get("loop") or req.get("task_type"):
             return samples, rate, details
         samples = music_song.without_empty_end(samples, rate)
         if best is None or len(samples) > len(best[0]):
@@ -1413,7 +1418,7 @@ async def _song_from_engine(job: dict) -> None:
     job["audio_b64"] = base64.b64encode(wav).decode("ascii")
     job["meta"] = {
         "engine": details.get("engine", "ace-step"), "model": details.get("synth_model") or "ACE-Step 1.5",
-        "prompt": req["prompt"][:200], "kind": req["kind"], "structure": req.get("structure"),
+        "prompt": req["prompt"][:200], "kind": req.get("change") or req["kind"], "track": req.get("track"), "structure": req.get("structure"),
         "requested_duration_s": req["duration_s"], "duration_s": round(duration, 2), "sample_rate": rate,
         "channels": samples.shape[1], "seed": details.get("seed"), "lyrics": details.get("lyrics"),
         "key": details.get("keyscale"), "device": " + ".join(details.get("cards") or []), "fell_back_to_cpu": False,
@@ -1430,6 +1435,8 @@ async def _run_music_job(job: dict) -> None:
         try:
             return await _song_from_engine(job)
         except _SongEngineAway as error:
+            if req.get("task_type"):
+                raise RuntimeError(f"the song could not be changed: {error}") from error
             if req["lyrics"] != INSTRUMENTAL:
                 # MusicGen cannot sing: an instrumental piece would not be what was asked for.
                 raise RuntimeError(f"the song engine could not make this: {error}") from error
@@ -1602,6 +1609,79 @@ def _parse_music_request(data: dict, song: bool) -> dict:
     return req
 
 
+#: How a song that exists may be changed -> what the engine calls it.
+SONG_CHANGES = {"style": "cover-nofsq", "section": "repaint", "longer": "repaint", "add": "lego", "separate": "extract",
+                "accompany": "complete"}
+SONG_CHANGE_FIELDS = ("task_type", "track", "repainting_start", "repainting_end", "audio_cover_strength", "source_b64")
+SONG_TRACKS = ("vocals", "backing_vocals", "drums", "bass", "guitar", "keyboard", "percussion", "strings", "synth",
+               "fx", "brass", "woodwinds")
+
+
+def _parse_song_change(data: dict) -> dict:
+    """{change, source_b64, ...}: the request for the engine, checked before it waits in the queue.
+
+    ``style``      the same song in the style of ``prompt``; ``closeness`` 0..1 says how near it stays
+    ``section``    ``from_s``..``to_s`` new, with ``lyrics`` for the whole song
+    ``longer``     ``seconds`` more at the end, or in front with ``at: "start"``
+    ``add``        one more ``track`` (guitar, strings, backing_vocals...) to go with the song
+    ``separate``   only that ``track`` out of the song
+    ``accompany``  a band (``track``) around a single voice or instrument
+    """
+    import audio_edit
+
+    if not SONG_ENGINE_URL:
+        raise ValueError("changing a song needs the song engine (SONG_ENGINE_URL), which is not set up here")
+    change = str(data.get("change") or "")
+    if change not in SONG_CHANGES:
+        raise ValueError(f"change must be one of {', '.join(SONG_CHANGES)}")
+
+    def number(name: str, default: float | None = None) -> float:
+        value = data.get(name, default)
+        if value is None:
+            raise ValueError(f"{name} is required for '{change}'")
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"{name} must be a number") from None
+
+    source = str(data.get("source_b64") or "").rpartition(",")[2]
+    try:
+        length = audio_edit.seconds_of_bytes(base64.b64decode(source, validate=True))
+    except audio_edit.EditError as error:
+        raise ValueError("source_b64 must be a WAV or MP3 file") from error
+    if not 2 <= length <= MAX_SONG_SECONDS:
+        raise ValueError(f"the song must last 2..{MAX_SONG_SECONDS:g} seconds, this one lasts {length:.0f}")
+    prompt = str(data.get("prompt") or "").strip()
+    if not prompt and change in ("style", "section", "longer"):
+        raise ValueError("prompt is required: describe how it should sound")
+    req: dict = {"kind": "song", "change": change, "task_type": SONG_CHANGES[change], "source_b64": source, "prompt": prompt,
+                 "duration_s": length, "seed": data.get("seed"), "lyrics": _parse_lyrics(data.get("lyrics")),
+                 "vocal_language": data.get("language") or None}
+    if change == "style":
+        closeness = number("closeness", 0.4)
+        if not 0 <= closeness <= 1:
+            raise ValueError("closeness must be within 0..1")
+        req["audio_cover_strength"] = closeness
+    elif change == "section":
+        start, end = number("from_s"), number("to_s")
+        if not 0 <= start < end <= length + 0.5:
+            raise ValueError(f"from_s and to_s must lie within the song (0..{length:.1f}), in that order")
+        req.update(repainting_start=start, repainting_end=min(end, length))
+    elif change == "longer":
+        seconds = number("seconds")
+        if not 1 <= seconds <= MAX_SONG_SECONDS - length:
+            raise ValueError(f"seconds must be within 1..{MAX_SONG_SECONDS - length:.0f} for this song")
+        front = str(data.get("at") or "end") == "start"
+        req.update(repainting_start=-seconds if front else length, repainting_end=0.0 if front else length + seconds)
+        req["duration_s"] = length + seconds
+    else:
+        names = [part.strip().lower() for part in str(data.get("track") or "").split("|")]
+        if any(name not in SONG_TRACKS for name in names) or (change == "separate" and len(names) > 1):
+            raise ValueError(f"track must be one of {', '.join(SONG_TRACKS)}")
+        req["track"] = " | ".join(names)
+    return req
+
+
 def _enqueue_music(req: dict, with_future: bool = False) -> dict:
     if len(_music_order) >= MAX_QUEUED_MUSIC_JOBS:
         raise OverflowError(f"{len(_music_order)} songs are already waiting; try again in a few minutes")
@@ -1644,9 +1724,15 @@ async def api_music_job_create(request: Request):
 
     ``structure`` is a preset (song, short, ballad, pop, loop) or a list of
     sections (intro, verse, pre-chorus, chorus, bridge, solo, outro).
+    With ``change`` and ``source_b64`` a song that exists is changed, see ``_parse_song_change``.
     """
     try:
-        job = _enqueue_music(_parse_music_request(await request.json(), song=True))
+        data = await request.json()
+        if data.get("change"):
+            req = await asyncio.to_thread(_parse_song_change, data)
+        else:
+            req = _parse_music_request(data, song=True)
+        job = _enqueue_music(req)
     except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=400)
     except OverflowError as e:
@@ -1673,6 +1759,18 @@ async def api_music_job_cancel(job_id: str):
     job["status"] = "cancelled"
     job["finished_at"] = time.time()
     return _music_job_view(job)
+
+
+@app.post("/api/music/mix")
+async def api_music_mix(request: Request):
+    """Several sound files become one: {tracks: [{audio_b64, start_s, gain_db, ...}], format, lufs}, see audio_edit."""
+    import audio_edit
+
+    try:
+        sound, meta = await asyncio.to_thread(audio_edit.mix, await request.json())
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    return {"audio_b64": base64.b64encode(sound).decode("ascii"), "mime": meta["mime"], "meta": meta}
 
 
 @app.post("/api/unload")

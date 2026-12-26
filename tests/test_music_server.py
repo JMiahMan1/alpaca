@@ -6,7 +6,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -34,9 +34,15 @@ class H(BaseHTTPRequestHandler):
         looks.append(1)
         self.say(json.dumps({{"status": os.environ.get("FAKE_END", "done") if len(looks) > 1 else "running"}}).encode())
     def do_POST(self):
-        song = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.headers["Content-Type"].startswith("multipart/"):
+            assert body.count(b"the old song") == 2 and b'name="audio"' in body and b'name="ref_audio"' in body
+            song = json.loads(body.split(b"\\r\\n\\r\\n", 1)[1].split(b"\\r\\n--", 1)[0])
+            song["audio_codes"] = "1,2,3"
+        else:
+            song = json.loads(body)
         with open(os.environ["FAKE_LOG"], "a") as log:
-            log.write(self.path + " on " + os.environ.get("CUDA_VISIBLE_DEVICES", "none") + "\\n")
+            log.write(self.path + (" " + song["task_type"] if "task_type" in song else "") + " on " + os.environ.get("CUDA_VISIBLE_DEVICES", "none") + "\\n")
         if self.path == "/lm":
             song.update(bpm=120, keyscale="C major", audio_codes="1,2,3"); song.setdefault("duration", 60)
             results["1"] = (json.dumps([song]).encode(), "application/json")
@@ -120,3 +126,40 @@ def test_a_wrong_request_is_refused_before_anything_starts(song):
 
 def test_empty_lyrics_mean_the_engine_writes_them():
     assert music_server.read_request({"caption": "x", "lyrics": ""})["lyrics"] == ""
+
+
+OLD = b64encode(b"the old song").decode()
+
+
+@pytest.fixture
+def models(tmp_path, monkeypatch):
+    for name in ("acestep-5Hz-lm-4B-Q8_0", "acestep-v15-xl-base-Q6_K", "acestep-v15-xl-turbo-Q6_K"):
+        (tmp_path / f"{name}.gguf").touch()
+    monkeypatch.setattr(music_server, "MODELS_DIR", str(tmp_path))
+    return tmp_path
+
+
+def test_a_song_that_exists_is_changed_without_composing_a_new_one(service, models):
+    status, wav, details = service({"caption": "folk", "task_type": "repaint", "repainting_start": 10, "repainting_end": 20,
+                                    "source_b64": OLD})
+    assert status == 200 and wav.startswith(b"RIFF") and details["task_type"] == "repaint"
+    assert service.log() == ["/synth repaint on none"]
+
+
+def test_each_task_gets_the_model_that_can_do_it(models):
+    assert music_server.read_request({"caption": "x"})["synth_model"] == "acestep-v15-xl-turbo-Q6_K.gguf"
+    one = music_server.read_request({"task_type": "extract", "track": "vocals"})
+    assert (one["synth_model"], one["inference_steps"]) == ("acestep-v15-xl-base-Q6_K.gguf", 50)
+    (models / "acestep-v15-xl-base-Q6_K.gguf").unlink()
+    with pytest.raises(ValueError, match="full sound model"):
+        music_server.read_request({"task_type": "extract", "track": "vocals"})
+
+
+@pytest.mark.parametrize("song,why", [
+    ({"caption": "x", "task_type": "sing"}, "task_type must"), ({"caption": "x", "task_type": "cover"}, "source_b64 is required"),
+    ({"caption": "x", "task_type": "cover", "source_b64": "!"}, "not base64"),
+    ({"task_type": "extract", "track": "spoons", "source_b64": OLD}, "track must"),
+])
+def test_a_wrong_change_is_refused(models, song, why):
+    with pytest.raises(ValueError, match=why):
+        music_server.read_source(song, music_server.read_request(song))
