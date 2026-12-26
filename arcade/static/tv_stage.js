@@ -235,12 +235,12 @@
   };
   S.leave = function () {
     window.parent.postMessage({ familyGames: "back" }, "*");
-    /* Samsung Tizen app: exit when Back is pressed on the first page. */
+    /* Samsung Tizen app: exit when Back is pressed on an unhandled first page. */
     try {
       if (window.tizen && window.tizen.application && window.tizen.application.getCurrentApplication) {
         window.tizen.application.getCurrentApplication().exit();
       }
-    } catch (e) { /* not a Tizen app or exit not allowed here */ }
+    } catch (e) { /* not a Tizen app */ }
   };
   /* The nearest of ``items`` ({x, y}) from ``from`` in the direction of an arrow key. */
   S.nearest = function (items, from, key) {

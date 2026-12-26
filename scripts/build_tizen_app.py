@@ -203,10 +203,20 @@ def main():
       // A key that lands here was meant for the page in the frame.
       document.addEventListener("keydown", function () { if (!frame.hidden) frame.focus(); });
       window.addEventListener("visibilitychange", function () { if (!document.hidden && !frame.hidden) frame.focus(); });
+      function exitApp () {
+        try {
+          if (window.tizen && window.tizen.application && window.tizen.application.getCurrentApplication) {
+            window.tizen.application.getCurrentApplication().exit();
+            return;
+          }
+        } catch (e) {}
+        try { window.close(); } catch (e) {}
+      }
+
       // Back on the page's first screen: the page itself cannot close the app.
       window.addEventListener("message", function (event) {
         if (event.origin !== new URL(SERVER).origin || !event.data) return;
-        if (event.data.familyGames === "back") window.close();
+        if (event.data.familyGames === "back") exitApp();
         if (event.data.familyGames === "playing") playedAt = Date.now();
       });
 
@@ -255,7 +265,7 @@ def main():
           opened = false;
           probeServer();
         } else {
-          try { window.close(); } catch (e) {}
+          exitApp();
         }
       }
 
