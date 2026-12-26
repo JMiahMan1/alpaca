@@ -531,7 +531,7 @@ def chord_sheets(song: dict[str, Any], words: list[dict[str, Any]], lines: list[
         "body{font:10.4pt Georgia,serif;margin:0 auto;max-width:7.4in;color:#111;background:#fff}h1{font-size:26pt;margin:0;font-weight:400}h2{font:700 9.8pt Helvetica,Arial;margin:0 0 1pt;color:#7a3b10}"
         ".h p{margin:3pt 0 8pt;font-size:11pt}.d{display:flex;flex-wrap:wrap;gap:12pt;margin-bottom:12pt}.c{columns:2 3.2in;column-gap:.3in}section{break-inside:avoid;margin:0 0 9pt}"
         ".l{line-height:1.15;margin-bottom:3pt;padding-left:1em;text-indent:-1em}.w{display:inline-block;text-indent:0;vertical-align:bottom}.w b{display:block;font:700 10.5pt Helvetica,Arial;color:#0b4a8f;white-space:nowrap;min-height:1.15em}.w b:not(:empty){margin-right:.15em}"
-        ".r{font:700 12pt/1.5 Helvetica,Arial;color:#0b4a8f;margin:3pt 0;word-spacing:6pt}</style>"
+        "@media screen{body{padding:16px}}.r{font:700 12pt/1.5 Helvetica,Arial;color:#0b4a8f;margin:3pt 0;word-spacing:6pt}</style>"
         f"<div class=h><h1>{html.escape(song['title'])}</h1><p>Key of {song['key']}, {song['size']}/4, {song['bpm']} beats a minute.</p><div class=d>{shapes}</div></div>"
         f"<div class=c>{''.join(page)}</div></html>")
 
