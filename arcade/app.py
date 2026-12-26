@@ -44,11 +44,12 @@ try:  # container runs `python arcade/app.py` (script dir on sys.path)
     import party_music
     import results
     import tv_games
+    import visitors
     from achievements import HIGH_ROLLER_SCORE, NIGHT_OWL_END, NIGHT_OWL_START, evaluate, unlocked_ids
     from curation import is_curated, load_curated
     from mobile import assess_html, prepare_playable_html
 except ImportError:  # tests import `arcade.app` as a package from the repo root
-    from arcade import checkers, family, jubilee, party, party_music, results, tv_games
+    from arcade import checkers, family, jubilee, party, party_music, results, tv_games, visitors
     from arcade.achievements import HIGH_ROLLER_SCORE, NIGHT_OWL_END, NIGHT_OWL_START, evaluate, unlocked_ids
     from arcade.curation import is_curated, load_curated
     from arcade.mobile import assess_html, prepare_playable_html
@@ -723,6 +724,27 @@ def list_games(category: str | None = None, sort: str | None = None) -> list:
         # reshuffling.
         cards.sort(key=lambda c: ((c.get("category") or "").lower(), -(c["benchmark_score"] or 0), c["title"] or ""))
     return cards
+
+
+@app.before_request
+def _no_guessing():
+    if visitors.locked_out(request):
+        return jsonify({"success": False, "error": "Too many codes that lead nowhere. Ask for the link, or try again in an hour."}), 429
+    return None
+
+
+@app.after_request
+def _count_wrong_codes(resp):
+    visitors.note_answer(request, resp.status_code)
+    return resp
+
+
+def _rooms_for_asker(rooms: list[dict]) -> list[dict]:
+    """The running games, for somebody at home. A visitor sees only the one whose code they already have."""
+    if visitors.at_home(request):
+        return rooms
+    known = re.sub(r"[^A-Za-z0-9]", "", request.args.get("code") or "").upper()
+    return [r for r in rooms if known and r.get("code") == known]
 
 
 @app.after_request
@@ -1706,7 +1728,7 @@ def _checkers_room(room: dict) -> dict:
 def api_checkers_rooms():
     """List open rooms (GET) or create / join / quick-match one (POST)."""
     if request.method == "GET":
-        return jsonify({"success": True, "rooms": checkers.list_open_rooms()})
+        return jsonify({"success": True, "rooms": _rooms_for_asker(checkers.list_open_rooms())})
     body = request.get_json(silent=True) or {}
     mode = str(body.get("mode") or "friend").strip().lower()
     name, initials = body.get("name"), body.get("initials")
@@ -1719,6 +1741,9 @@ def api_checkers_rooms():
         if code:
             out = checkers.join_room(code, name=name, initials=initials, player_id=player_id, device_id=device_id,
                                      take_seat=body.get("take_seat"))
+        elif mode == "quick" and not visitors.at_home(request):
+            # Quick match seats you with whoever waits: at home that is family, on the internet a stranger.
+            return jsonify({"success": False, "error": "Quick match works at home. Invite a friend with a link instead."}), 403
         elif mode == "quick":
             out = checkers.quick_match(name=name, initials=initials, player_id=player_id, device_id=device_id)
         else:
@@ -1874,8 +1899,8 @@ def api_jubilee_rooms():
         # ?live=1: lobby or mid-game rooms with someone present, newest first
         # (what a TV with no room of its own follows).
         if request.args.get("live") in ("1", "true"):
-            return jsonify({"success": True, "rooms": jubilee.live_rooms()})
-        return jsonify({"success": True, "rooms": jubilee.list_open_rooms()})
+            return jsonify({"success": True, "rooms": _rooms_for_asker(jubilee.live_rooms())})
+        return jsonify({"success": True, "rooms": _rooms_for_asker(jubilee.list_open_rooms())})
     body = request.get_json(silent=True) or {}
     payload = {
         "name": body.get("name"),
@@ -2100,7 +2125,7 @@ def api_tv_home_rooms():
                 count = r["player_count"] if "player_count" in r else len(r.get("players") or [])
                 rooms.append({"game": tv.key, "title": tv.title, "code": code, "player_count": count,
                               "stage": f"{tv.stage}{code}", "auto": tv.opens_itself(r)})
-    return jsonify({"rooms": rooms, "join_url": _public_base_url()})
+    return jsonify({"rooms": _rooms_for_asker(rooms), "join_url": _public_base_url()})
 
 
 @app.route("/api/tv-home/games", methods=["GET"])
@@ -2185,13 +2210,13 @@ def api_rooms_live():
             })
     except Exception as exc:
         print(f"[rooms/live] party: {exc}", flush=True)
-    return jsonify({"success": True, "rooms": rooms})
+    return jsonify({"success": True, "rooms": _rooms_for_asker(rooms)})
 
 
 @app.route("/api/party/rooms", methods=["GET", "POST"])
 def api_party_rooms():
     if request.method == "GET":
-        return jsonify({"success": True, "rooms": party.list_active_rooms()})
+        return jsonify({"success": True, "rooms": _rooms_for_asker(party.list_active_rooms())})
     body = request.get_json(silent=True) or {}
     try:
         out = party.create_or_join_room(
@@ -2481,7 +2506,7 @@ TV_CAST_PER_MINUTE = 8
 
 
 def _tv_rate_ok(kind: str, per_minute: int) -> bool:
-    who = (request.headers.get("X-Forwarded-For") or request.remote_addr or "?").split(",")[0].strip()
+    who = visitors.address(request) or "?"
     key = f"{kind}:{who}"
     now = time.time()
     with _TV_LIMIT_LOCK:

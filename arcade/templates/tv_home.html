@@ -179,7 +179,9 @@
     if (kept && !byCode(kept)) selectFirst();
   }
   function refresh () {
-    ask("GET", "/api/tv-home/rooms", null, function (data) {
+    // Outside the house the list names only the room this TV already has the code of.
+    var mine = table ? table.code : open ? open.code : "";
+    ask("GET", "/api/tv-home/rooms" + (mine ? "?code=" + encodeURIComponent(mine) : ""), null, function (data) {
       var fresh;
       setTimeout(refresh, table ? 1000 : 2000);
       if (!data) return;  // network away: keep showing whatever is on screen

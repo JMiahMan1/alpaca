@@ -198,15 +198,17 @@ def reserve_code(code: str, now: float | None = None) -> bool:
 
 
 def pick_code(words: Iterable[str], alphabet: str, fallback_prefix: str) -> str:
-    """A free room code for any game: a friendly word if one is free, else a
-    random four-character code, held for the caller (see :func:`reserve_code`)."""
-    import random
+    """A free room code for any game: a friendly word and two digits (NOAH47), else a random
+    four-character code, held for the caller (see :func:`reserve_code`). The words are no secret,
+    so the digits and the lock-out in ``visitors`` keep strangers from guessing a room."""
+    import secrets
 
-    pool = list(words)
+    random = secrets.SystemRandom()
+    pool = [f"{word}{a}{b}" for word in words for a in "2345679" for b in "2345679"]  # 0, 1 and 8 look like O, I and B
     random.shuffle(pool)
-    for word in pool:
-        if reserve_code(word):
-            return word
+    for candidate in pool:
+        if reserve_code(candidate):
+            return candidate
     for _ in range(200):
         candidate = "".join(random.choices(alphabet, k=4))
         if reserve_code(candidate):

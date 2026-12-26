@@ -56,6 +56,7 @@ Checkers, Jubilee! and Parable Party use one base, so another game joins by addi
 - **Sounds.** Each piece walks with its own sound (`static/steps.js`); long walks get softer and sounds repeated soon after one another are quieter.
 - **The screen stays on.** A game page says that it is being played; the LG app then answers "no" when the TV asks to start its screensaver, Samsung and other browsers use their own call. The menu alone lets the screen rest.
 - **Slow TVs.** LG gets a light look (`html.lowfx`): only moves and fades, no filters or blurred shadows. `?lowfx=0` and `?lowfx=1` force it.
+- **Visitors from the internet** (`arcade/visitors.py`). Guests play from anywhere with a link or a code; they cannot look around. The lists of running games (`/api/rooms/live`, `/api/tv-home/rooms` and `GET /api/<game>/rooms`) hold codes and first names, so they answer only at home; a TV elsewhere adds `?code=` and hears about its own room. A code is a word and two digits (NOAH47), after 10 different wrong codes within an hour a visitor waits, and quick match pairs only people at home. "At home" is a private address: the proxy's `X-Real-IP` (or the last `X-Forwarded-For`), believed only when the proxy itself is in the house. The proxy in front must set one of them.
 - **Address in the QR code.** `ARCADE_PUBLIC_URL` is the address phones can open from anywhere. Without it the code holds the address the TV itself used.
 
 ## Party games on the TV (`arcade/party.py`, `/tv`, SharedLLM `tv_stage`)

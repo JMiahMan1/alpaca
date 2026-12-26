@@ -447,8 +447,8 @@ def test_codes_prefer_parable_partys_friendly_words():
     from arcade import party
 
     code = checkers._pick_code_unlocked()
-    assert code in party.ROOM_WORDS
-    # and a taken word is not handed out twice
+    assert code[:4] in party.ROOM_WORDS and code[4:].isdigit() and len(code) == 6
+    # and a taken code is not handed out twice
     checkers._rooms[code] = {}
     others = {checkers._pick_code_unlocked() for _ in range(50)}
     assert code not in others
