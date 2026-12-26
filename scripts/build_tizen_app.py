@@ -60,15 +60,16 @@ def main():
         print("Error: no server address passed and neither TIZEN_SERVER_ADDR nor WEBOS_SERVER_ADDR set.", file=sys.stderr)
         sys.exit(1)
     print(f"Server address from {source}: {server_addr}")
-    data_dir = Path(folder)
-    data_dir.mkdir(parents=True, exist_ok=True)
     # The server's address; that of its TV page means the same.
-    # Validate that it is http(s)
+    # Validate that it is http(s) before creating any output directory, so an
+    # invalid address leaves nothing behind.
     if not server_addr.startswith(("http://", "https://")):
         print("Error: server address must be http(s).", file=sys.stderr)
         sys.exit(1)
     # Strip trailing slash
     server_addr = server_addr.rstrip("/")
+    data_dir = Path(folder)
+    data_dir.mkdir(parents=True, exist_ok=True)
 
     # Build artifacts go inside the worktree and are removed afterwards; never
     # write a scratch directory into the system /tmp.
