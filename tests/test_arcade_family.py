@@ -432,3 +432,155 @@ def test_the_party_game_page_is_always_revalidated_never_served_stale(env):
     assert first.headers["Cache-Control"] == "no-cache"  # always asks; never "stale-while-revalidate"
     again = client.get("/game/family-party-test/index.html", headers={"If-None-Match": first.headers["ETag"]})
     assert again.status_code == 304  # an unchanged page is still cheap
+
+
+# --- share / OG --------------------------------------------------------
+
+
+def _og_tags(html: str) -> dict[str, str]:
+    import re
+    tags = {}
+    for m in re.finditer(r'<meta\s+(?:property|name)="([^"]+)"\s+content="([^"]*)"', html):
+        tags[m.group(1)] = m.group(2)
+    return tags
+
+
+def test_family_game_play_page_has_og_tags(env, monkeypatch):
+    monkeypatch.setenv("ARCADE_PUBLIC_URL", "https://games.example.com")
+    env["app"]._OG_IMAGE_CACHE.clear()
+    env["family"].sync()
+    # A room code in the address: generic invite, no player names, same for any code.
+    r1 = env["client"].get("/play/family-cloud-hop?room=REAL1")
+    r2 = env["client"].get("/play/family-cloud-hop?room=FAKE9")
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    og1 = _og_tags(r1.get_data(as_text=True))
+    og2 = _og_tags(r2.get_data(as_text=True))
+    for og in (og1, og2):
+        assert og["og:title"] == "Cloud Hop"
+        assert og["og:description"] == "Friends are waiting. Tap to join the game."
+        assert og["og:image"] == "https://games.example.com/og/family/cloud-hop.png"
+        assert og["og:image:width"] == "1200"
+        assert og["og:image:height"] == "630"
+        assert og["og:image:alt"] == "Cloud Hop - family game"
+        assert og["twitter:card"] == "summary_large_image"
+    # Existing and made-up code give the same head.
+    head1 = {k: v for k, v in og1.items() if k.startswith("og:") or k == "twitter:card"}
+    head2 = {k: v for k, v in og2.items() if k.startswith("og:") or k == "twitter:card"}
+    assert head1 == head2
+    # No room code: uses the game's own tagline/description.
+    r3 = env["client"].get("/play/family-cloud-hop")
+    og3 = _og_tags(r3.get_data(as_text=True))
+    assert og3["og:title"] == "Cloud Hop"
+    assert og3["og:description"] != "Friends are waiting. Tap to join the game."
+    assert og3["og:image"] == "https://games.example.com/og/family/cloud-hop.png"
+
+
+def test_games_start_page_has_og_tags(env, monkeypatch):
+    monkeypatch.setenv("ARCADE_PUBLIC_URL", "https://games.example.com")
+    env["app"]._OG_IMAGE_CACHE.clear()
+    env["family"].sync()
+    r = env["client"].get("/games")
+    assert r.status_code == 200
+    og = _og_tags(r.get_data(as_text=True))
+    assert og["og:title"] == "Family Games"
+    assert og["og:description"] == "Play together on Alpaca Arcade."
+    assert og["og:image"] == "https://games.example.com/og/family/games.png"
+    assert og["og:image:width"] == "1200"
+    assert og["og:image:height"] == "630"
+    assert og["twitter:card"] == "summary_large_image"
+    # Room code in address on start page gives generic invite description.
+    r2 = env["client"].get("/games?room=ABC123")
+    og2 = _og_tags(r2.get_data(as_text=True))
+    assert og2["og:description"] == "Friends are waiting. Tap to join the game."
+
+
+def test_og_image_is_real_png_and_cached(env, monkeypatch):
+    monkeypatch.setenv("ARCADE_PUBLIC_URL", "https://games.example.com")
+    env["app"]._OG_IMAGE_CACHE.clear()
+    env["family"].sync()
+    r = env["client"].get("/og/family/cloud-hop.png")
+    assert r.status_code == 200
+    assert r.content_type == "image/png"
+    assert r.headers["Cache-Control"] == "public, max-age=86400, immutable"
+    data = r.data
+    # Real PNG, 1200x630.
+    import io
+
+    from PIL import Image
+    img = Image.open(io.BytesIO(data))
+    assert img.format == "PNG"
+    assert img.size == (1200, 630)
+    # Drawn once: cached bytes are identical object.
+    r2 = env["client"].get("/og/family/cloud-hop.png")
+    assert r2.data == data
+    assert env["app"]._OG_IMAGE_CACHE["cloud-hop"] is data
+
+
+def test_og_title_with_quotes_and_lt_is_html_safe(env, monkeypatch):
+    monkeypatch.setenv("ARCADE_PUBLIC_URL", "https://games.example.com")
+    env["app"]._OG_IMAGE_CACHE.clear()
+    # Make a game whose title contains quotes and <.
+    (env["src"] / "tricky").mkdir()
+    (env["src"] / "tricky" / "game.html").write_text(GAME)
+    (env["src"] / "tricky" / "meta.json").write_text(
+        json.dumps({"title": 'A "Quote" <Game>', "tagline": "Say <hello> & \"bye\"", "emoji": "🎲",
+                    "art": {"from": "#111", "to": "#222"}, "version": 1})
+    )
+    env["family"].sync()
+    r = env["client"].get("/play/family-tricky?room=CODE1")
+    assert r.status_code == 200
+    html = r.get_data(as_text=True)
+    og = _og_tags(html)
+    import html as html_lib
+    assert html_lib.unescape(og["og:title"]) == 'A "Quote" <Game>'
+    assert "Friends are waiting" in html_lib.unescape(og["og:description"])
+    # The raw dangerous strings must not appear unescaped in the meta tag.
+    assert 'content="A "Quote"' not in html
+    assert '<meta property="og:title" content="A "Quote" <Game>"' not in html
+
+
+def test_every_real_family_game_has_og_tags(monkeypatch):
+    """Every game in arcade/family_games has all required OG tags via the helper."""
+    import io
+    import json
+    from pathlib import Path
+
+    from PIL import Image
+
+    import arcade.app as arcade_app
+    from arcade import family as real_family
+
+    monkeypatch.setenv("ARCADE_PUBLIC_URL", "https://games.example.com")
+    source = Path(__file__).resolve().parents[1] / "arcade" / "family_games"
+    names = sorted(p.name for p in source.iterdir() if (p / "meta.json").is_file())
+    assert names, "no family games found"
+    required = {"og:title", "og:description", "og:image", "og:image:width", "og:image:height", "og:image:alt", "twitter:card"}
+    for name in names:
+        meta = json.loads((source / name / "meta.json").read_text())
+        og = arcade_app._family_og(meta, name, "")
+        assert required.issubset(og.keys()), name
+        assert og["og:image"] == f"https://games.example.com/og/family/{name}.png"
+        assert og["twitter:card"] == "summary_large_image"
+        assert og["og:image:width"] == "1200"
+        assert og["og:image:height"] == "630"
+        # With a room code the description is generic and identical.
+        og_code = arcade_app._family_og(meta, name, "ROOM1")
+        og_fake = arcade_app._family_og(meta, name, "NOPE9")
+        assert og_code["og:description"] == "Friends are waiting. Tap to join the game."
+        assert og_code["og:description"] == og_fake["og:description"]
+
+    # The picture opens as a real 1200 x 630 PNG for every game.
+    arcade_app._OG_IMAGE_CACHE.clear()
+    old_src = real_family.SOURCE_DIR
+    try:
+        real_family.SOURCE_DIR = source
+        for name in names:
+            data = arcade_app._family_og_image(name)
+            assert data is not None, name
+            img = Image.open(io.BytesIO(data))
+            assert img.format == "PNG"
+            assert img.size == (1200, 630), name
+    finally:
+        real_family.SOURCE_DIR = old_src
+        arcade_app._OG_IMAGE_CACHE.clear()
