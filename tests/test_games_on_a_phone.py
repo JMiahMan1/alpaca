@@ -76,7 +76,8 @@ def test_checkers_pause_holds_and_end_ends_it(client):
             page.goto(f"http://127.0.0.1:{server.server_port}/play/family-checkers")
             game = page.frames[-1]
             game.wait_for_selector('[data-fk="go"]')
-            game.tap('[data-fk="go"]')  # straight into a game: no second start page
+            game.tap('[data-fk="go"]')
+            game.tap('[data-level="easy"]')  # one question, how strong, and the game begins
             game.wait_for_function("window.__checkers.status === 'playing' && window.__familyKit.state === 'playing'")
             game.tap('[data-fk="pause"]')
             page.wait_for_timeout(2600)  # longer than two updates from the server
@@ -180,10 +181,10 @@ def phone_page(client):
                 server.shutdown()
                 pytest.skip("no browser here")
 
-        def start(game: str, width: int, height: int):
+        def start(game: str, width: int, height: int, start: str = "[data-fk=go]"):
             page = browser.new_context(viewport={"width": width, "height": height}, is_mobile=True, has_touch=True).new_page()
             page.goto(f"http://127.0.0.1:{server.server_port}/game/family-{game}/index.html?embed=1")
-            page.tap("[data-fk=go]")
+            page.tap(start)
             return page
 
         yield start
@@ -222,3 +223,44 @@ def test_a_round_of_memory_meadow_is_won_by_tapping_and_leads_to_the_next(phone_
             page.wait_for_timeout(450)
         page.wait_for_timeout(800)
     page.wait_for_function("window.__meadow.level === 2", timeout=15000)
+
+
+def _hop(page, path):
+    """Taps a move square by square, where the page draws them."""
+    for square in path:
+        x, y = page.evaluate("(s) => (({ x, y }) => [x, y])(window.__checkers.squareCenter(s))", square)
+        page.touchscreen.tap(x, y)
+        page.wait_for_timeout(120)
+
+
+def test_two_people_play_checkers_on_one_phone(phone_page, client):
+    page = phone_page("checkers", 360, 740, start='text="Two on this phone"')
+    errors: list[str] = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.wait_for_function("window.__checkers.status === 'playing'")
+    code = page.evaluate("window.__checkers.code")
+    turns, taken = [], 0
+    for _ in range(40):
+        room = page.evaluate("(({ status, turn, legal, history }) => ({ status, turn, legal, history }))(window.__checkers)")
+        if taken or room["status"] != "playing":
+            break
+        turns.append(room["turn"])
+        move = next((m for m in room["legal"] if m["captures"]), room["legal"][len(turns) % len(room["legal"])])
+        _hop(page, move["path"])
+        page.wait_for_function("(n) => window.__checkers.history > n || window.__checkers.status !== 'playing'", arg=room["history"])
+        page.wait_for_timeout(700)  # the piece has landed, what it took has flown away
+        taken = len(move["captures"])
+    assert turns == ["red", "black"] * (len(turns) // 2) + ["red"] * (len(turns) % 2) and len(turns) > 1
+    assert taken, "somebody took a piece"
+    assert errors == []
+    # Nobody else gets into it, by its code or by chance.
+    assert client.post("/api/checkers/rooms", json={"code": code, "name": "Stranger", "device_id": "other"}).status_code in (403, 409)
+    other = client.post("/api/checkers/rooms", json={"mode": "quick", "name": "Stranger", "device_id": "other"}).get_json()
+    assert other["room"]["code"] != code
+
+
+@pytest.mark.parametrize(("asked", "played"), [("easy", "easy"), ("medium", "medium"), ("strong", "strong"), ("hard", "medium"), (None, "medium"), (["easy"], "medium")])
+def test_the_computer_is_as_strong_as_asked(client, asked, played):
+    room = client.post("/api/checkers/rooms", json={"mode": "ai", "name": "Anna", "ai_level": asked}).get_json()["room"]
+    assert room["ai_level"] == played
+    assert room["players"]["black"]["name"] == "Computer"

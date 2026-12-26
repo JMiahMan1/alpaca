@@ -303,9 +303,10 @@ html.fk-light *, html.fk-light *::before, html.fk-light *::after {
 /* A phone on its side: the name on the left, the buttons on the right. */
 @media (max-height: 480px) and (orientation: landscape) {
   #fk-overlay.fk-title { background: linear-gradient(90deg, rgba(14, 7, 44, 0.86), rgba(14, 7, 44, 0.6)); }
-  #fk-overlay.fk-title .fk-card { max-width: 860px; grid-template-rows: none; align-content: center; column-gap: 26px; padding: 14px calc(66px + var(--fk-safe-right)) 14px calc(24px + var(--fk-safe-left)); }
-  .fk-title .fk-card > *, .fk-title .fk-card > .fk-btn.fk-ghost, .fk-title .fk-card > .fk-btn.fk-ghost:last-child:nth-of-type(even) { grid-column: 2; }
+  #fk-overlay.fk-title .fk-card { max-width: 860px; grid-template-columns: 1.1fr 1fr 1fr; grid-template-rows: none; align-content: center; column-gap: 26px; padding: 14px calc(66px + var(--fk-safe-right)) 14px calc(24px + var(--fk-safe-left)); }
+  .fk-title .fk-card > *, .fk-title .fk-card > .fk-btn.fk-ghost:last-child:nth-of-type(even) { grid-column: 2 / -1; }
   .fk-title .fk-card > .fk-logo { grid-column: 1; grid-row: 1 / span 9; padding: 0; }
+  .fk-title .fk-card h1 { font-size: 36px; }
   .fk-title .fk-grow, .fk-title .fk-tip { display: none; }
   .fk-title .fk-btn { margin-top: 8px; }
   .fk-title .fk-card > .fk-btn.fk-ghost { min-height: 44px; }
