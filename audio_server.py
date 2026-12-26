@@ -39,16 +39,19 @@ Endpoints:
   POST /api/music/jobs -> {prompt, duration_s<=AUDIO_MAX_SONG_S, structure?} -> 202 {id, status, position}
   GET  /api/music/jobs/<id> -> status, position, progress {done,total,section}; audio_b64 when done
   DELETE /api/music/jobs/<id> -> cancel a queued job
+  POST /talk          -> a conversation in lifelike voices, see talk_voices.py (ask the proxy: /v1/audio/talk)
   POST /api/unload    -> free all VRAM immediately
 """
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import logging
 import os
 import re
+import shutil
 import sys
 import tempfile
 import threading
@@ -81,6 +84,10 @@ SONG_ENGINE_URL = os.getenv("SONG_ENGINE_URL", "")
 #: The shortest piece that engine writes; a shorter request gets the start of one.
 SONG_ENGINE_MIN_S = 10.0
 SONG_ENGINE_AGAIN_S = 20.0
+#: Speaks conversations in a process of its own; unfinished ones go on for a day, then their folder goes.
+TALK_PROGRAM = str(Path(__file__).with_name("talk_voices.py"))
+TALK_FOLDER = Path(tempfile.gettempdir()) / "talk"
+TALK_KEPT_S = 86400.0
 MAX_MUSIC_SECONDS = float(os.getenv("AUDIO_MAX_MUSIC_S", "30"))
 MAX_TTS_CHARS = int(os.getenv("AUDIO_MAX_TTS_CHARS", "4000"))
 
@@ -1811,6 +1818,66 @@ async def part_of_a_song(request: Request):
 @app.delete("/song")
 async def stop_taking_apart() -> dict:
     process = _state.get("parting")
+    if process is not None:
+        process.kill()  # type: ignore[attr-defined]
+    return {"stopped": process is not None}
+
+
+@app.post("/talk")
+async def conversation(request: Request):
+    """{speakers, lines}, see talk_voices: every line as a WAV of its own, {lines: [{audio_b64}], details}.
+
+    Only the proxy asks here, after it has cleared both cards (its /v1/audio/talk). When a voice
+    interrupts, the finished lines stay in a folder and the same order goes on from there.
+    """
+    import talk_voices
+
+    data = await request.json()
+    recordings: dict[str, bytes] = {}
+    try:
+        for index, voice in enumerate((data.get("speakers") or {}).values()):
+            if voice.get("ref_b64"):
+                sound = base64.b64decode(voice.pop("ref_b64"), validate=True)
+                voice["ref"] = f"ref-{index}-{hashlib.sha256(sound).hexdigest()[:16]}.wav"
+                recordings[voice["ref"]] = sound
+            else:
+                voice.pop("ref", None)  # a name of a file on this server is not a caller's to choose
+        order = talk_voices.check(data)
+    except (ValueError, AttributeError, TypeError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    if _state.get("talking") is not None:
+        raise HTTPException(status_code=503, detail="another conversation is being spoken")
+    folder = TALK_FOLDER / talk_voices.folder_name(order)
+    if TALK_FOLDER.is_dir():
+        for old in TALK_FOLDER.iterdir():
+            if old != folder and time.time() - old.stat().st_mtime > TALK_KEPT_S:
+                shutil.rmtree(old, ignore_errors=True)
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, sound in recordings.items():
+        (folder / name).write_bytes(sound)
+    (folder / "order.json").write_text(json.dumps(order), encoding="utf-8")
+    _state["talking"] = process = await asyncio.create_subprocess_exec(
+        sys.executable, TALK_PROGRAM, str(folder / "order.json"), str(folder),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        said, errors = await process.communicate()
+    finally:
+        _state["talking"] = None
+        if process.returncode is None:
+            process.kill()
+    if process.returncode:
+        lines = errors.decode(errors="replace").strip().splitlines()
+        logger.error("[audio] speaking a conversation: %s", " | ".join(lines[-3:]))
+        raise HTTPException(status_code=503, detail=f"the conversation could not be spoken: {lines[-1][:200] if lines else 'stopped'}")
+    spoken = [{"audio_b64": base64.b64encode((folder / f"{number:03d}.wav").read_bytes()).decode()} for number in range(len(order["lines"]))]
+    shutil.rmtree(folder, ignore_errors=True)
+    return {"lines": spoken, "details": json.loads(said.decode().strip().splitlines()[-1])}
+
+
+@app.delete("/talk")
+async def stop_the_conversation() -> dict:
+    process = _state.get("talking")
     if process is not None:
         process.kill()  # type: ignore[attr-defined]
     return {"stopped": process is not None}
