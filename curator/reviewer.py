@@ -604,7 +604,7 @@ def _run_git(cwd: str | None, *args: str, timeout: float = 60.0) -> str:
             ["git", *args],
             cwd=cwd,
             capture_output=True,
-            text=True,
+            text=True, errors="replace",
             timeout=timeout,
         )
         if result.returncode == 0:
@@ -858,7 +858,7 @@ def collect_review_context(
 
         def git(*args: str) -> str | None:
             try:
-                result = subprocess.run(["git", *args], cwd=folder, capture_output=True, text=True, timeout=60.0)
+                result = subprocess.run(["git", *args], cwd=folder, capture_output=True, text=True, errors="replace", timeout=60.0)
             except (OSError, subprocess.SubprocessError):
                 return None
             return result.stdout if result.returncode == 0 else None

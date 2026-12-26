@@ -300,7 +300,7 @@ def subprocess_runner(
                 stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
                 stdout=handle,
                 stderr=subprocess.PIPE,
-                text=True,
+                text=True, errors="replace",
                 env=job_env,
                 start_new_session=True,
             )
@@ -321,7 +321,7 @@ def subprocess_runner(
             stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=told,
-            text=True,
+            text=True, errors="replace",
             env=job_env,
             start_new_session=True,
         )
@@ -575,7 +575,7 @@ class EventActivity:
             proc = subprocess.Popen(
                 [self.binary, "api", "GET", "/api/event"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                text=True, bufsize=1,
+                text=True, errors="replace", bufsize=1,
             )
         except OSError:
             self._stop.wait(30)  # evidence only; the next read starts it again
@@ -909,7 +909,7 @@ class OpenCodeClient:
                 stdin=subprocess.PIPE,
                 stdout=handle,
                 stderr=subprocess.STDOUT,
-                text=True,
+                text=True, errors="replace",
                 start_new_session=True,
                 env=job_env,
             )

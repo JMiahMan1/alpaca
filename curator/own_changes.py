@@ -82,7 +82,7 @@ def project_from_worktree(worktree: str) -> str | None:
         result = subprocess.run(
             ["git", "-C", worktree, "rev-parse", "--git-common-dir"],
             capture_output=True,
-            text=True,
+            text=True, errors="replace",
             timeout=10,
         )
     except (OSError, subprocess.SubprocessError):

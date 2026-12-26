@@ -74,7 +74,7 @@ def push_address(repo: str) -> str:
 
 
 def git(folder: str, *args: str) -> str:
-    done = subprocess.run(["git", *args], cwd=folder, capture_output=True, text=True, timeout=300)
+    done = subprocess.run(["git", *args], cwd=folder, capture_output=True, text=True, errors="replace", timeout=300)
     if done.returncode:
         raise GitError((done.stderr or done.stdout).strip()[-1500:])
     return done.stdout.strip()
@@ -228,6 +228,8 @@ class Landing:
         if self.now() - float(row["looked_at"] or 0) < LOOK_S:
             return
         self.store.execute("UPDATE landings SET looked_at=? WHERE job_id=?", (self.now(), row["job_id"]))
+        if self._not_any_more(row):  # its checks are of no use now, and others wait for this place
+            return
         age, repo = self.now() - float(row["pushed_at"] or 0), row["repo"]
         runs = self._runs(repo, row["merged_sha"])
         red = [run for run in runs if run.get("conclusion") in _RED]
@@ -248,9 +250,8 @@ class Landing:
 
     def _push(self, row: dict[str, Any]) -> None:
         folder, base = self._folder(row), row["base"]
-        if against := self._changed(row, folder):
-            self._remove_branch(row, folder)
-            return self._set(row, "reviewed again", against)
+        if self._not_any_more(row):
+            return None
         address = self.address(row["repo"])
         current = git(folder, "ls-remote", address, f"refs/heads/{base}").split("\t")[0]
         if current != row["base_sha"]:
@@ -295,6 +296,14 @@ class Landing:
             return "the folder is gone"
         return "" if git(folder, "rev-parse", "HEAD") == row["sha"] else "the work went on after the review"
 
+    def _not_any_more(self, row: dict[str, Any]) -> bool:
+        folder = self._folder(row)
+        against = self._changed(row, folder)
+        if against:
+            self._remove_branch(row, folder)
+            self._set(row, "reviewed again", against)
+        return bool(against)
+
     def _message(self, row: dict[str, Any]) -> str:
         job = self.store.fetchone("SELECT * FROM jobs WHERE id=?", (row["job_id"],)) or {}
         title = re.sub(r"\s+", " ", str(job.get("title") or "approved work")).strip()[:100]
@@ -305,8 +314,12 @@ class Landing:
 
     def _remove_branch(self, row: dict[str, Any], folder: str) -> None:
         try:
-            git(folder, "push", "-q", self.address(row["repo"]), f":refs/heads/{self._branch(row)}")
-        except GitError as exc:
+            with tempfile.TemporaryDirectory() as empty:
+                if not folder:  # taken back or finished, and the job's own folder is cleaned up already
+                    folder = empty
+                    git(folder, "init", "-q")
+                git(folder, "push", "-q", self.address(row["repo"]), f":refs/heads/{self._branch(row)}")
+        except (GitError, OSError) as exc:
             log.info("land branch of %s stays: %s", row["job_id"], str(exc)[:200])
 
     def _set(self, row: dict[str, Any], state: str, detail: str, note: dict[str, Any] | None = None, **more: Any) -> None:

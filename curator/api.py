@@ -2857,7 +2857,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                     ["git", "rev-parse", "HEAD"],
                     cwd=worktree,
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     timeout=30,
                 )
                 if head.returncode == 0:
@@ -2869,7 +2869,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                     ["git", "log", "--pretty=%H\t%s", "-n", "50", f"{base_sha}..HEAD"],
                     cwd=worktree,
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     timeout=30,
                 )
                 if log.returncode == 0:
@@ -2884,7 +2884,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                     ["git", "status", "--short"],
                     cwd=worktree,
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     timeout=30,
                 )
                 if status.returncode == 0:
@@ -3042,7 +3042,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                         ["git", "rev-parse", "--git-common-dir"],
                         cwd=str(path_obj),
                         capture_output=True,
-                        text=True,
+                        text=True, errors="replace",
                         timeout=20,
                     )
                     common_dir = common.stdout.strip() if common.returncode == 0 else str(path_obj)
@@ -3075,7 +3075,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                         ["git", "fetch", "--no-tags", "--quiet", "origin"],
                         cwd=str(repo),
                         capture_output=True,
-                        text=True,
+                        text=True, errors="replace",
                         timeout=20,
                     )
                     if fetched.returncode:
@@ -3095,7 +3095,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                         ["git", "merge-base", "--is-ancestor", sha, base_ref],
                         cwd=cwd,
                         capture_output=True,
-                        text=True,
+                        text=True, errors="replace",
                         timeout=30,
                     )
                     if result.returncode == 0:
@@ -3118,7 +3118,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                     ["git", "cherry", base_ref, sha, f"{sha}~1"],
                     cwd=cwd,
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     timeout=60,
                 )
             except (OSError, subprocess.SubprocessError):
@@ -3196,7 +3196,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                         ["git", "rev-parse", "HEAD"],
                         cwd=worktree,
                         capture_output=True,
-                        text=True,
+                        text=True, errors="replace",
                         timeout=30,
                     )
                     if result.returncode == 0:
@@ -3353,7 +3353,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                     ["git", *args],
                     cwd=str(folder),
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     timeout=30,
                 )
             except (OSError, subprocess.SubprocessError):
@@ -3689,7 +3689,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                         ["git", "cat-file", "-e", commit_sha],
                         cwd=str(entry),
                         capture_output=True,
-                        text=True,
+                        text=True, errors="replace",
                         timeout=20,
                     )
                     if result.returncode == 0:
@@ -3707,7 +3707,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 ["git", "rev-parse", "--git-common-dir"],
                 cwd=worktree,
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 timeout=20,
             )
             if result.returncode != 0:
@@ -3749,7 +3749,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 ["git", "worktree", "add", "--detach", str(review_dir), commit_sha],
                 cwd=repo_dir,
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 timeout=60,
             )
             if result.returncode == 0 and review_dir.exists():
@@ -4074,7 +4074,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         if worktree and Path(worktree).is_dir():
             try:
                 result = subprocess.run(
-                    ["git", "rev-parse", "HEAD"], cwd=worktree, capture_output=True, text=True, timeout=30
+                    ["git", "rev-parse", "HEAD"], cwd=worktree, capture_output=True, text=True, errors="replace", timeout=30
                 )
                 if result.returncode == 0:
                     head = result.stdout.strip()

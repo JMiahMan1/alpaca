@@ -4218,7 +4218,7 @@ def create_app(
                     ["git", "commit", "-m", body.message, "--", *paths_to_stage],
                     cwd=worktree,
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     env=env,
                     timeout=60,
                 )
