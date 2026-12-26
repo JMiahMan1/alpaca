@@ -18,14 +18,17 @@
     align-items: center; justify-content: center;
     padding: calc(16px + var(--fk-safe-top)) calc(16px + var(--fk-safe-right)) calc(16px + var(--fk-safe-bottom))
       calc(16px + var(--fk-safe-left));
-    background: radial-gradient(120% 120% at 50% 0%, #4a3324 0%, #2a1c14 70%);
+    /* The board, seen dimly behind every page before the game. */
+    background: radial-gradient(90% 80% at 50% 40%, rgba(74,51,36,.93) 0%, rgba(42,28,20,.8) 100%),
+      repeating-conic-gradient(#6b442b 0% 25%, #c79a6b 0% 50%) 50% 50% / 96px 96px;
     color: #fff;
   }
   #ck-lobby.ck-show { display: flex; animation: ck-fade .2s ease-out; }
   @keyframes ck-fade { from { opacity: 0; } to { opacity: 1; } }
   .ck-panel { width: min(420px, 100%); max-height: 100%; overflow: auto; text-align: center; }
   .ck-panel .ck-art { font-size: 52px; line-height: 1; margin-bottom: 4px; }
-  .ck-panel h1 { margin: 0; font-size: 34px; font-weight: 900; letter-spacing: -.01em; }
+  .ck-art svg { display: block; width: 132px; margin: 0 auto 10px; }
+  .ck-panel h1 { margin: 0; line-height: 1.15; font-size: 34px; font-weight: 900; letter-spacing: -.01em; }
   .ck-panel .ck-tag { margin: 8px 0 0; font-size: 15px; font-weight: 600; color: #f2d9c6; }
   .ck-btn {
     display: flex; width: 100%; min-height: 58px; margin-top: 12px; border: 0; border-radius: 18px;
@@ -40,8 +43,8 @@
   .ck-btn:active { transform: translateY(3px) scale(.98); }
   .ck-name { font: inherit; font-size: 19px; font-weight: 700; text-align: center; width: 100%; box-sizing: border-box; min-height: 52px; margin: 10px 0;
     padding: 10px 14px; border-radius: 14px; border: 2px solid rgba(255,255,255,.35); background: #fff; color: #2a1a12; }
-  .ck-btn.ck-alt { background: rgba(255,255,255,.14); box-shadow: none; color: #fff; }
-  .ck-btn.ck-alt:hover { background: rgba(255,255,255,.22); filter: none; }
+  .ck-btn.ck-alt { background: #6d5444; box-shadow: none; color: #fff; }
+  .ck-btn.ck-alt:hover { background: #7d6250; filter: none; }
   .ck-btn.ck-ghost { background: transparent; box-shadow: none; color: #f2d9c6; font-size: 16px; min-height: 46px; }
   .ck-btn.ck-ghost:hover { background: rgba(255,255,255,.08); filter: none; }
   .ck-code {
@@ -79,6 +82,20 @@
     .ck-btn { min-height: 50px; font-size: 17px; }
     .ck-code { font-size: 46px; margin-top: 12px; }
   }
+  @media (max-height: 600px) and (orientation: portrait) {
+    .ck-qr { width: 132px; height: 132px; margin-top: 4px; }
+    .ck-wait .ck-spinner { display: none; }
+  }
+  /* A phone on its side: the code on the left, what to do on the right. */
+  @media (max-height: 480px) and (orientation: landscape) {
+    .ck-panel { width: min(720px, 100%); }
+    .ck-art svg { width: 84px; margin-bottom: 4px; }
+    .ck-panel > *, .ck-panel > h1, .ck-panel > .ck-tag { max-width: 420px; margin-left: auto; margin-right: auto; }
+    .ck-panel > .ck-wait { display: grid; grid-template-columns: 1fr 1.5fr; column-gap: 28px; align-items: center; max-width: none; }
+    .ck-code { margin-top: 0; }
+    .ck-wait .ck-spinner { width: 20px; height: 20px; margin-top: 8px; }
+    .ck-wait .ck-btn { min-height: 46px; }
+  }
 </style>
 </head>
 <body>
@@ -93,6 +110,12 @@
   const RM = FK.reducedMotion;
 
   const RED = "red", BLACK = "black";
+  const HERO = `<svg viewBox="0 0 120 100" aria-hidden="true">
+      <ellipse cx="62" cy="90" rx="46" ry="9" fill="rgba(0,0,0,.35)"/>
+      <path d="M20 58v18c0 11 18 19 40 19s40-8 40-19V58z" fill="#23262d"/><ellipse cx="60" cy="58" rx="40" ry="19" fill="#4b515c"/>
+      <path d="M20 34v18c0 11 18 19 40 19s40-8 40-19V34z" fill="#a62c1c"/><ellipse cx="60" cy="34" rx="40" ry="19" fill="#f0654e"/>
+      <ellipse cx="60" cy="34" rx="29" ry="13" fill="none" stroke="#ffb3a4" stroke-width="3"/>
+      <path d="M42 38V12l10 11 8-17 8 17 10-11v26c-8 5-28 5-36 0z" fill="#ffd24a" stroke="#b97a00" stroke-width="2" stroke-linejoin="round"/></svg>`;
   const other = (c) => (c === RED ? BLACK : RED);
 
   /* ---- launch parameters (query string + #fragment), like the kit ---- */
@@ -117,12 +140,7 @@
     ],
     onStart: onStart,
     onQuit: () => leaveToStart(code),
-    hero: `<svg viewBox="0 0 120 100" aria-hidden="true">
-      <ellipse cx="62" cy="90" rx="46" ry="9" fill="rgba(0,0,0,.35)"/>
-      <path d="M20 58v18c0 11 18 19 40 19s40-8 40-19V58z" fill="#23262d"/><ellipse cx="60" cy="58" rx="40" ry="19" fill="#4b515c"/>
-      <path d="M20 34v18c0 11 18 19 40 19s40-8 40-19V34z" fill="#a62c1c"/><ellipse cx="60" cy="34" rx="40" ry="19" fill="#f0654e"/>
-      <ellipse cx="60" cy="34" rx="29" ry="13" fill="none" stroke="#ffb3a4" stroke-width="3"/>
-      <path d="M42 38V12l10 11 8-17 8 17 10-11v26c-8 5-28 5-36 0z" fill="#ffd24a" stroke="#b97a00" stroke-width="2" stroke-linejoin="round"/></svg>`,
+    hero: HERO,
     titleHtml: () => nameField(),
     choices: [
       ["▶ Play the computer", () => { way = () => showAiStrength(); }],
@@ -246,16 +264,18 @@
   function showWaiting(room) {
     const share = room.invite_url || shareUrl(room.code);
     showLobby(
-      `<h1>Waiting for a friend</h1>
-       <p class="ck-tag">Send the invitation, or let them scan this.</p>
+      `<div class="ck-wait"><div>
        <div class="ck-code" data-ck="code">${room.code}</div>
        ${room.qr_url ? `<img class="ck-qr" alt="Join code" src="${room.qr_url}">` : ""}
+       </div><div>
+       <h1>Waiting for a friend</h1>
+       <p class="ck-tag">Send the invitation, or let them scan this.</p>
        <div class="ck-spinner"></div>
        <button class="ck-btn" type="button" data-ck="copy">Send the invitation</button>
        <div class="ck-row"><button class="ck-btn ck-alt" type="button" data-ck="ai">Play the computer</button>
          <button class="ck-btn ck-alt" type="button" data-ck="tv">Show on a TV</button></div>
        <button class="ck-btn ck-ghost" type="button" data-ck="cancel">Cancel</button>
-`,
+       </div></div>`,
       (root) => {
         onTap(root.querySelector('[data-ck="copy"]'), async () => {
           const how = await FK.share(share, "Checkers");
@@ -286,7 +306,7 @@
   /* ---------------- room lifecycle ---------------- */
   async function createRoom(mode, aiLevel = getStoredAiLevel()) {
     const name = readName();
-    showLobby(`<div class="ck-art">🔴</div><h1>Starting…</h1><div class="ck-spinner"></div>`);
+    showLobby(`<div class="ck-art">${HERO}</div><h1>Starting…</h1><div class="ck-spinner"></div>`);
     const res = await post("/api/checkers/rooms", { mode, ai_level: aiLevel, name, initials: initialsFor(name), device_id: deviceId });
     if (!res.success || !res.room) { showError(res.error || "Could not start a game"); showStart(); return; }
     enterRoom(res.player_id, res.room);
@@ -977,13 +997,13 @@
     const name = playerName || readName();
     if (!name && !savedPid && !asked) {  // scanned a code: the other side and the TV show who plays
       showLobby(
-        `<div class="ck-art">🔴</div><h1>Who is playing?</h1>${nameField()}
+        `<div class="ck-art">${HERO}</div><h1>Come and play Checkers!</h1><p class="ck-tag">Your friend is waiting at the board.</p>${nameField()}
          <button class="ck-btn" type="button" data-ck="go">Join the game</button>`,
         (root) => onTap(root.querySelector('[data-ck="go"]'), () => joinRoomFromLink(roomCode, savedPid, true)),
       );
       return;
     }
-    showLobby(`<div class="ck-art">🔴</div><h1>Joining…</h1><div class="ck-spinner"></div>`);
+    showLobby(`<div class="ck-art">${HERO}</div><h1>Joining…</h1><div class="ck-spinner"></div>`);
     const ask = (seat) => post("/api/checkers/rooms", {
       code: roomCode, name, initials: initialsFor(name), player_id: savedPid, device_id: deviceId, take_seat: seat,
     });
