@@ -159,7 +159,9 @@ def test_the_frame_loop_sleeps_when_nothing_moves():
 
 def test_the_qr_is_not_refetched_on_every_update():
     js = _scripts()[-1]
-    assert "board.left.appendChild(board.joinEl)" in js
+    # Built again only for another code or another phone that is away (in a browser: test_jubilee_tv_smooth).
+    assert js.count("parts.join;") == 1
+    assert re.search(r"if \(!board\.joinEl \|\| board\.joinCode !== parts\.code\) \{[^}]*parts\.join;", js)
 
 
 def test_no_css_inset_which_old_webos_ignores():
