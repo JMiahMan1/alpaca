@@ -33,7 +33,7 @@ from .scoring import (
     seed_observations,
     track_key,
 )
-from .store import Store, new_id, utc_now_iso
+from .store import Store, iso_to_epoch, new_id, utc_now_iso
 
 POLICY_VERSION = 1
 
@@ -457,6 +457,19 @@ def health_of(probe_states: dict[str, RouteProbeState], route_id: str) -> RouteP
     return probe_states.get(route_id, RouteProbeState(route_id=route_id))
 
 
+def _costs_money(route: dict[str, Any], now: float) -> bool:
+    """The last short question was answered with "only for money".
+
+    That does not pass by itself like a used-up quota, so no job is spent on finding out: the
+    availability loop asks again every quarter of an hour, and the model is back with the first
+    good answer. Without a recent answer (the loop stood still) the model is tried as before.
+    """
+    if route.get("direct_probe_state") != "paid_only":
+        return False
+    asked_at = iso_to_epoch(route.get("direct_probe_at"))
+    return asked_at is not None and now - asked_at <= 3 * MAX_COOLDOWN_S
+
+
 def eligible_free_routes(
     routes: Sequence[dict[str, Any]],
     probe_states: dict[str, RouteProbeState],
@@ -547,6 +560,9 @@ def eligible_free_routes(
             excluded.append(
                 Excluded(route_id, native, provider, "tool_incompatible", "text ok, tool-call payload rejected")
             )
+            continue
+        if _costs_money(route, time.time() if now_epoch is None else now_epoch):
+            excluded.append(Excluded(route_id, native, provider, "not_healthy", "paid_only"))
             continue
         checked_at = state.tool_at if required_tier == "tool_call" else state.text_at
         if tier_state in {"quota_exhausted", "capacity_limited", "paid_only", "unavailable"} and (

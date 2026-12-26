@@ -2009,7 +2009,9 @@ def create_app(
                 continue
             if route.get("provider_id") == "local_proxy" or route.get("privacy_class") == "local":
                 continue
-            if cooling.get(route_id, 0.0) <= now and route.get("direct_probe_at"):
+            # "Only for money" is no cooldown that ends by itself: asked on, or the model would stay out.
+            closed = cooling.get(route_id, 0.0) > now or route.get("direct_probe_state") == "paid_only"
+            if not closed and route.get("direct_probe_at"):
                 route_next_check.pop(route_id, None)
                 route_next_check.pop("gap:" + route_id, None)
                 continue

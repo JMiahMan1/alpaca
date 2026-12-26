@@ -182,6 +182,13 @@ GROQ_REQUEST_LIMIT = re.compile(r"limit (\d+), requested (\d+)", re.IGNORECASE)
 MODEL_NO_LONGER_AVAILABLE = re.compile(r"no longer available", re.IGNORECASE)
 BILLING_REQUIRED = re.compile(r"billing (?:is )?required|plan does not include|requires (?:a )?paid", re.IGNORECASE)
 
+#: The provider lets this model be used for nothing without paying. Google says so as a used-up quota "limit: 0",
+#: Cloudflare as a refusal. Taken for a passing thing, such models were given a job every quarter of an hour,
+#: two minutes each: 34 times in three days for a single one (Dec 2026).
+NO_FREE_SHARE = re.compile(
+    r"\blimit:\s*0(?![\d.])|not available on the [\w ]*free plan|upgrade to access this model", re.IGNORECASE
+)
+
 
 def _parse_groq_limit(body: str) -> int | None:
     """Extract max request tokens from Groq 413/429 error."""
@@ -215,6 +222,8 @@ def classify_http_status(status: int, body: str = "", headers: dict[str, str] | 
 
     if status == 200:
         return "ok", "", extra
+    if NO_FREE_SHARE.search(text):
+        return "paid_only", "no_free_share", extra
     if status == 429:
         if "capacity" in lowered or "retry shortly" in lowered:
             return "capacity_limited", "capacity", extra
