@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import shutil
 import subprocess
 import tarfile
@@ -386,11 +387,9 @@ def _extract_index_html(package: Path) -> str:
         return tf.extractfile(member).read().decode("utf-8")
 
 
-def _index_script(index_html: str) -> str:
-    import re
-    m = re.search(r"<script\b[^>]*>(.*?)</script>", index_html, re.S)
-    assert m is not None, "no script block in built index.html"
-    return m.group(1)
+def _index_script(html: str) -> str:
+    """The app page's own script; the one before it is Samsung's, loaded from the TV."""
+    return re.search(r"<script>(.*?)</script>", html, re.S).group(1)
 
 
 def _run_index_message_handler(tmp_path: Path, script_src: str, server_addr: str,
@@ -409,6 +408,7 @@ const withTizen = process.argv[4] === '1';
 const result = { backExit: 0, backClose: 0, exitExit: 0, exitClose: 0,
                  wrongOriginBackExit: 0, wrongOriginBackClose: 0 };
 let exitCount = 0, closeCount = 0;
+const saver = [];
 const listeners = {};
 function fakeEl() {
   return {
@@ -443,6 +443,8 @@ if (withTizen) {
   window.tizen = {
     application: { getCurrentApplication: () => ({ exit: () => { exitCount++; } }) }
   };
+  window.webapis = { appcommon: { AppCommonScreenSaverState: { SCREEN_SAVER_ON: 'on', SCREEN_SAVER_OFF: 'off' },
+                                  setScreenSaver: (state) => saver.push(state) } };
 }
 window.window = window;
 global.window = window;
@@ -460,6 +462,8 @@ function dispatch(origin, data) {
   const e = { origin, data, preventDefault() {} };
   msgListeners.forEach(fn => fn(e));
 }
+dispatch(serverOrigin, { familyGames: 'playing' });
+result.saver = saver.slice();
 dispatch(serverOrigin, { familyGames: 'back' });
 result.backExit = exitCount; result.backClose = closeCount;
 exitCount = 0; closeCount = 0;
@@ -516,6 +520,25 @@ def test_tizen_webos_message_handler_back_not_exit(tmp_path):
         # 'exit' closes the app exactly once.
         exit_key = "exitExit" if with_tizen else "exitClose"
         assert res[exit_key] == 1, res
+        # The harness runs what waits two minutes at once: kept awake, then left to rest again.
+        assert res["saver"] == (["off", "on"] if with_tizen else []), res
         # A foreign origin is rejected: no exit/close on 'back'.
         assert res["wrongOriginBackExit"] == 0, res
         assert res["wrongOriginBackClose"] == 0, res
+
+
+def test_samsung_takes_only_ten_letters_and_digits_as_the_package(tmp_path):
+    import sys
+    import zipfile
+    subprocess.run([sys.executable, str(ROOT / "scripts" / "build_tizen_app.py"), "https://games.example", str(tmp_path)],
+                   check=True, capture_output=True, timeout=60)
+    config = zipfile.ZipFile(tmp_path / "family-games.wgt").read("config.xml").decode()
+    package = re.search(r'<tizen:application id="([^"]+)" package="([^"]+)"', config)
+    assert re.fullmatch(r"[0-9A-Za-z]{10}", package[2]) and package[1] == f"{package[2]}.FamilyGames"
+
+
+def test_the_first_page_also_closes_an_app_from_before_exit():
+    stage = STAGE.read_text(encoding="utf-8")
+    leaving = stage[stage.index("S.exitApp = function"):]
+    leaving = leaving[: leaving.index("\n  };")]
+    assert leaving.index('familyGames: "exit"') < leaving.index('familyGames: "back"')

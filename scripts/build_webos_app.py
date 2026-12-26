@@ -136,7 +136,7 @@ def main():
       var message = document.getElementById("message");
       var retryLink = document.getElementById("retry");
       var tryAgain = document.querySelector(".try-again");
-      var opened = false;
+      var opened = false, closing = false;
 
       // A TV app page has no web origin: an XHR to the server is refused by
       // CORS. Probe with an <img> of a small picture the server serves; the
@@ -206,7 +206,8 @@ def main():
       // Back on the page's first screen: the page itself cannot close the app.
       window.addEventListener("message", function (event) {
         if (event.origin !== new URL(SERVER).origin || !event.data) return;
-        if (event.data.familyGames === "exit") { window.close(); return; }
+        if (event.data.familyGames === "exit") { closing = true; window.close(); return; }
+        if (closing) return;  // the page says "back" as well, for apps from before "exit"
         if (event.data.familyGames === "back") {
           // Return to the TV home page instead of closing the app; only
           // familyGames:exit closes it.
