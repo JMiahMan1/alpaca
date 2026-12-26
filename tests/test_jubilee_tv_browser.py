@@ -307,3 +307,59 @@ def test_jubilee_pays_on_the_corner_and_the_rent_comes_after(arcade_server, brow
     assert seen == ["$1,500", *shown], seen
     words = page.evaluate("() => window.__words")
     assert words == ["+$200"] + ([f"-${rent}"] if rent else []), words
+
+
+def test_a_piece_never_covers_the_name_of_its_place(arcade_server, browser):
+    """All forty places, eight pieces at a time: a name somebody reads from the sofa stays free."""
+    _, base = arcade_server
+    page = browser.new_page(viewport={"width": 1920, "height": 1080})
+    covered = []
+    for first in range(5):
+        made = jubilee.create_room({"name": "P0"})
+        code = made["room"]["code"]
+        for n in range(1, 8):
+            jubilee.join_room(code, {"name": f"P{n}"})
+        jubilee.start_match(code, made["player_id"])
+        with jubilee._lock:
+            for n, player in enumerate(jubilee._rooms[code]["players"]):
+                player["position"] = first + 5 * n
+        page.goto(f"{base}/jubilee/tv/{code}")
+        page.wait_for_function("document.querySelectorAll('.tvTok').length === 8", timeout=8000)
+        page.wait_for_timeout(500)
+        covered += page.evaluate("""() => {
+          const names = [...document.querySelectorAll('.tvZoom > svg > g[transform] text')].map(t => [t.textContent, t.getBoundingClientRect()]).filter(t => t[1].width);
+          return [...document.querySelectorAll('.tvTok')].flatMap(tok => {
+            const t = tok.getBoundingClientRect(), r = t.width * 25 / 60, cx = t.left + t.width / 2, cy = t.top + t.height / 2;
+            return names.filter(([, b]) => {
+              // A line box is taller than its capitals: only the letters count.
+              const dx = Math.max(b.left - cx, 0, cx - b.right), dy = Math.max(b.top + b.height * .25 - cy, 0, cy - b.bottom + b.height * .25);
+              return dx * dx + dy * dy < r * r;
+            }).map(n => n[0]).filter(n => n !== '?');  // the question mark is that place's picture
+          });
+        }""")
+    assert covered == []
+
+
+def test_houses_the_inn_and_the_mortgage_stamp_stay_inside_their_places(arcade_server, browser):
+    _, base = arcade_server
+    code, _ = _room()
+    with jubilee._lock:
+        room, n = jubilee._rooms[code], 0
+        for i, space in enumerate(jubilee.SPACES):
+            if space.get("price"):
+                prop = jubilee._prop(room, i)
+                prop["owner"], prop["mortgaged"] = 0, n % 3 == 2
+                if space["kind"] == "street" and not prop["mortgaged"]:
+                    prop["houses"] = 4 + n % 2
+                n += 1
+        room["updated_at"] = time.time()
+    page = browser.new_page(viewport={"width": 1920, "height": 1080})
+    page.goto(f"{base}/jubilee/tv/{code}")
+    page.wait_for_selector(".tvZoom > svg text", timeout=8000)
+    page.wait_for_function("[...document.querySelectorAll('.tvZoom > svg text')].some(t => t.textContent === 'MORTGAGED' && t.getBoundingClientRect().width)")
+    out = page.evaluate("""() => [...document.querySelectorAll('.tvZoom > svg > g[transform]')].flatMap((g, i) => {
+      const box = g.querySelector(':scope > rect').getBoundingClientRect();
+      return [...g.querySelectorAll('path, text, rect')].map(e => e.getBoundingClientRect()).filter(b => b.width &&
+        (b.left < box.left - 1 || b.right > box.right + 1 || b.top < box.top - 1 || b.bottom > box.bottom + 1)).map(() => i);
+    })""")
+    assert out == []
