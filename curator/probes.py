@@ -103,6 +103,8 @@ DAILY_ALLOWANCE_PATTERNS = re.compile(r"used up your daily free allocation", re.
 #: A free limit with a stated end ("20 requests per day on Free Tier, retry in
 #: 8h21m"). The offer to upgrade behind it does not make the model a paid one.
 TIMED_LIMIT_PATTERNS = re.compile(r"rate limit|too many requests|requests per (?:second|minute|hour|day)", re.IGNORECASE)
+#: "limit: 16000 input tokens per minute on Free Tier": there is a free share, whatever is offered after it.
+FREE_SHARE_PATTERNS = re.compile(r"\blimit:\s*[1-9][\d,.]*[^\n]{0,60}\bfree tier", re.IGNORECASE)
 TRIAL_KEY_PATTERNS = re.compile(r"trial key", re.IGNORECASE)
 TRIAL_LIMIT_PATTERNS = re.compile(
     r"api calls / month|monthly limit|limited to \d+ API calls", re.IGNORECASE
@@ -183,6 +185,8 @@ def classify_output(text: str, returncode: int = 0, *, tier: str = "text") -> Pr
         return ProbeOutcome("quota_exhausted", "quota", error, reset_at or parse_reset("resets at utc midnight"))
     if reset_at is not None and TIMED_LIMIT_PATTERNS.search(tail) and not CREDIT_PATTERNS.search(cleaned):
         return ProbeOutcome("rate_limited", "rate_limited", error, reset_at)
+    if FREE_SHARE_PATTERNS.search(cleaned):
+        return ProbeOutcome("rate_limited", "rate_limited", error, reset_at or parse_reset(cleaned))
     if PAID_PATTERNS.search(cleaned):
         return ProbeOutcome("paid_only", "paid_only", error, reset_at)
     if CREDIT_PATTERNS.search(cleaned):
@@ -396,6 +400,17 @@ class ProbeRunner:
             return base_url.rstrip("/"), api_key
         return None
 
+    def direct_address(self, route: dict[str, Any] | Any) -> tuple[str, str] | None:
+        """Where this model can be asked without a program, or None.
+
+        OpenCode also lists models of others ("freepi/...", "duckai/..."). Its own address answers those
+        with "add balance" although they are free through the program, so they are asked through it.
+        """
+        provider = str(route.get("provider_id") or "").lower()
+        if provider == "opencode" and _native_id(route).partition("/")[0] != "opencode":
+            return None
+        return self._get_provider_endpoint_and_key(provider)
+
     def _model_for_provider(self, native_id: str, provider: str) -> str:
         """The name the provider itself uses: ours starts with the provider, "openrouter/maker/model"."""
         return native_id.partition("/")[2] or native_id
@@ -424,7 +439,7 @@ class ProbeRunner:
             self.record_direct(route_id, tier, cached, provider=provider)
             return cached
 
-        endpoint = self._get_provider_endpoint_and_key(provider)
+        endpoint = self.direct_address(route)
         if endpoint is None:
             return ProbeOutcome("probe_failed", "no_endpoint", "provider endpoint not configured")
 

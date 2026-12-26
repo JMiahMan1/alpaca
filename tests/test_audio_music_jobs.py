@@ -1,5 +1,6 @@
 """The music queue: songs as jobs, one at a time, falling back to the CPU."""
 import asyncio
+import base64
 import sys
 import types
 from pathlib import Path
@@ -444,11 +445,11 @@ def test_the_sheets_come_as_files_with_a_report(writer):
 
     job, asked = writer(
         "order = json.loads((here / 'order.json').read_text())\nassert (here / 'song.wav').stat().st_size and (here / 'voice.wav').stat().st_size\n"
-        "for name in ('song.musicxml', 'song.mid', 'song.chordpro', 'sheet.html', 'chords.html'):\n    (here / name).write_text(name + order['title'] + order['lyrics'])\n"
+        "for name in ('song.musicxml', 'song.mid', 'song.chordpro', 'sheet.html', 'chords.html', 'song.json'):\n    (here / name).write_text(name + order['title'] + order['lyrics'])\n"
         "(here / 'report.json').write_text(json.dumps({'cards': os.environ['CUDA_VISIBLE_DEVICES']}))",
         title="Home", lyrics="[Verse]\nHome", bpm=82)
     assert [(one["task_type"], one["track"]) for one in asked] == [("separate", "vocals")], "the voice is taken out once, on every card"
-    assert base64.b64decode(job["files"]["sheet.html"]) == b"sheet.htmlHome[Verse]\nHome" and len(job["files"]) == 5
+    assert base64.b64decode(job["files"]["sheet.html"]) == b"sheet.htmlHome[Verse]\nHome" and len(job["files"]) == 6
     assert job["meta"]["report"] == {"cards": ""}, "writing notes holds no memory of a card"
     assert audio._music_job_view(job)["files"] == job["files"] and "files" not in audio._music_job_view(job, with_audio=False)
 
@@ -470,31 +471,136 @@ TALK = {"speakers": {"Ann": {"how": "a warm woman"}, "Ben": {"ref_b64": "UklGRg=
         "lines": [{"speaker": "Ann", "text": "Hello."}, {"speaker": "Ben", "text": "(laugh) Hello."}]}
 
 
-def test_a_conversation_waits_in_the_same_queue_and_comes_as_one_sound(monkeypatch):
+def _tone(hz, seconds=1.0):
+    return np.sin(np.arange(int(24000 * seconds)) * hz * 2 * np.pi / 24000).astype(np.float32) * .3
+
+
+@pytest.fixture
+def speaking(monkeypatch):
+    """Runs an order for a conversation with a pretend proxy; every take hums at its seed. (job, what the voices were asked)."""
     import asyncio
     import base64
     import io
+    import json
     import urllib.request
 
     asked = []
 
-    def proxy(call, timeout):
-        import json as _json
+    def run(talk, source="", away=0, listener=None):
+        def proxy(call, timeout):
+            asked.append(json.loads(call.data))
+            assert call.full_url == "http://proxy/v1/audio/talk"
+            if len(asked) <= away:
+                raise OSError("the cards were needed")
+            lines = [{"audio_b64": base64.b64encode(audio._wav_bytes(_tone(line["seed"]), 24000, False)).decode()} for line in asked[-1]["lines"]]
+            voices = {name: base64.b64encode(audio._wav_bytes(_tone(50, 2), 24000, False)).decode() for name, voice in asked[-1]["speakers"].items() if not voice.get("ref_b64")}
+            return io.BytesIO(json.dumps({"lines": lines, "voices": voices, "details": {"engine": "breeze-tts-2", "cards": ["one", "two"]}}).encode())
 
-        asked.append((call.full_url, _json.loads(call.data)))
-        if len(asked) == 1:
-            raise OSError("the cards were needed")
-        sound = base64.b64encode(audio._wav_bytes(np.sin(np.arange(SR) / 9).astype(np.float32) * .3, SR, False)).decode()
-        return io.BytesIO(_json.dumps({"lines": [{"audio_b64": sound}] * 2, "details": {"engine": "breeze-tts-2", "cards": ["one", "two"]}}).encode())
+        async def chosen(order, said, voices):
+            return listener(order, said, voices)
 
-    monkeypatch.setattr(audio, "SONG_ENGINE_URL", "http://proxy")
-    monkeypatch.setattr(audio, "SONG_ENGINE_AGAIN_S", 0)
-    monkeypatch.setattr(urllib.request, "urlopen", proxy)
-    job = {"id": "t", "status": "running", "request": audio._parse_talk(TALK)}
-    asyncio.run(audio._run_music_job(job))
-    assert asked == [("http://proxy/v1/audio/talk", TALK)] * 2, "asked again, it goes on where it was"
+        monkeypatch.setattr(audio, "SONG_ENGINE_URL", "http://proxy")
+        monkeypatch.setattr(audio, "SONG_ENGINE_AGAIN_S", 0)
+        monkeypatch.setattr(urllib.request, "urlopen", proxy)
+        if listener:
+            monkeypatch.setattr(audio, "_best_takes", chosen)
+        job = {"id": "t", "status": "running", "request": audio._parse_talk(talk, source)}
+        asyncio.run(audio._run_music_job(job))
+        return job
+
+    run.asked = asked
+    return run
+
+
+def _best(take):
+    return lambda order, said, voices: {"lines": {at: {"take": min(take, len(one) - 1), "takes": len(one), "words": 1, "heard": 1, "missing": []}
+                                                  for at, one in enumerate(said) if one}, "warnings": []}
+
+
+def _hum(job, line):
+    """How high the sound is in the middle of a line of the finished recording."""
+    import base64
+
+    import audio_edit
+
+    sound, rate = audio_edit.samples_of_bytes(base64.b64decode(job["audio_b64"]), 48000)
+    when = job["meta"]["lines"][line]
+    piece = sound[int((when["start_s"] + .2) * rate):int((when["end_s"] - .2) * rate)].mean(axis=1)
+    return round(float(np.fft.rfftfreq(len(piece), 1 / rate)[np.abs(np.fft.rfft(piece * np.hanning(len(piece)))).argmax()]))
+
+
+BEN = base64.b64encode(audio._wav_bytes(_tone(80, 2), 24000, False)).decode()
+TALK_WITH_SEEDS = {**TALK, "speakers": {"Ann": {"how": "a warm woman", "seed": 200}, "Ben": {"ref_b64": BEN, "ref_text": "I am Ben.", "seed": 300}}}
+
+
+def test_a_conversation_waits_in_the_same_queue_and_comes_as_one_sound(speaking):
+    import base64
+
+    job = speaking(TALK_WITH_SEEDS, away=1, listener=_best(0))
+    assert len(speaking.asked) == 2 and speaking.asked[0] == speaking.asked[1], "asked again, it goes on where it was"
+    assert speaking.asked[0]["speakers"]["Ben"] == {"ref_b64": BEN, "ref_text": "I am Ben."}
     assert job["meta"]["device"] == "one + two" and [one["speaker"] for one in job["meta"]["lines"]] == ["Ann", "Ben"]
     assert base64.b64decode(job["audio_b64"])[:4] == b"RIFF" and job["meta"]["duration_s"] == pytest.approx(2.32, abs=.1)
+    assert job["meta"]["lufs"] == pytest.approx(audio.TALK_LUFS, abs=1)
+
+
+def test_every_line_is_spoken_several_times_and_the_best_take_is_used(speaking):
+    job = speaking({**TALK_WITH_SEEDS, "takes": 3}, listener=_best(1))
+    assert [line["seed"] for line in speaking.asked[0]["lines"]] == [200, 301, 402, 300, 401, 502]
+    assert [_hum(job, 0), _hum(job, 1)] == [pytest.approx(301, abs=3), pytest.approx(401, abs=3)]
+    assert job["meta"]["lines"][0]["takes"] == 3 and job["meta"]["lines"][0]["heard"] == 1
+
+
+def test_a_long_conversation_leaves_room_for_others_and_keeps_its_voices(speaking, monkeypatch):
+    monkeypatch.setattr(audio, "TALK_PIECE_CHARS", 8)
+    speaking({"speakers": {"Ann": {"how": "warm"}}, "lines": [{"speaker": "Ann", "text": "Hello."}, {"speaker": "Ann", "text": "Again."}]}, listener=_best(0))
+    first, second = speaking.asked
+    assert "ref_b64" not in first["speakers"]["Ann"] and second["speakers"]["Ann"]["ref_b64"], "the voice made for the first piece speaks the second"
+
+
+def test_only_what_was_changed_is_spoken_again(speaking):
+    first = speaking(TALK_WITH_SEEDS, listener=_best(0))
+    speaking.asked.clear()
+    lines, voices = first["meta"]["lines"], first["meta"]["voices"]
+    again = speaking({"speakers": {name: {"how": "x", "kept": voices[name]} for name in ("Ann", "Ben")},
+                      "lines": [{"speaker": "Ben", "text": "New words.", "seed": 440}, {"speaker": "Ann", "text": "Hello.", "kept": lines[0]["kept"]}]},
+                     source=first["files"]["voices.flac"], listener=_best(0))
+    assert [line["text"] for one in speaking.asked for line in one["lines"]] == ["New words."]
+    assert [_hum(again, 0), _hum(again, 1)] == [pytest.approx(440, abs=3), pytest.approx(200, abs=3)]
+    assert set(again["meta"]["voices"]) == {"Ann", "Ben"} and again["meta"]["lines"][1]["kept"], "it can be changed once more"
+    speaking.asked.clear()
+    third = speaking({"speakers": {"Ann": {"how": "x", "kept": again["meta"]["voices"]["Ann"]}}, "lines": [{"speaker": "Ann", "text": "Hello.", "kept": again["meta"]["lines"][1]["kept"]}]},
+                     source=again["files"]["voices.flac"], listener=_best(0))
+    assert not speaking.asked and _hum(third, 0) == pytest.approx(200, abs=3), "nothing new to say needs no card"
+
+
+def test_a_recording_that_is_no_sound_is_told_before_anybody_speaks(speaking):
+    with pytest.raises(RuntimeError, match="Ben: the recording"):
+        speaking(TALK, listener=_best(0))
+    assert not speaking.asked
+
+
+def test_music_opens_a_show_and_stands_between_lines(speaking):
+    import base64
+
+    tune = base64.b64encode(audio._wav_bytes(_tone(600, 12), 24000, False)).decode()
+    music = {"music": "song.wav", "from_s": 0, "to_s": 10}
+    job = speaking({**TALK_WITH_SEEDS, "sounds": {"song.wav": tune}, "lines": [{**music, "under": True}, TALK["lines"][0], {**music, "to_s": 3}, TALK["lines"][1]]}, listener=_best(0))
+    opening, ann, between, ben = job["meta"]["lines"]
+    assert opening["music"] == "song.wav" and opening["end_s"] > ann["end_s"] > ann["start_s"] > 5, "it goes on softly under the first words"
+    assert between["start_s"] > ann["end_s"] and ben["start_s"] >= between["end_s"]
+    assert _hum(job, 1) == pytest.approx(200, abs=3) and _hum(job, 2) == pytest.approx(600, abs=3)
+
+
+@pytest.mark.parametrize(("change", "says"), [
+    ({"lines": [{"music": "a.wav"}, *TALK["lines"]]}, "did not come with the order"),
+    ({"lines": [{"music": "a.wav", "from_s": 9, "to_s": 3}, *TALK["lines"]], "sounds": {"a.wav": "x"}}, "end after it begins"),
+    ({"lines": [{**TALK["lines"][0], "kept": [0, 2]}]}, "source_b64"),
+])
+def test_a_conversation_with_something_missing_says_what(monkeypatch, change, says):
+    monkeypatch.setattr(audio, "SONG_ENGINE_URL", "http://proxy")
+    with pytest.raises(ValueError, match=says):
+        audio._parse_talk({**TALK, **change})
 
 
 @pytest.mark.parametrize("wrong", ["hello", {"speakers": {"Ann": {}}, "lines": TALK["lines"]}, {**TALK, "lines": []}, {**TALK, "speakers": {"Ann": "warm"}}])

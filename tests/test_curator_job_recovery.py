@@ -103,12 +103,12 @@ def test_cooldown_lengths_follow_the_failure():
     assert cooldown_seconds("quota_exhausted", "retry in 900h", 1000.0) == MAX_COOLDOWN_S
 
 
-def test_an_empty_account_behind_opencode_does_not_rule_out_the_others():
+def test_a_rejected_key_behind_opencode_does_not_rule_out_the_other_accounts():
     def entry(native: str, account: str) -> PlanEntry:
         return PlanEntry(route={**route(native, account), "provider": "opencode"}, provider="opencode")
 
     spent, sibling, other = entry("a/1", "a"), entry("a/2", "a"), entry("b/1", "b")
-    remaining, skipped = rotate_after_throttle([sibling, other], spent, "credit_error")
+    remaining, skipped = rotate_after_throttle([sibling, other], spent, "auth_error")
     assert remaining == [other] and skipped == [sibling]
 
 

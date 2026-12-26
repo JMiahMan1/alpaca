@@ -2916,15 +2916,11 @@ class Supervisor:
                     if classification in THROTTLE_SCOPE_STATES:
                         remaining, skipped = rotate_after_throttle(remaining, entry, classification)
                         # Apply throttle at the narrowest proven scope
-                        if classification in {"rate_limited", "capacity_limited"}:
-                            # Route/model level: only this specific route is cooled
+                        if classification in {"rate_limited", "capacity_limited", "quota_exhausted", "credit_error"}:
+                            # Only this model: the others of its service are asked themselves.
                             throttled_groups.add(entry.route_id)
-                        elif classification == "quota_exhausted":
-                            # Quota group level
-                            quota_group = entry.route.get("quota_group") or entry.concurrency_group
-                            throttled_groups.add(quota_group)
-                        elif classification in {"credit_error", "auth_error"}:
-                            # Account/provider level
+                        elif classification == "auth_error":
+                            # A rejected key: the same for the whole account
                             throttled_groups.add(account_scope(entry))
                         else:
                             # Default to concurrency group for backward compatibility

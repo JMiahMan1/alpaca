@@ -88,6 +88,8 @@ SONG_ENGINE_AGAIN_S = 20.0
 TALK_PROGRAM = str(Path(__file__).with_name("talk_voices.py"))
 TALK_FOLDER = Path(tempfile.gettempdir()) / "talk"
 TALK_KEPT_S = 86400.0
+#: What the single lines are kept at (the voices speak at it), and how loud a finished podcast is.
+TALK_KEPT_RATE, TALK_LUFS = 24000, -16.0
 MAX_MUSIC_SECONDS = float(os.getenv("AUDIO_MAX_MUSIC_S", "30"))
 MAX_TTS_CHARS = int(os.getenv("AUDIO_MAX_TTS_CHARS", "4000"))
 
@@ -1429,6 +1431,7 @@ async def _song_from_engine(job: dict) -> None:
     if not apart:
         samples = await asyncio.to_thread(music_song.evenly_loud, samples, rate)
     wav = await asyncio.to_thread(_wav_bytes, samples, rate, False)
+    words = await asyncio.to_thread(_words_heard, req, wav)
     elapsed, duration = time.perf_counter() - started, len(samples) / rate
     job["progress"] = {"done": 1, "total": 1, "section": "done"}
     job["audio_b64"] = base64.b64encode(wav).decode("ascii")
@@ -1439,8 +1442,21 @@ async def _song_from_engine(job: dict) -> None:
         "channels": samples.shape[1], "seed": details.get("seed"), "lyrics": details.get("lyrics"),
         "key": details.get("keyscale"), "device": " + ".join(details.get("cards") or []), "fell_back_to_cpu": False,
         "elapsed_s": round(elapsed, 2), "rtf": round(elapsed / max(duration, 1e-6), 4),
-        **({"bpm": details["bpm"]} if details.get("bpm") else {}), **loop_meta,
+        **({"bpm": details["bpm"]} if details.get("bpm") else {}), **({"words": words} if words else {}), **loop_meta,
     }
+
+
+def _words_heard(req: dict, wav: bytes) -> dict | None:
+    """How many of the given words can be made out in the song: with it, versions of one song can be compared."""
+    import listening
+
+    if not listening.LISTENER or req.get("change") in ("separate", "add") or not listening.plain(req.get("lyrics") or ""):
+        return None
+    try:
+        return listening.compared(req["lyrics"], listening.hear(wav))
+    except (OSError, ValueError) as error:
+        logger.warning(f"[audio] the words of a song could not be checked: {error}")
+        return None
 
 
 async def _sheets_of_a_song(job: dict) -> None:
@@ -1495,35 +1511,152 @@ def _ask_for_talk(order: dict) -> dict:
         raise _SongEngineAway(str(error)) from error
 
 
+#: One order for the voices: long enough to be worth making room on the cards, short enough for others to get a turn in between.
+TALK_PIECE_CHARS, TALK_MAX_TAKES = 4000, 5
+
+
+async def _speak_lines(job: dict, talk: dict, voices: dict[str, bytes]) -> list[list[bytes]]:
+    """Every take of every line. ``voices`` is how each person sounds; a voice made from a description is added to it."""
+    import talk_voices
+
+    takes = talk.get("takes") or 1
+    wanted = [(at, {"speaker": line["speaker"], "text": line["text"], "how": line.get("how") or "", "follow": line.get("follow"),
+                    "seed": int(line.get("seed") or talk["speakers"][line["speaker"]].get("seed") or 7) + 101 * take})
+              for at, line in enumerate(talk["lines"]) if line.get("text") and not line.get("kept") for take in range(takes)]
+    said: list[list[bytes]] = [[] for _ in talk["lines"]]
+    done = 0
+    while done < len(wanted):
+        piece, size = [], 0
+        while done + len(piece) < len(wanted) and (not piece or size + len(wanted[done + len(piece)][1]["text"]) <= TALK_PIECE_CHARS):
+            piece.append(wanted[done + len(piece)])
+            size += len(piece[-1][1]["text"])
+        job["progress"] = {"done": done, "total": len(wanted), "section": "speaking"}
+        speakers = {}
+        for name in dict.fromkeys(line["speaker"] for _, line in piece):
+            voice = talk["speakers"][name]
+            speakers[name] = {"ref_b64": base64.b64encode(voices[name]).decode(), "ref_text": voice.get("ref_text") or talk_voices.SAMPLE_TEXT} if name in voices else voice
+        order = {"speakers": speakers, "lines": [line for _, line in piece]}
+        for again in range(3):
+            try:
+                answer = await asyncio.to_thread(_ask_for_talk, order)
+                break
+            except _SongEngineAway as error:
+                if again == 2:
+                    raise RuntimeError(f"the conversation could not be spoken: {error}") from error
+                # What was already said is kept by the voices, so asking again goes on from there.
+                logger.warning(f"[audio] conversation: {error}; asked again in {SONG_ENGINE_AGAIN_S:g} s")
+                await asyncio.sleep(SONG_ENGINE_AGAIN_S)
+        for (at, _), one in zip(piece, answer["lines"], strict=True):
+            said[at].append(base64.b64decode(one["audio_b64"]))
+        for name, sample in (answer.get("voices") or {}).items():
+            voices.setdefault(name, base64.b64decode(sample))
+        job["request"]["details"] = answer.get("details") or {}
+        done += len(piece)
+    return said
+
+
+async def _best_takes(talk: dict, said: list[list[bytes]], voices: dict[str, bytes]) -> dict:
+    """Which take of each line is used, and which of its words were heard. A fault here never loses the recording."""
+    import listening
+
+    spoken = [at for at, takes in enumerate(said) if takes]
+    with tempfile.TemporaryDirectory(prefix="takes-") as name:
+        folder, people = Path(name), {}
+        for number, (who, sound) in enumerate(voices.items()):
+            people[who] = f"voice-{number}.wav"
+            (folder / people[who]).write_bytes(sound)
+        lines = []
+        for at in spoken:
+            files = [f"{at:03d}-{take}.wav" for take in range(len(said[at]))]
+            for file, sound in zip(files, said[at], strict=True):
+                (folder / file).write_bytes(sound)
+            lines.append({"speaker": talk["lines"][at]["speaker"], "text": talk["lines"][at]["text"], "takes": files})
+        (folder / "takes.json").write_text(json.dumps({"voices": people, "lines": lines}), encoding="utf-8")
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, listening.__file__, name, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "AUDIO_DEVICE": "cpu"})
+        out, errors = await process.communicate()
+    if process.returncode:
+        logger.error("[audio] listening to the takes: %s", " | ".join(errors.decode(errors="replace").strip().splitlines()[-4:]))
+        return {"lines": {at: {"take": 0, "takes": len(said[at])} for at in spoken}, "warnings": ["The takes could not be compared, so the first one of each line is used."]}
+    found = json.loads(out.decode().strip().splitlines()[-1])
+    return {"lines": dict(zip(spoken, found["lines"], strict=True)), "warnings": found["warnings"]}
+
+
 async def _spoken_conversation(job: dict) -> None:
-    """A podcast or a scene: every line in its person's voice, joined into one sound."""
+    """A podcast or a scene: every line in its person's voice, music between them, joined into one sound.
+
+    A line with ``kept`` and a voice with ``kept`` are cut out of ``source_b64``, the ``voices.flac`` of an earlier
+    recording, so that only what was changed is spoken again.
+    """
     import numpy as np
 
     import audio_edit
     import talk_voices
 
-    order, started = job["request"]["talk"], time.perf_counter()
+    talk, started, rate = job["request"]["talk"], time.perf_counter(), audio_edit.RATE
     job["progress"] = {"done": 0, "total": 1, "section": "speaking"}
-    for again in range(3):
+    earlier = base64.b64decode(job["request"].get("source_b64") or "")
+    old = {hz: (await asyncio.to_thread(audio_edit.samples_of_bytes, earlier, hz))[0].mean(axis=1) for hz in (rate, TALK_KEPT_RATE)} if earlier else {}
+
+    def cut(place: list, hz: int):
+        sound = old[hz][int(place[0] * hz):int(place[1] * hz)]
+        if len(sound) < hz // 20:
+            raise RuntimeError("a line that should stay is not in the earlier recording; record it again")
+        return sound
+
+    async def samples(sound: bytes, hz: int):
+        return (await asyncio.to_thread(audio_edit.samples_of_bytes, sound, hz))[0].mean(axis=1)
+
+    voices = {name: base64.b64decode(voice["ref_b64"]) for name, voice in talk["speakers"].items() if voice.get("ref_b64")}
+    voices |= {name: await asyncio.to_thread(audio_edit.flac_of, cut(voice["kept"], TALK_KEPT_RATE), TALK_KEPT_RATE)
+               for name, voice in talk["speakers"].items() if voice.get("kept")}
+    for name, sound in voices.items():  # told now, not after an hour of speaking
         try:
-            answer = await asyncio.to_thread(_ask_for_talk, order)
-            break
-        except _SongEngineAway as error:
-            if again == 2:
-                raise RuntimeError(f"the conversation could not be spoken: {error}") from error
-            # What was already said is kept by the voices, so asking again goes on from there.
-            logger.warning(f"[audio] conversation: {error}; asked again in {SONG_ENGINE_AGAIN_S:g} s")
-            await asyncio.sleep(SONG_ENGINE_AGAIN_S)
-    sounds, rate = [], 0
-    for line, said in zip(order["lines"], answer["lines"], strict=True):
-        samples, rate = await asyncio.to_thread(audio_edit.samples_of_bytes, base64.b64decode(said["audio_b64"]))
-        sounds.append((line["speaker"], np.mean(np.atleast_2d(samples.T), axis=0)))
-    whole, times = await asyncio.to_thread(talk_voices.joined, sounds, rate)
-    details, duration = answer.get("details") or {}, len(whole) / rate
-    job["audio_b64"] = base64.b64encode(await asyncio.to_thread(_wav_bytes, whole, rate, False)).decode("ascii")
+            await samples(sound, TALK_KEPT_RATE)
+        except ValueError as error:
+            raise RuntimeError(f"{name}: the recording of this voice is no sound file") from error
+    said = await _speak_lines(job, talk, voices)
+    job["progress"] = {**job["progress"], "section": "choosing the best takes"}
+    best = await _best_takes(talk, said, voices)
+    lines: list = []
+    keep: list = []  # one voice after the other, to be cut out again when the recording is changed
+    places, at = [], 0.0
+
+    def kept(sound) -> list[float]:
+        nonlocal at
+        place = [round(at, 3), round(at + len(sound) / TALK_KEPT_RATE, 3)]
+        keep.append(sound)
+        at += len(sound) / TALK_KEPT_RATE
+        return place
+
+    for number, line in enumerate(talk["lines"]):
+        if line.get("music"):
+            tune, _ = await asyncio.to_thread(audio_edit.samples_of_bytes, base64.b64decode(talk["sounds"][line["music"]]), rate)
+            first, last = int((line.get("from_s") or 0) * rate), int(line["to_s"] * rate) if line.get("to_s") else len(tune)
+            if len(tune[first:last]) < rate // 2:
+                raise RuntimeError(f"line {number + 1}: {line['music']} has nothing between those seconds")
+            lines.append({"music": line["music"], "samples": tune[first:last], "under": line.get("under")})
+            places.append({})
+            continue
+        if line.get("kept"):
+            lines.append((line["speaker"], cut(line["kept"], rate)))
+            places.append({"kept": kept(cut(line["kept"], TALK_KEPT_RATE)), "again": False})
+            continue
+        sound = said[number][best["lines"][number]["take"]]
+        lines.append((line["speaker"], await samples(sound, rate)))
+        places.append({"kept": kept(await samples(sound, TALK_KEPT_RATE)), **best["lines"][number]})
+    whole, times = await asyncio.to_thread(talk_voices.joined, lines, rate)
+    plain = await asyncio.to_thread(_wav_bytes, whole, rate, False)
+    done, about = await asyncio.to_thread(audio_edit.mix, {"tracks": [{"audio_b64": base64.b64encode(plain).decode()}], "lufs": TALK_LUFS, "format": "wav"})
+    people = {name: kept(await samples(sound, TALK_KEPT_RATE)) for name, sound in voices.items()}
+    details = job["request"].pop("details", {})
+    job["audio_b64"] = base64.b64encode(done).decode("ascii")
+    job["files"] = {"voices.flac": base64.b64encode(await asyncio.to_thread(audio_edit.flac_of, np.concatenate(keep), TALK_KEPT_RATE)).decode("ascii")}
     job["progress"] = {"done": 1, "total": 1, "section": "done"}
-    job["meta"] = {"engine": details.get("engine"), "model": "Breeze TTS 2", "kind": "talk", "duration_s": round(duration, 2), "sample_rate": rate,
-                   "channels": 2, "device": " + ".join(details.get("cards") or []), "elapsed_s": round(time.perf_counter() - started, 2), "lines": times}
+    job["meta"] = {"engine": details.get("engine"), "model": "Breeze TTS 2", "kind": "talk", "duration_s": about["duration_s"], "sample_rate": rate,
+                   "channels": 2, "lufs": about["lufs"], "device": " + ".join(details.get("cards") or []), "elapsed_s": round(time.perf_counter() - started, 2),
+                   "lines": [{**when, **more} for when, more in zip(times, places, strict=True)], "voices": people, "warnings": best["warnings"]}
 
 
 async def _run_music_job(job: dict) -> None:
@@ -1803,8 +1936,13 @@ def _parse_song_change(data: dict) -> dict:
 TALK_TIMEOUT_S = 7200
 
 
-def _parse_talk(order: object) -> dict:
-    """{speakers, lines} as ``/v1/audio/talk`` takes them, checked before they wait in the queue."""
+def _parse_talk(order: object, source_b64: str = "") -> dict:
+    """{speakers, lines} as ``/v1/audio/talk`` takes them, checked before they wait in the queue.
+
+    More than there: ``takes`` (1 to 5, the best one of each line is used), lines that are music (``{"music": name,
+    "from_s", "to_s", "under"}`` with the file in ``sounds``), and ``kept: [from, to]`` for lines and voices that
+    stay as they are in ``source_b64``, the voices.flac of an earlier recording.
+    """
     import talk_voices
 
     if not SONG_ENGINE_URL:
@@ -1812,11 +1950,25 @@ def _parse_talk(order: object) -> dict:
     if not isinstance(order, dict):
         raise ValueError("talk must be {speakers, lines}")
     voices = order.get("speakers") if isinstance(order.get("speakers"), dict) else {}
+    lines = order.get("lines") if isinstance(order.get("lines"), list) else []
+    sounds = order.get("sounds") if isinstance(order.get("sounds"), dict) else {}
     try:  # a recording counts as a voice here; the server that speaks opens it
-        talk_voices.check({**order, "speakers": {name: {**voice, "ref": "x"} if voice.get("ref_b64") else voice for name, voice in voices.items()}})
-    except (AttributeError, TypeError) as error:
+        takes = int(order.get("takes") or 1)
+        spoken = [line for line in lines if not line.get("music")]
+        for number, line in enumerate(lines, 1):
+            if line.get("music") and line["music"] not in sounds:
+                raise ValueError(f"line {number}: the music '{line['music']}' did not come with the order")
+            if line.get("music") and line.get("to_s") and float(line["to_s"]) <= float(line.get("from_s") or 0):
+                raise ValueError(f"line {number}: the music must end after it begins")
+        for one in (*voices.values(), *spoken):
+            if one.get("kept") and (not source_b64 or not 0 <= float(one["kept"][0]) < float(one["kept"][1])):
+                raise ValueError("kept needs [from, to] in the earlier recording, and that recording in source_b64")
+        talk_voices.check({"lines": spoken, "speakers": {
+            name: {**voice, "ref": "x", "ref_text": voice.get("ref_text") or "x"} if voice.get("ref_b64") or voice.get("kept") else voice for name, voice in voices.items()}})
+    except (AttributeError, TypeError, IndexError, KeyError) as error:
         raise ValueError(f"talk must be {{speakers: {{name: {{how}}}}, lines: [{{speaker, text}}]}}: {error}") from error
-    return {"kind": "talk", "talk": {"speakers": voices, "lines": order["lines"]}}
+    return {"kind": "talk", "source_b64": source_b64, "talk": {
+        "speakers": voices, "lines": lines, "sounds": sounds, "takes": max(1, min(TALK_MAX_TAKES, takes))}}
 
 
 def _enqueue_music(req: dict, with_future: bool = False) -> dict:
@@ -1867,7 +2019,7 @@ async def api_music_job_create(request: Request):
     try:
         data = await request.json()
         if data.get("talk"):
-            req = _parse_talk(data["talk"])
+            req = _parse_talk(data["talk"], str(data.get("source_b64") or ""))
         elif data.get("change"):
             req = await asyncio.to_thread(_parse_song_change, data)
         else:
@@ -1947,7 +2099,8 @@ async def stop_taking_apart() -> dict:
 
 @app.post("/talk")
 async def conversation(request: Request):
-    """{speakers, lines}, see talk_voices: every line as a WAV of its own, {lines: [{audio_b64}], details}.
+    """{speakers, lines}, see talk_voices: every line as a WAV of its own, {lines: [{audio_b64}], voices, details};
+    ``voices`` is how the described people sound, to go on with exactly the same ones.
 
     Only the proxy asks here, after it has cleared both cards (its /v1/audio/talk). When a voice
     interrupts, the finished lines stay in a folder and the same order goes on from there.
@@ -1993,8 +2146,10 @@ async def conversation(request: Request):
         logger.error("[audio] speaking a conversation: %s", " | ".join(lines[-14:]))
         raise HTTPException(status_code=503, detail=f"the conversation could not be spoken: {lines[-1][:200] if lines else 'stopped'}")
     spoken = [{"audio_b64": base64.b64encode((folder / f"{number:03d}.wav").read_bytes()).decode()} for number in range(len(order["lines"]))]
+    samples = {name: folder / f"voice-{index}.wav" for index, name in enumerate(order["speakers"])}
+    made = {name: base64.b64encode(file.read_bytes()).decode() for name, file in samples.items() if file.is_file()}
     shutil.rmtree(folder, ignore_errors=True)
-    return {"lines": spoken, "details": json.loads(said.decode().strip().splitlines()[-1])}
+    return {"lines": spoken, "voices": made, "details": json.loads(said.decode().strip().splitlines()[-1])}
 
 
 @app.delete("/talk")
@@ -2003,6 +2158,25 @@ async def stop_the_conversation() -> dict:
     if process is not None:
         process.kill()  # type: ignore[attr-defined]
     return {"stopped": process is not None}
+
+
+@app.post("/api/music/sheets")
+async def api_music_sheets(request: Request):
+    """Change sheet music by hand: {score (its song.json), changes}, see music_sheets.edited. Answers with all files."""
+    import music_sheets
+
+    def work(data: dict) -> dict:
+        if not isinstance(data.get("score"), dict) or not isinstance(data.get("changes"), dict):
+            raise ValueError("score and changes are needed")
+        with tempfile.TemporaryDirectory(prefix="sheets-") as name:
+            score = music_sheets.edited(data["score"], data["changes"])
+            music_sheets.write(Path(name), score)
+            return {"files": {one: base64.b64encode((Path(name) / one).read_bytes()).decode("ascii") for one in music_sheets.FILES}, "report": score["report"]}
+
+    try:
+        return await asyncio.to_thread(work, await request.json())
+    except (ValueError, TypeError) as error:
+        return JSONResponse({"error": str(error)}, status_code=400)
 
 
 @app.post("/api/music/mix")

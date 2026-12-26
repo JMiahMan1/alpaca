@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 
 import pytest
@@ -679,6 +680,33 @@ class TestProbeAllDirect:
             store.close()
 
 
+def test_a_model_of_others_in_the_opencode_list_is_asked_through_the_program(tmp_path, monkeypatch):
+    """OpenCode's own address says "add balance" for them, which locked two free models out for days."""
+    from curator.api import CuratorAPI
+    from curator.catalog import Catalog
+    from curator.probes import ProbeOutcome
+    from curator.server import create_app
+
+    monkeypatch.setenv("OPENCODE_ZEN_API_KEY", "key")
+    store = Store(tmp_path / "curator.db")
+    try:
+        routes = [route_from_native(name) for name in ("freepi/some-free", "duckai/other-free", "opencode/own-free")]
+        Catalog(store).reconcile([dataclasses.replace(route, provider="opencode") for route in routes])
+        store.execute("UPDATE routes SET free=1")
+        api = CuratorAPI(store)
+        direct, program = [], []
+        monkeypatch.setattr(type(api.probes), "probe_direct_text",
+                            lambda _self, route: direct.append(route["native_id"]) or ProbeOutcome("ok", "", ""))
+        monkeypatch.setattr(type(api.probes), "probe_text",
+                            lambda _self, route: program.append(route["native_id"]) or ProbeOutcome("ok", "", ""))
+        look = create_app(api, brief_dir=tmp_path / "briefs").state.availability_pass
+        look({}, 1000.0, now=1000.0)
+        assert direct == ["opencode/own-free"]
+        assert sorted(program) == ["duckai/other-free", "freepi/some-free"]
+    finally:
+        store.close()
+
+
 class TestClosedModelsAreAskedAgain:
     """A cooling model is asked after 1, 2, 4 ... minutes; an answer ends its cooldown."""
 
@@ -728,15 +756,31 @@ class TestClosedModelsAreAskedAgain:
         assert one_pass(9000.0) == []
 
     def test_a_cooling_model_is_asked_with_growing_gaps_although_a_time_was_given(self, asked):
-        store, one_pass, _state = asked
+        store, one_pass, state = asked
+        state["answer"] = "ok"
         one_pass(0.0)
         self.cool(store, "google/gemini-2", 1_000_000.0)
+        state["answer"] = "rate_limited"
         times = [t for t in range(60, 3700, 60) if one_pass(float(t)) == ["google/gemini-2"]]
         gaps = [b - a for a, b in itertools.pairwise(times)]
         assert gaps[:3] == [120, 240, 480] and max(gaps) == 15 * 60
 
+    def test_it_is_asked_on_after_its_cooldown_until_it_answers(self, asked):
+        store, one_pass, state = asked
+        state["answer"] = "ok"
+        one_pass(0.0)
+        self.cool(store, "google/gemini-2", 100.0)
+        state["answer"] = "rate_limited"
+        assert one_pass(60.0) == ["google/gemini-2"]
+        late = [name for minute in range(120, 240) for name in one_pass(60.0 * minute)]
+        assert set(late) == {"google/gemini-2"} and 8 <= len(late) <= 11, "every quarter of an hour, hours after the cooldown"
+        state["answer"] = "ok"
+        assert "google/gemini-2" in one_pass(60.0 * 300)
+        assert one_pass(60.0 * 400) == []
+
     def test_an_answer_ends_the_cooldown(self, asked):
         store, one_pass, state = asked
+        state["answer"] = "ok"
         one_pass(0.0)
         self.cool(store, "google/gemini-2", 1_000_000.0)
         state["answer"] = "ok"
