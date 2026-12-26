@@ -68,6 +68,57 @@ def test_a_topic_becomes_a_script_first_but_a_script_is_used_as_it_is(folder, mo
     assert (folder / "b.wav").read_bytes() == b"result"
 
 
+def _orders(monkeypatch, done):
+    """A studio whose orders are busy once and then answer with ``done``."""
+    asked, looks = [], iter([{"status": "running"}, done])
+
+    def call(path, data=None, content_type="application/json"):
+        if data is None:
+            assert path == "/api/audio/music/jobs/j1"
+            return {"job": {"id": "j1", **next(looks)}}
+        asked.append((path, json.loads(data)))
+        return {"job": {"id": "j1", "status": "queued"}}
+
+    monkeypatch.setattr(studio, "_call", call)
+    monkeypatch.setattr(studio, "ASK_AGAIN_S", 0)
+    return asked
+
+
+def test_a_song_is_ordered_and_waited_for(folder, monkeypatch):
+    (folder / "words.txt").write_text("[Verse]\nHome again")
+    asked = _orders(monkeypatch, {"status": "done", "audio_b64": CODED})
+    assert studio.main(["song", "folk", "song.wav", "--lyrics", "@words.txt", "--seconds", "90"]) == 0
+    assert asked == [("/api/audio/music/jobs", {"prompt": "folk", "lyrics": "[Verse]\nHome again", "duration_s": 90})]
+    assert (folder / "song.wav").read_bytes() == b"result"
+
+
+def test_the_sheet_music_of_a_song_lands_in_a_folder(folder, monkeypatch, capsys):
+    (folder / "coming-home.wav").write_bytes(b"sound")
+    report = {"key": "G", "beats_with_the_written_chord_percent": 97}
+    asked = _orders(monkeypatch, {"status": "done", "files": {"song.mid": CODED, "sheet.html": CODED}, "meta": {"report": report}})
+    assert studio.main(["sheets", "coming-home.wav", "sheets"]) == 0
+    assert asked[0][1]["change"] == "sheets" and asked[0][1]["title"] == "Coming Home"
+    assert base64.b64decode(asked[0][1]["source_b64"]) == b"sound"
+    assert sorted(file.name for file in (folder / "sheets").iterdir()) == ["sheet.html", "song.mid"]
+    assert '"beats_with_the_written_chord_percent": 97' in capsys.readouterr().out
+
+
+def test_people_talk_in_the_voices_that_were_described(folder, monkeypatch, capsys):
+    script = "Ann: It is 9:30.\n\nBen: (laugh) Already?"
+    asked = _orders(monkeypatch, {"status": "done", "audio_b64": CODED})
+    assert studio.main(["talk", script, "talk.wav", "--voice", "Ann=a warm woman", "--voice", "Ben=an old man"]) == 0
+    assert asked[0][1]["talk"] == {"speakers": {"Ann": {"how": "a warm woman"}, "Ben": {"how": "an old man"}},
+                                   "lines": [{"speaker": "Ann", "text": "It is 9:30."}, {"speaker": "Ben", "text": "(laugh) Already?"}]}
+    assert studio.main(["talk", script, "talk.wav", "--voice", "Ann=a warm woman"]) != 0
+    assert "line 2 must be" in capsys.readouterr().err
+
+
+def test_an_order_that_fails_says_why(folder, monkeypatch, capsys):
+    _orders(monkeypatch, {"status": "error", "error": "the song engine is away"})
+    assert studio.main(["song", "folk", "song.wav"]) != 0
+    assert "the song engine is away" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("arguments", [
     ["speak", "hello", "../outside.wav"],
     ["speak", "hello", "notes.py"],

@@ -1857,6 +1857,9 @@ picture PROMPT out.png [--size 1216x832]
 edit photo.png PROMPT out.png [--with second.png]
 speak TEXT out.wav [--voice af_heart]        (TEXT can be @file)
 music PROMPT out.wav [--seconds 20]
+song STYLE out.wav [--lyrics @words.txt] [--seconds 120]
+sheets song.wav FOLDER [--lyrics @words.txt]   (chords, tune and words as sheet music)
+talk @script.txt out.wav --voice Ann="a warm woman" --voice Ben="an old man"
 podcast TOPIC-or-@script out.wav [--words 400]
 animate a.png [b.png ...] out.webp
 read document.pdf
