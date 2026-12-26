@@ -396,6 +396,17 @@ class ProbeRunner:
             return base_url.rstrip("/"), api_key
         return None
 
+    def direct_address(self, route: dict[str, Any] | Any) -> tuple[str, str] | None:
+        """Where this model can be asked without a program, or None.
+
+        OpenCode also lists models of others ("freepi/...", "duckai/..."). Its own address answers those
+        with "add balance" although they are free through the program, so they are asked through it.
+        """
+        provider = str(route.get("provider_id") or "").lower()
+        if provider == "opencode" and _native_id(route).partition("/")[0] != "opencode":
+            return None
+        return self._get_provider_endpoint_and_key(provider)
+
     def _model_for_provider(self, native_id: str, provider: str) -> str:
         """The name the provider itself uses: ours starts with the provider, "openrouter/maker/model"."""
         return native_id.partition("/")[2] or native_id
@@ -424,7 +435,7 @@ class ProbeRunner:
             self.record_direct(route_id, tier, cached, provider=provider)
             return cached
 
-        endpoint = self._get_provider_endpoint_and_key(provider)
+        endpoint = self.direct_address(route)
         if endpoint is None:
             return ProbeOutcome("probe_failed", "no_endpoint", "provider endpoint not configured")
 
