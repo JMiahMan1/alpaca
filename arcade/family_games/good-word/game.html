@@ -235,6 +235,11 @@
     #gw-screen:has(#gw-answer) { display: grid; grid-template-columns: 1fr 1fr; align-items: start; }
     #gw-screen:has(#gw-answer) > .gw-head, #gw-screen:has(#gw-answer) > .gw-head ~ :nth-child(n+5) { grid-column: 1 / -1; }
   }
+  /* Held sideways: who you are on the left, the ways in on the right. */
+  @media (orientation: landscape) and (max-height: 520px) {
+    .gw-front { display: flex; gap: 16px; align-items: center; }
+    .gw-front > * { flex: 1 1 0; min-width: 0; margin-top: 0; }
+  }
   @media (prefers-reduced-motion: reduce) { .gw-enter, .gw-dots span { animation: none; } }
 </style>
 </head>
@@ -272,6 +277,7 @@
 
   /* ================= state ================= */
   let code = cleanCode(query.get("room") || "");
+  let invited = !!code;   // by a scanned code or an invitation: joining is then the one big button
   let room = null;
   let view = "join";
   let busy = false;
@@ -595,7 +601,7 @@
     silence();
     if (pollTimer) clearTimeout(pollTimer);
     clearTimeout(goTimer);
-    pollTimer = null; room = null; code = ""; store.set("room", ""); view = "join"; lastSig = "";
+    pollTimer = null; room = null; code = ""; invited = false; store.set("room", ""); view = "join"; lastSig = "";
     try { history.replaceState(null, "", location.pathname + location.search); } catch (_) {}
     loadOpenRooms(); render(true);
   }
@@ -781,22 +787,27 @@
 
   function viewJoin() {
     const avatars = AVATARS.map((a) => `<button type="button" class="gw-av ${a === myAvatar ? "on" : ""}" data-av="${a}" aria-label="Avatar ${a}">${a}</button>`).join("");
-    const rooms = openRooms.slice(0, 3)
+    const rooms = openRooms.filter((r) => !(invited && r.code === code)).slice(0, 3)
       .map((r) => `<button type="button" class="gw-btn small teal" data-open="${esc(r.code)}">Join ${esc(r.code)} · ${esc(r.host_name)} · ${r.player_count} in</button>`).join("");
     // Everything a player needs is on the first screen of a small phone: who
     // you are, then the two ways in (host, or join with a code) side by side.
     return `${logo()}<div class="gw-tag gw-tall-only">Write it, vote for it, laugh about it. All you need is a phone.</div>
-      <div class="gw-card gw-enter">
+      <div class="gw-card gw-enter gw-front">
+        <div class="gw-you">
         <label class="gw-label" for="gw-name">Your name</label>
         <input id="gw-name" class="gw-field" maxlength="20" autocomplete="nickname" placeholder="Name" value="${esc(myName)}">
         <label class="gw-label" style="margin-top:12px">Pick your look</label>
         <div class="gw-avatars">${avatars}</div>
+        </div>
         <div class="gw-ways">
-          <button type="button" class="gw-btn violet" id="gw-host" ${busy ? "disabled" : ""}>New game</button>
+          ${invited ? `<input type="hidden" id="gw-code" value="${esc(code)}">
+          <button type="button" class="gw-btn coral" id="gw-join" ${busy ? "disabled" : ""}>Join the game</button>
+          <button type="button" class="gw-btn small" id="gw-own">Start my own game instead</button>` :
+          `<button type="button" class="gw-btn violet" id="gw-host" ${busy ? "disabled" : ""}>New game</button>
           <div class="gw-join-row">
             <input id="gw-code" class="gw-field gw-code-field" maxlength="8" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="CODE" aria-label="Room code" value="${esc(code)}">
             <button type="button" class="gw-btn coral" id="gw-join" ${busy ? "disabled" : ""}>Join</button>
-          </div>
+          </div>`}
         </div>
       </div>
       ${rooms ? `<div class="gw-or">ROOMS OPEN NOW</div>${rooms}` : ""}`;
@@ -1181,6 +1192,7 @@
   function bind() {
     on("gw-join", () => join(($("gw-code") || {}).value, false));
     on("gw-host", () => join("", true));
+    on("gw-own", () => { invited = false; code = ""; lastSig = ""; render(); });
     on("gw-leave", () => (room && room.you_are_host && humansOf(room).length <= 1 ? endForEveryone() : leave()));
     on("gw-start", () => hostAction("start", { use_ai_prompt: useAiPrompts }));
     on("gw-again", () => hostAction("start", { use_ai_prompt: useAiPrompts }));
