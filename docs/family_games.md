@@ -149,6 +149,40 @@ Installing on webOS via Developer Mode:
 5. Install: `ares-install --device webos-tv data/family-games.ipk`
 6. Launch: `ares-launch --device webos-tv com.alpaca.familygames`
 
+### Building and installing the Samsung Tizen WGT app
+
+Use one address everywhere: build the WGT with the same address as `ARCADE_PUBLIC_URL` in `.env` (the public https one, if there is one). The app opens pages of the address it was built with and no other, so a game sent to the TV under a different address would only show the home page.
+
+`scripts/build_tizen_app.py` builds an installable `.wgt` file in plain Python, without Tizen's tools. The argument is the arcade server's address (the page inside opens `/tv-home` on it):
+
+```
+TIZEN_SERVER_ADDR=http://localhost:5001 python scripts/build_tizen_app.py data
+```
+or:
+```
+python scripts/build_tizen_app.py http://localhost:5001 data
+```
+
+The `.wgt` is a ZIP archive (MIME type `application/x-wgt`), built deterministically (fixed mtimes, so building twice gives the same bytes). It contains:
+
+- `config.xml`: tv profile, package and application id, version, landscape, internet access and the address of the games server allowed to load and navigate, the privileges for internet, `tv.inputdevice`, and power/screensaver
+- `index.html`: opens the server's `/tv-home` in a full-screen frame as soon as a probe picture answers. The probe is an `<img>` of the arcade's join QR (`/api/tv-home/join.svg`), since an app page has no web origin and an XHR would be refused by CORS. While the server cannot be reached it shows "Cannot reach server." with a "Try again" link and retries by itself every 15 s. Launch parameters are read from `webOSSystem.launchParams` (JSON text) at start and from `event.detail` at `webOSRelaunch`; `contentTarget` (or `url`) names the page to show, for example a game's `/tv/<code>`; only pages of the configured server (same scheme, host and port) are opened. The back key leads from a game to `/tv-home`, and from there out of the app.
+- `icon.png` (80x80) and `icon@2x.png` (120x120): drawn by the script with Pillow (same drawn icon as the LG app, code shared, not copied)
+
+Building and installing on Samsung TV Tizen:
+
+This package has not been tried on a real Samsung TV yet.
+
+1. Enable Developer Mode on the TV: open Smart Hub, select Apps, go to App Settings, enter `12345`, switch Developer Mode to On, enter the IP address of your computer as Host PC IP, and reboot the TV.
+2. Connect the TV and the computer to the same network. On the computer, install Tizen Studio with the TV extensions and make sure `sdb` and `tizen` are on your PATH.
+3. Build the WGT: `TIZEN_SERVER_ADDR=http://<TV-or-computer-ip>:5001 python scripts/build_tizen_app.py <folder>`. The folder receives `family-games.wgt`. (`WEBOS_SERVER_ADDR` is accepted as a documented alias so existing webOS build commands also work.)
+4. Create a Samsung certificate in Tizen Studio Certificate Manager and include the TV's own DUID (Device ID). You can read the DUID on the TV under Menu > Support > Contact Samsung > Unique Device ID, or pick the connected TV with the `+` button in Certificate Manager.
+5. Sign the package with that certificate: `tizen package -t wgt -s <certificate-profile-name> -- <folder>/family-games.wgt`
+6. Connect to the TV and install the signed package: `sdb connect <TV-ip>:26101` then `tizen install -n <folder>/family-games.wgt -t <TV-device-name>`
+7. Launch the app: press the Home button, open Apps, and select **Family Games**.
+
+The same `index.html` and server address logic applies as with the webOS app - the built WGT only works with the address it was built against.
+
 ## Family/party error gotchas (selected)
 
 | Symptom | Cause | Fix |

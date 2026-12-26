@@ -184,15 +184,26 @@
   S.keyName = function (e) { return e.key === "GoBack" || e.key === "BrowserBack" ? "back" : KEYS[e.keyCode] || ""; };
   S.remoteSeen = S.inApp;
   var onKey = null;
-  /* fn(name) returns true when it used the key. Back that nobody uses leads out of the page. */
+  /* fn(name) returns true when it used the key. Back that nobody uses means "go back", and only on the
+     app's first page does it mean "close the app" (see S.exitApp). */
   S.onKey = function (fn) { onKey = fn; };
   document.addEventListener("keydown", function (e) {
     var name = S.keyName(e);
     if (!name) return;
     S.remoteSeen = true;
-    if (onKey && onKey(name)) e.preventDefault();
-    else if (name === "back" && S.inApp) { e.preventDefault(); S.leave(); }
+    if (onKey && onKey(name)) { e.preventDefault(); return; }
+    if (name !== "back" || !S.inApp) return;
+    e.preventDefault();
+    if (firstPage) S.exitApp(); else S.leave();
   });
+  /* Samsung Tizen: register media/colour keys when available. Back (10009) is already in KEYS. */
+  (function registerSamsungKeys() {
+    if (!window.tizen || !window.tizen.tvinputdevice || !window.tizen.tvinputdevice.registerKey) return;
+    var keys = ["MediaPlay", "MediaPause", "ColorF0Red", "ColorF1Green", "ColorF2Yellow", "ColorF3Blue"];
+    for (var i = 0; i < keys.length; i++) {
+      try { window.tizen.tvinputdevice.registerKey(keys[i]); } catch (e) { /* key not supported on this firmware */ }
+    }
+  })();
   /* The remote's keys go to the page that has the focus, and in the TV's app this page sits in a frame of
      the app's own page. When that one has the focus (after the screensaver, a TV that woke up, an app
      that came back) nobody hears the remote: the game list stood there and could not be used. A page
@@ -202,7 +213,15 @@
   /* A game goes back to the TV home, the TV home asks the app to close. */
   /* A game is on the screen: keep it lit. The LG app hears it and answers the TV (build_webos_app.py);
      Samsung and other browsers have a call of their own. Every game page says it with each look at its room. */
-  var said = 0, lock = null, over = 0;
+  var said = 0, lock = null, over = 0, saverOver = 0;
+  function tizenScreensaver(on) {
+    try {
+      if (window.webapis && window.webapis.appcommon) {
+        var st = window.webapis.appcommon.AppCommonScreenSaverState;
+        window.webapis.appcommon.setScreenSaver(on ? st.SCREEN_SAVER_ON : st.SCREEN_SAVER_OFF);
+      }
+    } catch (e) { /* screensaver control not available */ }
+  }
   S.playing = function () {
     var now = new Date().getTime();
     if (now - said < 30000) return;
@@ -213,11 +232,39 @@
         window.FamilyGamesApp.stayAwake(true);
         clearTimeout(over);
         over = setTimeout(function () { window.FamilyGamesApp.stayAwake(false); }, 120000);
-      } else if (window.webapis && webapis.appcommon) webapis.appcommon.setScreenSaver(webapis.appcommon.AppCommonScreenSaverState.SCREEN_SAVER_OFF);
-      else if (navigator.wakeLock && !document.hidden && (!lock || lock.released)) navigator.wakeLock.request("screen").then(function (l) { lock = l; }, function () {});
+      } else if (navigator.wakeLock && !document.hidden && (!lock || lock.released)) {
+        navigator.wakeLock.request("screen").then(function (l) { lock = l; }, function () {});
+      }
     } catch (e) { /* this TV has neither */ }
+    // Samsung Tizen: turn off screensaver while a game is active, turn on again after it ends.
+    tizenScreensaver(false);
+    clearTimeout(saverOver);
+    saverOver = setTimeout(function () { tizenScreensaver(true); }, 120000);
   };
-  S.leave = function () { window.parent.postMessage({ familyGames: "back" }, "*"); };
+  /* Leave this room or this game: tell the app (and the TV home inside it) that we are going back.
+     Nothing more: a game page, a room being left and the end of a game all come through here, and none
+     of them may close the app. */
+  S.leave = function () {
+    tizenScreensaver(true);
+    clearTimeout(saverOver);
+    window.parent.postMessage({ familyGames: "back" }, "*");
+  };
+  /* The app's own first page (the TV home) says so once; a game page never does. Back that the first
+     page leaves unused closes the app; Back on any other page only asks to go back. */
+  var firstPage = false;
+  S.isFirstPage = function () { firstPage = true; };
+  S.exitApp = function () {
+    tizenScreensaver(true);
+    clearTimeout(saverOver);
+    /* Samsung Tizen app: close it. LG and other TVs are closed by their own app page. */
+    try {
+      if (window.tizen && window.tizen.application && window.tizen.application.getCurrentApplication) {
+        window.tizen.application.getCurrentApplication().exit();
+        return;
+      }
+    } catch (e) { /* not a Tizen app */ }
+    try { window.top.postMessage({ familyGames: "exit" }, "*"); } catch (e) { /* not in an app */ }
+  };
   /* The nearest of ``items`` ({x, y}) from ``from`` in the direction of an arrow key. */
   S.nearest = function (items, from, key) {
     var best = null, cost = Infinity, i, dx, dy, along, aside;

@@ -209,6 +209,9 @@
   }
 
   /* ---------- the remote ---------- */
+  // This is the app's first page: Back that it leaves unused closes the app (S.exitApp), while a game
+  // page only asks to go back to this one.
+  S.isFirstPage();
   S.onKey(function (key) {
     if (open) { if (key === "back") goHome(); return true; }
     if (table) {
