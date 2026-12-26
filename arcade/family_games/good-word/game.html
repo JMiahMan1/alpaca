@@ -85,6 +85,8 @@
   .gw-btn.small { font-size: 15px; padding: 10px 12px; box-shadow: 0 4px 0 var(--ink); }
   .gw-row { display: flex; gap: 10px; align-items: center; }
   .gw-row > * { flex: 1; min-width: 0; }
+  .gw-lockrow { gap: 8px; position: sticky; bottom: 0; z-index: 3; }  /* always in reach, however long the list is */
+  .gw-order { padding: 12px; }
   .gw-or { text-align: center; color: var(--dim); font-weight: 900; font-size: 15px; letter-spacing: .2em; }
 
   /* --- avatars + players --- */
@@ -293,6 +295,7 @@
     .gw-picks.tf .gw-pick { min-height: 180px; font-size: 44px; }
     .gw-board2 { gap: 12px; width: 100%; max-width: 820px; margin: 0 auto; }
     .gw-cell { font-size: 21px; min-height: 60px; } .gw-colhead, .gw-listen { font-size: 20px; }
+    .gw-half .gw-board2 { max-width: none; } .gw-order { padding: 18px 26px; font-size: 21px; min-height: 236px; }
     .gw-hero .big { font-size: 96px; } .gw-hero h1 { font-size: 46px; } .gw-hero p { font-size: 21px; } .gw-delta { font-size: 34px; }
     .gw-board { width: 100%; max-width: 760px; margin: 0 auto; gap: 10px; }
     .gw-line { font-size: 21px; padding: 11px 18px; } .gw-line .a { font-size: 28px; } .gw-line .d { font-size: 16px; }
@@ -1078,19 +1081,19 @@
         g += `<button type="button" class="gw-cell${lm}" data-left="${i}" ${closed ? "disabled" : ""}>${esc(item.left[i])}</button>`;
         g += `<button type="button" class="gw-cell${rl !== undefined ? " m" + rl : ""}" data-right="${i}" ${closed ? "disabled" : ""}>${esc(item.right[i])}</button>`;
       }
-      return h + qn + clue + g + `</div><div class="gw-row" style="gap:8px"><button type="button" class="gw-btn ghost" id="gw-race-reset">Start over</button>
+      return h + qn + clue + g + `</div><div class="gw-row gw-lockrow"><button type="button" class="gw-btn ghost" id="gw-race-reset">Start over</button>
         <button type="button" class="gw-btn coral" id="gw-race-lock" ${done && !busy ? "" : "disabled"}>Lock it in!</button></div>`;
     }
     const items = item.items || [];
     const done = raceUi.order.length === items.length;
-    let g = `<div class="gw-card" style="padding:12px"><div class="gw-label">Your order (${esc(item.order_label || "first → last")})</div>` +
-      (raceUi.order.length ? raceUi.order.map((idx, n) => `<div style="font-weight:900;margin:4px 0">${n + 1}. ${esc(items[idx])}</div>`).join("") : `<div class="gw-note" style="color:#5b4a8a">Tap below to start</div>`) + "</div>";
-    g += listen + `<div class="gw-board2${closed ? " closed" : ""}" style="grid-template-columns:1fr">` + items.map((t, i) => {
+    let g = `<div class="gw-card gw-order"><div class="gw-label">Your order (${esc(item.order_label || "first → last")})</div>` +
+      (raceUi.order.length ? raceUi.order.map((idx, n) => `<div style="font-weight:900;margin:4px 0">${n + 1}. ${esc(items[idx])}</div>`).join("") : `<div class="gw-note" style="color:#5b4a8a">Tap the first one to start</div>`) + "</div>";
+    g += `</div><div class="gw-half">` + listen + `<div class="gw-board2${closed ? " closed" : ""}" style="grid-template-columns:1fr">` + items.map((t, i) => {
       const pos = raceUi.order.indexOf(i);
       return `<button type="button" class="gw-cell${pos >= 0 ? " used" : ""}" data-ord="${i}" ${pos >= 0 || closed ? "disabled" : ""}>${esc(t)}</button>`;
     }).join("") + "</div>";
-    return h + qn + clue + g + `<div class="gw-row" style="gap:8px"><button type="button" class="gw-btn ghost" id="gw-race-reset">Start over</button>
-      <button type="button" class="gw-btn coral" id="gw-race-lock" ${done && !busy ? "" : "disabled"}>Lock it in!</button></div>`;
+    return h + qn + `<div class="gw-two"><div class="gw-half">` + clue + g + `<div class="gw-row gw-lockrow"><button type="button" class="gw-btn ghost" id="gw-race-reset">Start over</button>
+      <button type="button" class="gw-btn coral" id="gw-race-lock" ${done && !busy ? "" : "disabled"}>Lock it in!</button></div></div></div>`;
   }
   function raceSummaryHtml(r) {
     const list = (r.reveal && r.reveal.race) || [];

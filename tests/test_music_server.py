@@ -1,5 +1,6 @@
 """The song service, against a stand-in for ace-server that speaks its protocol."""
 import json
+import socket
 import sys
 import textwrap
 import threading
@@ -58,6 +59,18 @@ HTTPServer(("127.0.0.1", port), H).serve_forever()
 '''
 
 
+def _server_with_a_free_neighbour() -> ThreadingHTTPServer:
+    """The engine listens on the port after the server's; another test may hold that one."""
+    for _ in range(50):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), music_server.Handler)
+        try:
+            with socket.create_server(("127.0.0.1", server.server_address[1] + 1)):
+                return server
+        except (OSError, OverflowError):
+            server.server_close()
+    raise RuntimeError("no two free ports side by side")
+
+
 @pytest.fixture
 def service(tmp_path, monkeypatch):
     engine = tmp_path / "ace-server"
@@ -66,7 +79,7 @@ def service(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_LOG", str(tmp_path / "log"))
     monkeypatch.setattr(music_server, "ENGINE", str(engine))
     monkeypatch.setattr(music_server, "find_cards", lambda: [BIG, SMALL])
-    server = ThreadingHTTPServer(("127.0.0.1", 0), music_server.Handler)
+    server = _server_with_a_free_neighbour()
     monkeypatch.setattr(music_server, "PORT", server.server_address[1])
     threading.Thread(target=server.serve_forever, daemon=True).start()
 

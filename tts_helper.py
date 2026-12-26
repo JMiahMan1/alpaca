@@ -31,6 +31,13 @@ SAY_S = 120.0
 os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 
 
+def _readable(source, seconds: float) -> bool:
+    """Whether there is something to read within ``seconds`` (``select`` refuses past 1024 open files)."""
+    poll = select.poll()
+    poll.register(source, select.POLLIN | select.POLLHUP)
+    return bool(poll.poll(seconds * 1000))
+
+
 class _Memory(ctypes.Structure):
     _fields_ = [(name, ctypes.c_ulonglong) for name in ("total", "free", "used")]
 
@@ -77,7 +84,7 @@ class Helper:
         while not self._ready:
             if not self.alive() or not wanted() or time.monotonic() > until:
                 return False
-            if select.select([self._process.stdout], [], [], 0.1)[0]:
+            if _readable(self._process.stdout, 0.1):
                 try:
                     self._ready = self._read(1.0) == "ready"
                 except HelperGone:
@@ -97,7 +104,7 @@ class Helper:
         return answer
 
     def _read(self, seconds: float) -> Any:
-        if not select.select([self._process.stdout], [], [], seconds)[0]:
+        if not _readable(self._process.stdout, seconds):
             self.stop()
             raise HelperGone("no answer")
         try:
@@ -123,7 +130,7 @@ def _serve(card: int, model: str) -> None:
         out.flush()
 
     answer("ready")
-    while select.select([0], [], [], IDLE_S)[0]:
+    while _readable(0, IDLE_S):
         try:
             text, options = pickle.load(sys.stdin.buffer.raw)
         except EOFError:

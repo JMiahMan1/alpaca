@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import textwrap
 import time
@@ -59,3 +60,22 @@ def test_nobody_waits_for_a_helper_when_everything_is_said(helper):
     begun = time.monotonic()
     assert not helper.wait_ready(lambda: False)
     assert time.monotonic() - begun < 1
+
+
+def test_waiting_works_with_more_than_a_thousand_files_open():
+    """``select`` refuses file numbers past 1024, which a long-running server reaches."""
+    fcntl, resource = pytest.importorskip("fcntl"), pytest.importorskip("resource")
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY and hard < 2048:
+        pytest.skip("this machine allows fewer files")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, 2048), hard))
+    out, into = os.pipe()
+    high = fcntl.fcntl(out, fcntl.F_DUPFD, 1500)
+    try:
+        assert not tts_helper._readable(high, 0.01)
+        os.write(into, b"x")
+        assert tts_helper._readable(high, 1)
+    finally:
+        for fd in (out, into, high):
+            os.close(fd)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
