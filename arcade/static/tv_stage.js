@@ -196,14 +196,10 @@
   /* Samsung Tizen: register media/colour keys when available. Back (10009) is already in KEYS. */
   (function registerSamsungKeys() {
     if (!window.tizen || !window.tizen.tvinputdevice || !window.tizen.tvinputdevice.registerKey) return;
-    try {
-      window.tizen.tvinputdevice.registerKey("MediaPlay");
-      window.tizen.tvinputdevice.registerKey("MediaPause");
-      window.tizen.tvinputdevice.registerKey("ColorF0Red");
-      window.tizen.tvinputdevice.registerKey("ColorF1Green");
-      window.tizen.tvinputdevice.registerKey("ColorF2Yellow");
-      window.tizen.tvinputdevice.registerKey("ColorF3Blue");
-    } catch (e) { /* Samsung keys not available on this device */ }
+    var keys = ["MediaPlay", "MediaPause", "ColorF0Red", "ColorF1Green", "ColorF2Yellow", "ColorF3Blue"];
+    for (var i = 0; i < keys.length; i++) {
+      try { window.tizen.tvinputdevice.registerKey(keys[i]); } catch (e) { /* key not supported on this firmware */ }
+    }
   })();
   /* The remote's keys go to the page that has the focus, and in the TV's app this page sits in a frame of
      the app's own page. When that one has the focus (after the screensaver, a TV that woke up, an app
@@ -225,11 +221,12 @@
         window.FamilyGamesApp.stayAwake(true);
         clearTimeout(over);
         over = setTimeout(function () { window.FamilyGamesApp.stayAwake(false); }, 120000);
-      } else if (window.webapis && webapis.appcommon) webapis.appcommon.setScreenSaver(webapis.appcommon.AppCommonScreenSaverState.SCREEN_SAVER_OFF);
-      else if (navigator.wakeLock && !document.hidden && (!lock || lock.released)) navigator.wakeLock.request("screen").then(function (l) { lock = l; }, function () {});
-      // Samsung: also turn off screensaver via webapis
-      if (window.webapis && webapis.appcommon) {
-        try { webapis.appcommon.setScreenSaver(webapis.appcommon.AppCommonScreenSaverState.SCREEN_SAVER_OFF); } catch (e) {}
+      } else if (navigator.wakeLock && !document.hidden && (!lock || lock.released)) {
+        navigator.wakeLock.request("screen").then(function (l) { lock = l; }, function () {});
+      }
+      // Samsung Tizen: turn off screensaver while a game is active.
+      if (window.webapis && window.webapis.appcommon) {
+        try { window.webapis.appcommon.setScreenSaver(window.webapis.appcommon.AppCommonScreenSaverState.SCREEN_SAVER_OFF); } catch (e) {}
       }
     } catch (e) { /* this TV has neither */ }
   };

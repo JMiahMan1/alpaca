@@ -1,0 +1,251 @@
+"""Tizen TV app support: remote keys, screensaver, and safe fallbacks.
+
+Runs tv_stage.js in a small node harness with pretend tizen/webapis objects.
+This covers fixup points 1,5,6 from the Samsung Tizen review.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+STAGE = ROOT / "arcade" / "static" / "tv_stage.js"
+BUILD = ROOT / "scripts" / "build_tizen_app.py"
+
+NODE = shutil.which("node")
+needs_node = pytest.mark.skipif(NODE is None, reason="node is not installed")
+
+
+def _run_node(tmp_path: Path, src: str) -> dict:
+    f = tmp_path / "harness.js"
+    f.write_text(src, encoding="utf-8")
+    out = subprocess.run([NODE, str(f)], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stdout + "\n" + out.stderr
+    line = out.stdout.strip().splitlines()[-1]
+    return json.loads(line)
+
+
+def _base_harness(body: str) -> str:
+    # Minimal browser-like globals for tv_stage.js (ES5 IIFE).
+    return r"""
+const fs = require('fs');
+const vm = require('vm');
+const stageSrc = fs.readFileSync(process.argv[2], 'utf8');
+const result = { registered: [], screensaver: [], exited: 0, messages: [], errors: [] };
+const listeners = {};
+const intervals = [];
+const styleEls = [];
+const head = { insertBefore: (el) => styleEls.push(el), firstChild: null };
+const document = {
+  hidden: false,
+  hasFocus: () => true,
+  body: { animate: () => ({ onfinish: null }), getElementsByTagName: () => ({ length: 0 }) },
+  head,
+  documentElement: { className: '', style: {} },
+  getElementById: () => null,
+  createElement: (tag) => ({ style: {}, className: '', textContent: '', innerHTML: '', setAttribute(){}, appendChild(){}, removeChild(){}, parentNode: null, getBoundingClientRect: () => ({left:0,top:0,width:0,height:0}) }),
+  createTextNode: (t) => ({ data: t }),
+  addEventListener: (name, fn) => { (listeners[name] = listeners[name] || []).push(fn); },
+  removeEventListener: () => {},
+};
+const window = {
+  innerWidth: 1920, innerHeight: 1080,
+  screen: { width: 1920, height: 1080 },
+  parent: { postMessage: (msg) => result.messages.push(msg) },
+  addEventListener: (name, fn) => { (listeners['w:'+name] = listeners['w:'+name] || []).push(fn); },
+  removeEventListener: () => {},
+  matchMedia: () => ({ matches: false }),
+  location: { search: '' },
+  navigator: { userAgent: 'Tizen' },
+  performance: { now: () => 0 },
+  setTimeout: (fn) => { fn(); return 1; },
+  clearTimeout: () => {},
+  setInterval: (fn) => { intervals.push(fn); return intervals.length; },
+  postMessage: () => {},
+  document,
+};
+window.window = window;
+window.top = window.parent;
+global.window = window;
+global.document = document;
+global.navigator = window.navigator;
+global.location = window.location;
+global.setTimeout = window.setTimeout;
+global.clearTimeout = window.clearTimeout;
+global.setInterval = window.setInterval;
+global.performance = window.performance;
+global.XMLHttpRequest = function(){ this.open=()=>{}; this.send=()=>{}; this.setRequestHeader=()=>{}; };
+global.MutationObserver = function(){ this.observe=()=>{}; };
+global.Image = function(){};
+
+// Pretend Samsung Tizen objects.
+window.tizen = {
+  tvinputdevice: {
+    registerKey: function(name) { result.registered.push(name); }
+  },
+  application: {
+    getCurrentApplication: function() {
+      return { exit: function() { result.exited += 1; } };
+    }
+  }
+};
+window.webapis = {
+  appcommon: {
+    AppCommonScreenSaverState: { SCREEN_SAVER_ON: 1, SCREEN_SAVER_OFF: 0 },
+    setScreenSaver: function(state) { result.screensaver.push(state); }
+  }
+};
+
+function fireKey(keyCode, key) {
+  const e = { keyCode, key: key || '', preventDefault: () => { e.prevented = true; } };
+  (listeners['keydown'] || []).forEach(fn => fn(e));
+  return e.prevented;
+}
+
+try {
+""" + body + r"""
+} catch (e) {
+  result.errors.push(String(e && e.message || e));
+}
+console.log(JSON.stringify(result));
+"""
+
+
+@needs_node
+def test_tizen_keys_registered_and_missing_objects_safe(tmp_path):
+    # Missing/throwing tizen/webapis must not break; real objects must be used.
+    src = r"""
+const fs = require('fs');
+const stageSrc = fs.readFileSync(process.argv[2], 'utf8');
+function makeEnv(opts) {
+  const result = { registered: [], screensaver: [], exited: 0, messages: [], prevented: [] };
+  const listeners = {};
+  const head = { insertBefore: () => {}, firstChild: null };
+  const document = {
+    hidden: false, hasFocus: () => true,
+    body: { animate: () => ({ onfinish: null }), getElementsByTagName: () => ({ length: 0 }), appendChild: () => {} },
+    head, documentElement: { className: '', style: {} },
+    getElementById: () => null,
+    createElement: () => ({ style: {}, appendChild(){}, setAttribute(){}, getBoundingClientRect:()=>({left:0,top:0,width:0,height:0}) }),
+    createTextNode: (t) => ({ data: t }),
+    addEventListener: (name, fn) => { (listeners[name] = listeners[name] || []).push(fn); },
+  };
+  const window = {
+    innerWidth: 1920, innerHeight: 1080, screen: { width: 1920, height: 1080 },
+    parent: { postMessage: (msg) => result.messages.push(msg) },
+    addEventListener: (name, fn) => { (listeners['w:'+name] = listeners['w:'+name] || []).push(fn); },
+    matchMedia: () => ({ matches: false }),
+    location: { search: '' }, navigator: { userAgent: opts.ua || 'Tizen' },
+    performance: { now: () => 0 },
+    setTimeout: (fn) => { if (opts.runTimers) fn(); return 1; }, clearTimeout: () => {},
+    setInterval: () => 1,
+    document,
+  };
+  window.window = window; window.top = window.parent;
+  if (opts.tizen) window.tizen = opts.tizen;
+  if (opts.webapis) window.webapis = opts.webapis;
+  function fireKey(keyCode, key) {
+    const e = { keyCode, key: key || '', preventDefault: () => { result.prevented.push(keyCode || key); } };
+    (listeners['keydown'] || []).forEach(fn => fn(e));
+    return e;
+  }
+  const sandbox = { window, document, navigator: window.navigator, location: window.location, screen: window.screen,
+    setTimeout: window.setTimeout, clearTimeout: window.clearTimeout, setInterval: window.setInterval,
+    performance: window.performance, XMLHttpRequest: function(){ this.open=()=>{}; this.send=()=>{}; this.setRequestHeader=()=>{}; },
+    MutationObserver: function(){ this.observe=()=>{}; }, Image: function(){}, console };
+  const vm = require('vm');
+  vm.runInNewContext(stageSrc, sandbox, { filename: 'tv_stage.js' });
+  return { window, result, fireKey, listeners };
+}
+
+// Case 1: missing tizen/webapis does not throw.
+const missing = makeEnv({ ua: 'Tizen' });
+missing.result.noThrowWithoutTizen = true;
+missing.result.back10009 = missing.window.TVStage.keyName({ keyCode: 10009, key: '' });
+missing.result.goBack = missing.window.TVStage.keyName({ keyCode: 0, key: 'GoBack' });
+missing.result.browserBack = missing.window.TVStage.keyName({ keyCode: 0, key: 'BrowserBack' });
+
+// Case 2: throwing tizen/webapis do not break stage.
+const throwing = makeEnv({
+  ua: 'Tizen',
+  tizen: { tvinputdevice: { registerKey: function() { throw new Error('boom'); } }, application: { getCurrentApplication: function() { throw new Error('boom2'); } } },
+  webapis: { appcommon: { AppCommonScreenSaverState: { SCREEN_SAVER_OFF: 0, SCREEN_SAVER_ON: 1 }, setScreenSaver: function() { throw new Error('boom3'); } } }
+});
+throwing.window.TVStage.playing();
+throwing.result.noThrowWithThrowingApis = true;
+
+// Case 3: real-ish tizen/webapis.
+const registered = [];
+const screensaver = [];
+let exited = 0;
+const env = makeEnv({
+  ua: 'Tizen',
+  tizen: {
+    tvinputdevice: { registerKey: function(name) { registered.push(name); } },
+    application: { getCurrentApplication: function() { return { exit: function() { exited++; } }; } }
+  },
+  webapis: {
+    appcommon: { AppCommonScreenSaverState: { SCREEN_SAVER_OFF: 0, SCREEN_SAVER_ON: 1 }, setScreenSaver: function(s) { screensaver.push(s); } }
+  }
+});
+env.result.registered = registered;
+env.result.back10009 = env.window.TVStage.keyName({ keyCode: 10009, key: '' });
+env.result.goBack = env.window.TVStage.keyName({ keyCode: 0, key: 'GoBack' });
+
+// Back walks from a game to the list and then exits the app.
+// Simulate: app in TV mode (inApp true by setting parent!=window already), first key handled by game (returns true),
+// second key not handled -> S.leave() posts back and exits.
+env.window.TVStage.onKey(function(name) {
+  // First back is consumed by the game (e.g. goes from game screen to list)
+  if (name === 'back' && !env.result.gameHandledOnce) { env.result.gameHandledOnce = true; return true; }
+  return false;
+});
+// First back: handled by game.
+env.fireKey(10009, '');
+env.result.exitedAfterGameBack = exited;
+env.result.messagesAfterGameBack = env.result.messages.slice();
+// Second back: not handled by game, falls through to leave() which posts + exits.
+env.fireKey(10009, '');
+env.result.exitedAfterSecondBack = exited;
+env.result.messagesAfterSecondBack = env.result.messages.slice();
+
+// Screensaver: playing() turns off.
+env.window.TVStage.playing();
+env.result.screensaver = screensaver;
+
+console.log(JSON.stringify({ missing: missing.result, throwing: throwing.result, env: env.result }));
+"""
+    out = _run_node_with_args(tmp_path, src, [str(STAGE)])
+    missing = out["missing"]
+    assert missing["noThrowWithoutTizen"] is True
+    assert missing["back10009"] == "back"
+    assert missing["goBack"] == "back"
+    assert missing["browserBack"] == "back"
+
+    throwing = out["throwing"]
+    assert throwing["noThrowWithThrowingApis"] is True
+
+    env = out["env"]
+    assert env["registered"] == ["MediaPlay", "MediaPause", "ColorF0Red", "ColorF1Green", "ColorF2Yellow", "ColorF3Blue"]
+    assert env["back10009"] == "back"
+    assert env["goBack"] == "back"
+    # first back consumed by game, no exit
+    assert env["exitedAfterGameBack"] == 0
+    # second back exits app
+    assert env["exitedAfterSecondBack"] == 1
+    assert {"familyGames": "back"} in env["messagesAfterSecondBack"]
+    # screensaver turned off
+    assert 0 in env["screensaver"]
+
+
+def _run_node_with_args(tmp_path: Path, src: str, args: list[str]) -> dict:
+    f = tmp_path / "harness.js"
+    f.write_text(src, encoding="utf-8")
+    out = subprocess.run([NODE, str(f), *args], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stdout + "\n" + out.stderr
+    line = out.stdout.strip().splitlines()[-1]
+    return json.loads(line)

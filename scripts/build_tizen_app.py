@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -32,11 +33,6 @@ APP_VENDOR = "Alpaca"
 #: The date of every file inside, always the same so that building twice gives the same bytes.
 #: Never 0: a TV refuses a package with files from 1970.
 FILE_TIME = 1767225600
-
-
-def _make_wgt_member(name, data):
-    """Build a ZIP entry with the name and data, no extra header needed for ZIP."""
-    return name.encode("utf-8"), data
 
 
 def _draw_icon(size):
@@ -321,12 +317,21 @@ def main():
 
         # ---------- the .wgt: ZIP archive ----------
         # config.xml expects content at root (src="index.html") and icon at root (src="icon.png").
+        # Use fixed timestamps/attrs so building twice gives the same bytes.
+        fixed_dt = time.gmtime(FILE_TIME)[:6]
         wgt_path = data_dir / "family-games.wgt"
         with zipfile.ZipFile(wgt_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-            zf.write(config_path, "config.xml")
-            zf.write(index_path, "index.html")
-            zf.write(build_dir / "icon.png", "icon.png")
-            zf.write(build_dir / "icon@2x.png", "icon@2x.png")
+            for name, path in [
+                ("config.xml", config_path),
+                ("index.html", index_path),
+                ("icon.png", build_dir / "icon.png"),
+                ("icon@2x.png", build_dir / "icon@2x.png"),
+            ]:
+                info = zipfile.ZipInfo(name, date_time=fixed_dt)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.create_system = 3  # Unix
+                info.external_attr = 0o644 << 16
+                zf.writestr(info, Path(path).read_bytes())
 
         # Calculate checksums
         with open(wgt_path, "rb") as f:
