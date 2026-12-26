@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -22,6 +23,8 @@ from typing import Any
 from .look import _resolve_image_path
 
 TIMEOUT_S = 1800.0
+#: Between two looks at an order that takes minutes.
+ASK_AGAIN_S = 5.0
 SPEAKER_LINE = re.compile(r"\s*\[?\s*(host[ _]?[ab]|guest)\b", re.IGNORECASE)
 
 
@@ -142,6 +145,47 @@ def music(a: argparse.Namespace) -> str:
     return _save(out, answer.get("audio_b64"))
 
 
+def _ordered(request: dict[str, Any]) -> dict[str, Any]:
+    """A long piece of sound: ordered, then asked for until it is there."""
+    job = _post("/api/audio/music/jobs", request).get("job") or {}
+    while job.get("status") not in ("done", "error"):
+        time.sleep(ASK_AGAIN_S)
+        job = _call(f"/api/audio/music/jobs/{job['id']}").get("job") or {}
+    if job["status"] == "error":
+        raise StudioError(f"it could not be made: {job.get('error')}")
+    return job
+
+
+def song(a: argparse.Namespace) -> str:
+    out = _target(a.out, (".wav",))
+    return _save(out, _ordered({"prompt": _text(a.prompt), "lyrics": _text(a.lyrics), "duration_s": a.seconds}).get("audio_b64"))
+
+
+def sheets(a: argparse.Namespace) -> str:
+    folder = _target(f"{a.folder}/song.mid", (".mid",)).parent
+    source = Path(a.song).resolve()
+    if not source.is_file() or not source.is_relative_to(_folder()):
+        raise StudioError(f"{a.song} is not a file in this job's folder")
+    job = _ordered({"change": "sheets", "source_b64": base64.b64encode(source.read_bytes()).decode(),
+                    "lyrics": _text(a.lyrics), "title": source.stem.replace("-", " ").title()})
+    report = (job.get("meta") or {}).get("report") or {}
+    heard = {name: report.get(name) for name in ("key", "bpm", "chords", "beats_with_the_written_chord_percent", "tune_on_pitch_percent", "warnings")}
+    return "\n".join([*(_save(folder / name, coded) for name, coded in (job.get("files") or {}).items()), json.dumps(heard)])
+
+
+def talk(a: argparse.Namespace) -> str:
+    out = _target(a.out, (".wav",))
+    voices = dict(voice.split("=", 1) for voice in a.voice if "=" in voice)
+    lines = []
+    for number, line in enumerate(filter(str.strip, _text(a.script).splitlines()), 1):
+        name, _, words = line.partition(":")
+        if name.strip() not in voices or not words.strip():
+            raise StudioError(f"line {number} must be 'Name: words' with a name given as --voice Name='how it sounds'")
+        lines.append({"speaker": name.strip(), "text": words.strip()})
+    order = {"speakers": {name: {"how": how} for name, how in voices.items()}, "lines": lines}
+    return _save(out, _ordered({"talk": order}).get("audio_b64"))
+
+
 def podcast(a: argparse.Namespace) -> str:
     out = _target(a.out, (".wav",))
     script = _text(a.script)
@@ -196,6 +240,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--speed", type=float, default=1.0)
     p = add(music, "compose music", "prompt", "out")
     p.add_argument("--seconds", type=int, default=20)
+    p = add(song, "a song with singing, up to 4 minutes", "prompt", "out")
+    p.add_argument("--lyrics", default="", help="the words (or @file) with [Verse] and [Chorus] lines; 'auto' writes them, empty is instrumental")
+    p.add_argument("--seconds", type=int, default=120)
+    p = add(sheets, "chords, tune and words of a song as sheet music", "song", "folder")
+    p.add_argument("--lyrics", default="", help="the words as they are sung (or @file)")
+    p = add(talk, "people talking in lifelike voices: @script with 'Name: words' lines", "script", "out")
+    p.add_argument("--voice", action="append", default=[], required=True, help="Name='how this person sounds', once for each person")
     p = add(podcast, "two hosts: a topic, or @script with 'HOST A:' / 'HOST B:' lines", "script", "out")
     p.add_argument("--words", type=int, default=400)
     p.add_argument("--bed", default="lofi_calm")
@@ -227,7 +278,7 @@ def add_studio_instructions(brief_text: str | None) -> str:
     return (
         "\n\n## Studio\n"
         "If the task needs new media, make it with the local studios instead of a placeholder: "
-        f"`{studio_command()} picture|edit|speak|music|podcast|animate|read|describe ...` "
+        f"`{studio_command()} picture|edit|speak|talk|music|song|sheets|podcast|animate|read|describe ...` "
         "(`--help` after each shows its options). Files go into your folder. A picture can take a few minutes. "
         "Check a picture with `describe` before you use it. Never make pictures of real people.\n"
     )
