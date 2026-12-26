@@ -136,7 +136,7 @@ def family_model_key(canonical: str) -> str:
 # Words in a local file name that say how the file was packed, not which model it is.
 _PACKING_RE = re.compile(
     r"^(?:gguf|ud|mtp|nl|latest|gpu|imatrix|i1|[iptx]?q\d+|[bf]?f(?:p)?(?:16|32)|bf16|nvfp4|fp8|int[48]|awq|gptq|mlx|[48]bit"
-    r"|k|xs|s|m|l|xl|xxs|\d)$"
+    r"|gsq|rco|edited|k|xs|s|m|l|xl|xxs|\d)$"
 )
 _LOCAL_PREFIXES = ("alpaca-local/", "local/", "local-server/")
 
@@ -158,6 +158,32 @@ def base_model_key(native_id: str) -> str:
                 break
         words.pop()
     return "-".join(words)
+
+
+_SIZE_WORD_RE = re.compile(r"^[ae]?\d+(?:x\d+)?b$")
+
+
+@lru_cache(maxsize=16384)
+def _name_and_size(native_id: str) -> tuple[str, str]:
+    """A model's name without the maker and size words, and those size words (``30b-a3b``)."""
+    words = base_model_key(native_id).split("-")
+    size = [w for w in words if _SIZE_WORD_RE.match(w)]
+    name = [w for w in words if w not in size]
+    if len(name) > 1 and name[0] == "nvidia":
+        name = name[1:]
+    return "-".join(name), "-".join(size)
+
+
+def same_model_other_name(one: str, other: str) -> bool:
+    """One provider writes the size into the name and another does not.
+
+    ``nemotron-3.5-lightning-30b-a3b`` is ``nemotron-3.5-lightning``; two names that both
+    give a size are the same model only when the sizes agree.
+    """
+    if not is_local_model(one) and base_model_key(one) != re.sub(r"[^a-z0-9]+", "-", canonical_model_key(one).rsplit("/", 1)[-1]):
+        return False  # a hosted name with a packing word is its own offer
+    (name_a, size_a), (name_b, size_b) = _name_and_size(one), _name_and_size(other)
+    return bool(name_a) and name_a == name_b and (size_a == size_b or not size_a or not size_b)
 
 
 def is_local_model(native_id: str, routes: Sequence[dict[str, Any]] = ()) -> bool:
@@ -308,6 +334,9 @@ def resolve_commercial_rates(native_id: str, routes: Sequence[dict[str, Any]]) -
         base = base_model_key(native_id)
         base_matches = [r for r in routes if base_model_key(str(r.get("native_id") or "")) == base]
     paid_base = [r for r in base_matches if _is_paid_route(r)]
+    if not paid_exact and not paid_family and not paid_base:
+        family_matches = [r for r in routes if same_model_other_name(native_id, str(r.get("native_id") or ""))]
+        paid_family = [r for r in family_matches if _is_paid_route(r)]
 
     if paid_exact:
         rate_kind = "exact"
@@ -459,8 +488,10 @@ def calculate_cost_microusd(tokens: dict[str, int], rate: dict[str, Any] | None)
         return None
     price_in = int(rate.get("price_in_microusd") or 0)
     price_out = int(rate.get("price_out_microusd") or 0)
-    price_cache_read = int(rate.get("price_cache_read_microusd") or 0)
-    price_cache_write = int(rate.get("price_cache_write_microusd") or 0)
+    # A provider that lists no price for text it has read before charges it like any
+    # other text. Counted as free, it left out most of what an agent sends.
+    price_cache_read = int(rate.get("price_cache_read_microusd") or price_in)
+    price_cache_write = int(rate.get("price_cache_write_microusd") or price_in)
     numer = (
         inp * price_in
         + (out + reasoning) * price_out
@@ -538,10 +569,15 @@ def _attempt_tokens_dict(attempt: dict[str, Any]) -> dict[str, int] | None:
     }
 
 
+def _count_order(attempt: dict[str, Any]) -> tuple[str, str]:
+    """A run's total is read when it ends, and a stuck run can be closed after newer ones."""
+    return (str(attempt.get("ended_at") or "9999"), str(attempt.get("started_at") or ""))
+
+
 def _incremental_tokens_for_session(attempts: list[dict[str, Any]]) -> list[dict[str, int] | None]:
     """Compute incremental tokens for attempts sharing a session_id.
 
-    For attempts with the same session_id, ordered by started_at, each attempt's
+    For attempts with the same session_id, ordered by the time they ended, each attempt's
     incremental tokens = its cumulative tokens minus the highest cumulative tokens
     seen before it (per token type), floored at 0. If a cumulative value drops,
     the session was reset and the attempt's full tokens are counted.
@@ -567,8 +603,8 @@ def _incremental_tokens_for_session(attempts: list[dict[str, Any]]) -> list[dict
                 results[idx] = _attempt_tokens_dict(attempt)
             continue
 
-        # Sort by started_at
-        group.sort(key=lambda item: item[1].get("started_at") or "")
+        # Sort by the time the total was read
+        group.sort(key=lambda item: _count_order(item[1]))
 
         # Track highest cumulative seen so far per token type
         highest: dict[str, int] = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0}
@@ -660,8 +696,8 @@ def calculate_incremental_costs(
             for idx, attempt in group:
                 incremental_actual_cost[idx] = int(attempt.get("cost_microusd") or 0)
             continue
-        # Sort by started_at
-        group.sort(key=lambda item: item[1].get("started_at") or "")
+        # Sort by the time the total was read
+        group.sort(key=lambda item: _count_order(item[1]))
         prev_cost = 0
         for idx, attempt in group:
             curr_cost = int(attempt.get("cost_microusd") or 0)
@@ -690,7 +726,10 @@ def calculate_incremental_costs(
                 if canonical not in pricing_cache:
                     pricing_cache[canonical] = resolve_commercial_rates(native_id, routes)
                 pricing = pricing_cache[canonical]
-                representative = pricing.get("representative")
+                # The lowest anyone charges for this very run: who is cheapest depends on
+                # how much of it was text the model had read before.
+                offers = pricing.get("paid_providers") or []
+                representative = min(offers, key=lambda offer: calculate_cost_microusd(tokens, offer) or 0, default=None)
                 if representative:
                     computed = calculate_cost_microusd(tokens, representative)
                     if computed is not None:

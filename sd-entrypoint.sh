@@ -268,7 +268,7 @@ fi
 SD_PID=""
 stop_now() {
     [ -n "$SD_PID" ] && kill -TERM "$SD_PID" 2>/dev/null && { sleep 3 & wait -n "$SD_PID" $! 2>/dev/null || true; }
-    [ -n "$SD_PID" ] && kill -KILL "$SD_PID" 2>/dev/null
+    [ -n "$SD_PID" ] && kill -KILL "$SD_PID" 2>/dev/null || true  # already gone is a clean stop
     exit 0
 }
 trap stop_now TERM INT

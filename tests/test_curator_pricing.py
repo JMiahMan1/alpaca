@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from curator.pricing import (
     _incremental_tokens_for_session,
     calculate_cost_microusd,
@@ -341,3 +343,48 @@ class TestCanonicalModelKey:
         assert canonical_model_key("model:free") == "model"
         assert canonical_model_key("model-free") == "model"
         assert canonical_model_key("model:batch") == "model"
+
+
+def _offer(native_id, price_in, price_out, cache_read=None):
+    return {"id": native_id, "provider_id": native_id.split("/")[0], "native_id": native_id, "free": 0,
+            "price_in_microusd": price_in, "price_out_microusd": price_out, "price_cache_read_microusd": cache_read}
+
+
+@pytest.mark.parametrize(("free_name", "sold_as"), [
+    ("nvidia/nvidia/nemotron-3.5-lightning-30b-a3b", "openrouter/nvidia/nemotron-3.5-lightning"),
+    ("nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b", "huggingface/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16"),
+    ("alpaca-local/Qwen4-35B-A3B-GSQ-RCO-Q4_K_S", "huggingface/Qwen/Qwen4-35B-A3B"),
+])
+def test_a_free_model_gets_the_price_of_the_same_model_under_another_name(free_name, sold_as):
+    found = resolve_commercial_rates(free_name, [_offer(sold_as, 10, 20)])
+    assert found["representative"]["native_id"] == sold_as
+
+
+@pytest.mark.parametrize("other", ["openrouter/qwen/qwen3.5-9b", "openrouter/qwen/qwen3.5-coder-27b", "openrouter/qwen/qwen3.6"])
+def test_another_size_or_another_model_lends_no_price(other):
+    assert resolve_commercial_rates("nvidia/qwen/qwen3.5-27b", [_offer(other, 10, 20)])["representative"] is None
+
+
+def test_text_read_before_is_never_free_when_no_price_is_listed():
+    tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 1_000_000, "cache_write": 0}
+    assert calculate_cost_microusd(tokens, _offer("a/b", 20_000, 150_000)) == 20_000
+    assert calculate_cost_microusd(tokens, _offer("a/b", 20_000, 150_000, 5_000)) == 5_000
+
+
+def _run(number, started, ended, read, route="free"):
+    return {"id": number, "session_id": "s", "route_id": route, "started_at": started, "ended_at": ended,
+            "tokens_in": 0, "tokens_out": 0, "tokens_reasoning": 0, "tokens_cache_read": read, "tokens_cache_write": 0}
+
+
+def test_the_lowest_price_is_the_lowest_for_what_the_run_really_used():
+    """The provider with the lower list price can cost four times as much for text read before."""
+    routes = [{"id": "free", "provider_id": "nvidia", "native_id": "nvidia/m-1", "free": 1},
+              _offer("huggingface/m-1", 100_000, 400_000, 80_000), _offer("openrouter/m-1", 150_000, 470_000, 20_000)]
+    [cost] = calculate_incremental_costs([_run(1, "1", "2", 1_000_000)], routes)
+    assert (cost["would_have_cost_microusd"], cost["rate_source"]) == (20_000, "openrouter/m-1")
+
+
+def test_a_stuck_run_closed_late_does_not_count_the_session_twice():
+    runs = [_run(1, "10:00", "10:10", 100), _run(2, "10:11", "12:00", 300), _run(3, "10:20", "10:30", 200)]
+    costs = calculate_incremental_costs(runs, [])
+    assert [c["tokens"]["total"] for c in costs] == [100, 100, 100]

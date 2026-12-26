@@ -105,3 +105,11 @@ def test_a_saved_link_opens_the_same_view(browser):
     page.locator('[data-curator-subtab="jobs"]').click()
     assert page.evaluate("location.hash") == "#curator"
     page.close()
+
+
+def test_the_top_tile_shows_everything_ever_saved_not_only_the_open_jobs(costs):
+    overall = costs.evaluate("fetch('/api/curator/costs').then(answer => answer.json())")["overall"]
+    assert overall["saved_usd"] > 0
+    tile = costs.locator(".curator-kpi", has_text="Est. Cloud Saved").first.inner_text()
+    shown = float(tile.split("$")[1].split()[0].replace(",", ""))
+    assert abs(shown - overall["saved_usd"]) < 1 + overall["saved_usd"] * 0.02

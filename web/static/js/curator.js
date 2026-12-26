@@ -1900,12 +1900,12 @@ if (typeof document !== 'undefined') {
             if (el) el.remove();
         }
 
-        function renderKpiBar(jobs, health, costSummary, providerStatus) {
+        function renderKpiBar(jobs, health, costs, providerStatus) {
             const breakdown = providerBreakdown(jobs, health);
-            const cost = costSummary || costSummaryFromJobs(jobs || []);
-            const totalTokens = (cost && cost.total_tokens) || {};
-            const totalTok = Number(totalTokens.total) || 0;
-            const totalWould = Number(cost && cost.total_would_have_cost_usd) || 0;
+            // Everything Curator ever did. The jobs of the overview are only the open ones,
+            // so their sum fell back to $0.00 whenever they finished.
+            const overall = costs && costs.overall;
+            const totalTok = Number(overall && overall.tokens && overall.tokens.total) || 0;
             const { answering, free: freeProviders } = answeringProviders(providerStatus);
             const totalJobs = (jobs || []).length;
             const runningSub = breakdown.running.length
@@ -1936,9 +1936,9 @@ if (typeof document !== 'undefined') {
                     <span class="curator-kpi-sub">${totalJobs} recent tracked</span>
                 </div>
                 <div class="curator-kpi curator-kpi-green">
-                    <span class="curator-kpi-label">Est. Cloud Saved</span>
-                    <span class="curator-kpi-value">${escapeHtml(formatUsd(totalWould))}</span>
-                    <span class="curator-kpi-sub">${escapeHtml(formatTokens(totalTok))} tokens · $0.00 spend</span>
+                    <span class="curator-kpi-label">Est. Cloud Saved (all time)</span>
+                    <span class="curator-kpi-value">${overall ? escapeHtml(formatUsd(Number(overall.saved_usd) || 0)) : '--'}</span>
+                    <span class="curator-kpi-sub">${overall ? `${escapeHtml(formatTokens(totalTok))} tokens · ${escapeHtml(formatUsd(Number(overall.paid_usd) || 0))} spend` : 'Could not be read just now'}</span>
                 </div>
                 <div class="curator-kpi">
                     <span class="curator-kpi-label">Providers</span>
@@ -2053,7 +2053,7 @@ if (typeof document !== 'undefined') {
             const providerOverview = payload.providerOverview || {};
             return renderBanner()
                 + `<div id="curator-review-queue" class="curator-review-queue d-none"></div>`
-                + renderKpiBar(jobs, health, costSummary, providerStatus)
+                + renderKpiBar(jobs, health, costsData, providerStatus)
                 + renderSubtabs(parts, providerStatus, trackRecord, costsData, ratingsData)
                 + renderModelInspector()
                 + `<div class="curator-panel ${activeSubtab === 'jobs' ? '' : 'd-none'}" data-curator-panel="jobs">
@@ -2411,7 +2411,7 @@ if (typeof document !== 'undefined') {
             const count = (n) => Number(n).toLocaleString();
             if (coverage.recorded_since) parts.push(`Tokens are recorded since ${costsDate(coverage.recorded_since, { day: 'numeric', month: 'long' })}.`);
             if (coverage.attempts_without_tokens > 0) parts.push(`${count(coverage.attempts_without_tokens)} attempts have no token count.`);
-            if (coverage.attempts_without_price > 0) parts.push(`${count(coverage.attempts_without_price)} attempts have no known price and count as $0.00, so the real saving is higher.`);
+            if (coverage.attempts_without_price > 0) parts.push(`${count(coverage.attempts_without_price)} runs (${formatTokens(Number(coverage.tokens_without_price) || 0)} tokens) used models nobody sells, so they have no price and count as $0.00.`);
             return parts.length ? `<p class="curator-coverage-notice">${escapeHtml(parts.join(' '))}</p>` : '';
         }
 
@@ -3155,7 +3155,7 @@ if (typeof document !== 'undefined') {
                     getJson('track-record'),
                     getJson('provider-status').catch(() => ({ count: 0, providers: [] })),
                     getJson('pricing').catch(() => ({ count: 0, models: [] })),
-                    getJson('costs').catch(() => ({ overall: { paid_usd: 0, would_have_cost_usd: 0, saved_usd: 0, tokens: { total: 0 }, attempts: 0, jobs: 0 }, rows: [], series: [], coverage: {} })),
+                    getJson('costs').catch(() => null),
                     getJson('provider-overview').catch(() => ({ providers: [] })),
                 ]);
                 errorMessage = '';
