@@ -3138,7 +3138,7 @@ class Supervisor:
                     now,
                 )
             else:
-                record_route_failure(
+                also = record_route_failure(
                     self.store,
                     route_id,
                     model_id,
@@ -3148,6 +3148,9 @@ class Supervisor:
                     now,
                     detail=outcome.terminal.detail or "",
                 )
+                for other in self._plans.get(job_id, []):
+                    if also and other.route_id == also:
+                        other.cooldown_until = max(other.cooldown_until, entry.cooldown_until)
         except sqlite3.Error as exc:
             self.emit(
                 job_id,
