@@ -1937,8 +1937,8 @@ if (typeof document !== 'undefined') {
                 </div>
                 <div class="curator-kpi curator-kpi-green">
                     <span class="curator-kpi-label">Est. Cloud Saved (all time)</span>
-                    <span class="curator-kpi-value">${overall ? escapeHtml(formatUsd(Number(overall.saved_usd) || 0)) : '...'}</span>
-                    <span class="curator-kpi-sub">${overall ? `${escapeHtml(formatTokens(totalTok))} tokens · ${escapeHtml(formatUsd(Number(overall.paid_usd) || 0))} spend` : 'Adding up'}</span>
+                    <span class="curator-kpi-value">${overall ? escapeHtml(formatUsd(Number(overall.saved_usd) || 0)) : '--'}</span>
+                    <span class="curator-kpi-sub">${overall ? `${escapeHtml(formatTokens(totalTok))} tokens · ${escapeHtml(formatUsd(Number(overall.paid_usd) || 0))} spend` : 'Could not be read just now'}</span>
                 </div>
                 <div class="curator-kpi">
                     <span class="curator-kpi-label">Providers</span>
@@ -3155,7 +3155,7 @@ if (typeof document !== 'undefined') {
                     getJson('track-record'),
                     getJson('provider-status').catch(() => ({ count: 0, providers: [] })),
                     getJson('pricing').catch(() => ({ count: 0, models: [] })),
-                    getJson('costs').catch(() => ({ overall: { paid_usd: 0, would_have_cost_usd: 0, saved_usd: 0, tokens: { total: 0 }, attempts: 0, jobs: 0 }, rows: [], series: [], coverage: {} })),
+                    getJson('costs').catch(() => null),
                     getJson('provider-overview').catch(() => ({ providers: [] })),
                 ]);
                 errorMessage = '';
