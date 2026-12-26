@@ -84,7 +84,7 @@ class GitError(RuntimeError):
     pass
 
 
-#: GitHub now and then overlooks a push; that needs no person.
+#: A push nobody answered is sent once more before a person is asked.
 _SENT_AGAIN = "no checks started for it, sent once more"
 
 #: Approved, and not on the base branch yet.
@@ -223,7 +223,11 @@ class Landing:
                 merged = git(place, "rev-parse", "HEAD")
             finally:
                 git(folder, "worktree", "remove", "--force", place)
-        git(folder, "push", "-q", address, f"+{merged}:refs/heads/{self._branch(row)}")
+        # A second try has the same files as the first. Pushed over it, GitHub finds nothing changed and, with
+        # checks that ask for certain paths, starts none. So the branch goes first and comes as a new one.
+        if git(folder, "ls-remote", address, f"refs/heads/{self._branch(row)}"):
+            git(folder, "push", "-q", address, f":refs/heads/{self._branch(row)}")
+        git(folder, "push", "-q", address, f"{merged}:refs/heads/{self._branch(row)}")
         self._set(row, "checks", "the checks are running", repo=repo, base=base, base_sha=base_sha, merged_sha=merged,
                   pushed_at=self.now(), looked_at=self.now())
 
