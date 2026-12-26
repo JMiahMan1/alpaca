@@ -301,3 +301,42 @@ def test_tizen_and_webos_share_the_drawn_icon(tmp_path):
     with tarfile.open(fileobj=io.BytesIO(data_tar), mode="r:gz") as tf:
         member = next(m for m in tf.getmembers() if m.name.endswith("/icon.png"))
         assert tf.extractfile(member).read() == expected
+
+
+def test_tizen_index_back_and_build_paths(tmp_path):
+    import os
+    import sys
+    import zipfile
+
+    script = ROOT / "scripts" / "build_tizen_app.py"
+    src = script.read_text(encoding="utf-8")
+    assert "tempfile.mkdtemp" not in src
+    assert '.tmp" / "tizen-build"' in src
+    assert "TIZEN_SERVER_ADDR" in src
+    assert '"Usage: build_tizen_app.py <https address> <folder>"' in src
+
+    env = os.environ.copy()
+    env["TIZEN_SERVER_ADDR"] = "http://10.0.0.5:5000"
+    env.pop("WEBOS_SERVER_ADDR", None)
+    dest = tmp_path / "wgt"
+    run = subprocess.run([sys.executable, str(script), str(dest)],
+                         capture_output=True, text=True, env=env, timeout=60)
+    assert run.returncode == 0, run.stdout + "\n" + run.stderr
+    assert "Server address from TIZEN_SERVER_ADDR" in run.stdout
+    assert not (ROOT / ".tmp" / "tizen-build").exists()
+
+    with zipfile.ZipFile(dest / "family-games.wgt") as zf:
+        index = zf.read("index.html").decode("utf-8")
+    assert 'e.keyCode === 461 || e.keyCode === 10009' in index
+    assert 'e.key === "GoBack" || e.key === "BrowserBack"' in index
+    assert "window.tizen.application.getCurrentApplication().exit()" in index
+    assert '"http://10.0.0.5:5000"' in index
+
+    # Output folder argument works without any environment variable.
+    env.pop("TIZEN_SERVER_ADDR", None)
+    dest2 = tmp_path / "wgt2"
+    run2 = subprocess.run([sys.executable, str(script), "http://10.0.0.6:5000", str(dest2)],
+                          capture_output=True, text=True, env=env, timeout=60)
+    assert run2.returncode == 0, run2.stdout + "\n" + run2.stderr
+    assert "Server address from build-time argument" in run2.stdout
+    assert (dest / "family-games.wgt").read_bytes() != (dest2 / "family-games.wgt").read_bytes()

@@ -17,7 +17,6 @@ import hashlib
 import json
 import os
 import sys
-import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -39,17 +38,30 @@ FILE_TIME = 1767225600
 def main():
     # Resolve paths relative to the repo root
     repo_root = Path(__file__).resolve().parent.parent
-    data_dir = Path(sys.argv[2]) if len(sys.argv) > 2 else repo_root / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
-
-    # Determine the server address: use build-time arg or environment.
-    # No hardcoded fallback: if no address is given, fail loudly.
-    server_addr = os.getenv("WEBOS_SERVER_ADDR", "")
-    if len(sys.argv) > 1:
-        server_addr = sys.argv[1]
-    if not server_addr:
-        print("Error: WEBOS_SERVER_ADDR not set and no build-time address given.", file=sys.stderr)
+    if len(sys.argv) < 2:
+        print("Usage: build_tizen_app.py <https address> <folder>", file=sys.stderr)
         sys.exit(1)
+
+    # Determine the server address: build-time arg, TIZEN_SERVER_ADDR, or the
+    # deliberately documented WEBOS_SERVER_ADDR alias for existing build calls.
+    # No hardcoded fallback: if no address is given, fail loudly.
+    if len(sys.argv) >= 3:
+        server_addr = sys.argv[1]
+        source = "build-time argument"
+        folder = sys.argv[2]
+    else:
+        folder = sys.argv[1]
+        server_addr = os.getenv("TIZEN_SERVER_ADDR", "").strip()
+        source = "TIZEN_SERVER_ADDR" if server_addr else ""
+        if not server_addr:
+            server_addr = os.getenv("WEBOS_SERVER_ADDR", "").strip()
+            source = "WEBOS_SERVER_ADDR (deliberate alias for TIZEN_SERVER_ADDR)" if server_addr else ""
+    if not server_addr:
+        print("Error: no server address passed and neither TIZEN_SERVER_ADDR nor WEBOS_SERVER_ADDR set.", file=sys.stderr)
+        sys.exit(1)
+    print(f"Server address from {source}: {server_addr}")
+    data_dir = Path(folder)
+    data_dir.mkdir(parents=True, exist_ok=True)
     # The server's address; that of its TV page means the same.
     # Validate that it is http(s)
     if not server_addr.startswith(("http://", "https://")):
@@ -58,9 +70,10 @@ def main():
     # Strip trailing slash
     server_addr = server_addr.rstrip("/")
 
-    # Use a temp directory for all build artifacts so nothing touches the
-    # arcade source tree.
-    build_dir = Path(tempfile.mkdtemp(prefix="tizen-build-"))
+    # Build artifacts go inside the worktree and are removed afterwards; never
+    # write a scratch directory into the system /tmp.
+    build_dir = repo_root / ".tmp" / "tizen-build"
+    build_dir.mkdir(parents=True, exist_ok=True)
     try:
         # ---------- index.html ----------
         index_html = """<!doctype html>
@@ -226,7 +239,8 @@ def main():
         }
       } catch (e) {}
 
-      // Back key: keydown code 461, webOS back API if present
+      // Back key: 461 on webOS, 10009 on Samsung Tizen, and GoBack/BrowserBack
+      // on other TVs; the webOS back API is used when present.
       function handleBack () {
         if (opened && target !== HOME) {
           // From a game back to the TV home page.
@@ -239,7 +253,7 @@ def main():
       }
 
       document.addEventListener("keydown", function (e) {
-        if (e.keyCode === 461) {
+        if (e.keyCode === 461 || e.keyCode === 10009 || e.key === "GoBack" || e.key === "BrowserBack") {
           e.preventDefault();
           handleBack();
         }
@@ -313,14 +327,14 @@ def main():
         print(f"Built {wgt_path}")
         print(f"WGT MD5: {content_md5}")
         print()
-        print("To install on Samsung TV Tizen:")
-        print("  1. Enable Developer Mode on the TV (press Home x3, then Tools > Enter PIN 0000)")
-        print("  2. Connect the TV to the same network as your computer")
-        print("  3. Use the TV's web browser to go to the WGT file location or use sdb")
-        print("  4. Or use: sdb install family-games.wgt")
+        print("To install on Samsung TV Tizen (see docs/family_games.md):")
+        print("  1. Enable Developer Mode on the TV (Smart Hub > Apps > App Settings > 12345)")
+        print("  2. Create a Samsung certificate in Tizen Studio with the TV's own DUID")
+        print("  3. Sign: tizen package -t wgt -s <profile> -- " + str(wgt_path))
+        print("  4. Connect with sdb and install: tizen install -n " + str(wgt_path) + " -t <TV-device>")
         print()
-        print("Note: This is an unsigned WGT. On real Tizen devices, you may need to")
-        print("set the Tizen signing profile or test in Developer Mode only.")
+        print("This unsigned WGT has not been tried on a real Samsung TV yet. It must be")
+        print("signed with the TV's certificate before the TV will install it.")
 
     finally:
         import shutil

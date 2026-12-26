@@ -175,7 +175,7 @@ This package has not been tried on a real Samsung TV yet.
 
 1. Enable Developer Mode on the TV: open Smart Hub, select Apps, go to App Settings, enter `12345`, switch Developer Mode to On, enter the IP address of your computer as Host PC IP, and reboot the TV.
 2. Connect the TV and the computer to the same network. On the computer, install Tizen Studio with the TV extensions and make sure `sdb` and `tizen` are on your PATH.
-3. Build the WGT: `WEBOS_SERVER_ADDR=http://<TV-or-computer-ip>:5001 python scripts/build_tizen_app.py <folder>`. The folder receives `family-games.wgt`.
+3. Build the WGT: `TIZEN_SERVER_ADDR=http://<TV-or-computer-ip>:5001 python scripts/build_tizen_app.py <folder>`. The folder receives `family-games.wgt`. (`WEBOS_SERVER_ADDR` is accepted as a documented alias so existing webOS build commands also work.)
 4. Create a Samsung certificate in Tizen Studio Certificate Manager and include the TV's own DUID (Device ID). You can read the DUID on the TV under Menu > Support > Contact Samsung > Unique Device ID, or pick the connected TV with the `+` button in Certificate Manager.
 5. Sign the package with that certificate: `tizen package -t wgt -s <certificate-profile-name> -- <folder>/family-games.wgt`
 6. Connect to the TV and install the signed package: `sdb connect <TV-ip>:26101` then `tizen install -n <folder>/family-games.wgt -t <TV-device-name>`

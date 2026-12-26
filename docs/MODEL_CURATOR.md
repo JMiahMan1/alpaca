@@ -1858,3 +1858,11 @@ describe picture.png
 It uses the same routes as the dashboard (`ALPACA_WEB_URL`, default `http://alpaca-web:5000`), reads and writes
 only inside the job's folder, and asks for everything as background work: people and the voice assistant go
 first.
+
+## 24. Brief rules on this change
+
+The Samsung TV app work (`scripts/build_tizen_app.py`, `scripts/app_icon.py`, `arcade/static/tv_stage.js`, `docs/family_games.md`) follows the standing brief rules:
+
+- Nothing hardcoded about models or providers: the Tizen build resolves the games server address from the build-time argument or `TIZEN_SERVER_ADDR` (with `WEBOS_SERVER_ADDR` as a documented deliberate alias) and logs which source it used; it never invents a server address.
+- Unknown numbers are reported as "unknown" and never 0: no TV model, firmware, or device metric is guessed; `docs/family_games.md` states plainly that the package has not been tried on a real Samsung TV yet.
+- No new setting without a default: this change adds no model, provider, or dashboard setting; the build takes an explicit address and output folder instead of silently choosing one.
