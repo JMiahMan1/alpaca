@@ -43,6 +43,8 @@ SAMPLE_TEXT = ("I grew up in a quiet town, and most evenings we sat outside and 
 MAX_LINES, MAX_CHARS = 200, 900
 #: How strongly the description is followed (the maker's advice); a plain copy of a voice needs none.
 FOLLOW = 4.0
+#: How strongly a line follows its own direction: more, and the voice drifts away from the person.
+LEAN = 1.5
 #: 12.5 frames are one second. Longer than any line of MAX_CHARS, short enough to end a voice that never stops.
 MAX_FRAMES = 1500
 
@@ -74,7 +76,8 @@ def check(order: dict[str, Any]) -> dict[str, Any]:
         if len(text) > MAX_CHARS:
             raise ValueError(f"line {number}: {len(text)} characters, at most {MAX_CHARS}")
         spoken.append({"speaker": speaker, "text": text, "how": str(line.get("how") or "").strip(),
-                       "seed": int(line.get("seed") or voices[speaker]["seed"])})
+                       "seed": int(line.get("seed") or voices[speaker]["seed"]),
+                       "follow": min(FOLLOW, max(1.0, float(line.get("follow") or LEAN)))})
     return {"speakers": voices, "lines": spoken}
 
 
@@ -99,6 +102,20 @@ def moved(value: Any, device: str) -> Any:
         for key in list(value.keys()):
             value[key] = moved(value[key], device)
     return value
+
+
+def own_copies(leaving: list[Any], staying: list[Any]) -> int:
+    """Parts of the model share tables. One that leaves for another card gets its own copy of
+    what it shares, or it takes the table along from the part that stays. How many were copied."""
+    kept = {id(table) for part in staying for table in part.parameters()}
+    copied = 0
+    for part in leaving:
+        for module in part.modules():
+            for name, table in list(module.named_parameters(recurse=False)):
+                if id(table) in kept:
+                    setattr(module, name, type(table)(table.data.clone(), requires_grad=False))
+                    copied += 1
+    return copied
 
 
 class Voices:
@@ -132,8 +149,11 @@ class Voices:
         self.words = AutoTokenizer.from_pretrained(path, fix_mistral_regex=False)
         model = BreezeForConditionalGeneration.from_pretrained(path, dtype=torch.bfloat16, attn_implementation="eager").eval()
         update_generation_config_for_breeze(model)
+        away = ("text_encoder", "embed_text_tokens", "depth_decoder")
+        own_copies([part for name, part in model.named_children() if name in away],
+                   [part for name, part in model.named_children() if name not in away])
         for name, part in model.named_children():
-            part.to(other if name in ("text_encoder", "embed_text_tokens", "depth_decoder") else home)
+            part.to(other if name in away else home)
             if name in ("text_encoder", "embed_text_tokens"):
                 part.register_forward_pre_hook(
                     lambda _, args, named: (moved(args, other), {key: moved(one, other) for key, one in named.items()}),
@@ -159,7 +179,8 @@ class Voices:
                 fast_backbone_decode=False, fast_depth_decoder=False, fast_codec=False, repetition_penalty=1.1),
             tokenizer=self.words)
 
-    def say(self, text: str, out: Path, *, how: str = "", ref: Path | None = None, ref_text: str = "", seed: int = 7) -> float:
+    def say(self, text: str, out: Path, *, how: str = "", ref: Path | None = None, ref_text: str = "", seed: int = 7,
+            follow: float = FOLLOW) -> float:
         """Speak ``text`` into the file ``out``; its length in seconds."""
         import numpy as np
         import soundfile
@@ -173,7 +194,7 @@ class Voices:
             wish |= {"ref_audio_path": str(ref), "ref_text": ref_text}
         set_all_seeds(seed)
         ready = prepare_inputs(self.words, self.sound, self.model, [wish], get_template(select_template_name(wish)),
-                               guidance_scale=FOLLOW if how else 1.0, guidance_scale_ref=None, guidance_scale_ins=None)
+                               guidance_scale=follow if how else 1.0, guidance_scale_ref=None, guidance_scale_ins=None)
         pieces = [np.asarray(piece.audio).reshape(-1) for piece in self.runtime.iter_audio_chunks(ready, request_id="line", seed=seed)]
         if not pieces:
             raise RuntimeError("the voice stayed silent")
@@ -205,7 +226,8 @@ def speak(order: dict[str, Any], folder: Path, voices: Any = None) -> dict[str, 
         for number in todo:
             line = order["lines"][number]
             ref, ref_text = refs[line["speaker"]]
-            voices.say(line["text"], folder / f"{number:03d}.wav", how=line["how"], ref=ref, ref_text=ref_text, seed=line["seed"])
+            voices.say(line["text"], folder / f"{number:03d}.wav", how=line["how"], ref=ref, ref_text=ref_text, seed=line["seed"],
+                       follow=line["follow"])
             logger.info("line %d of %d", number + 1, len(order["lines"]))
     return {**details, "took_s": round(time.monotonic() - started, 1)}
 

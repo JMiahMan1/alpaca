@@ -1313,12 +1313,14 @@ def _generate_clip(bundle: dict, prompt: str, seconds: float, context, knobs: di
 
 
 def _music_job_view(job: dict, with_audio: bool = True) -> dict:
-    view = {k: v for k, v in job.items() if k not in ("audio_b64", "future", "request")}
+    view = {k: v for k, v in job.items() if k not in ("audio_b64", "files", "future", "request")}
     if job["status"] == "queued":
         view["position"] = _music_order.index(job["id"]) + 1 if job["id"] in _music_order else None
     if with_audio and job.get("audio_b64"):
         view["audio_b64"] = job["audio_b64"]
         view["mime"] = "audio/wav"
+    if with_audio and job.get("files"):
+        view["files"] = job["files"]
     return view
 
 
@@ -1441,10 +1443,49 @@ async def _song_from_engine(job: dict) -> None:
     }
 
 
+async def _sheets_of_a_song(job: dict) -> None:
+    """Chords and notes of the song: the voice is taken out on the cards, the rest is work for the processor."""
+    import audio_edit
+    import music_sheets
+
+    req, started = job["request"], time.perf_counter()
+    job["progress"] = {"done": 0, "total": 2, "section": "taking the voice out"}
+    part = {**req, "change": "separate", "task_type": SONG_CHANGES["separate"], "track": "vocals", "lyrics": INSTRUMENTAL}
+    try:
+        voice, rate, details = await asyncio.to_thread(_ask_song_engine, part)
+    except _SongEngineAway as error:
+        logger.warning(f"[audio] song engine: {error}; asked once more in {SONG_ENGINE_AGAIN_S:g} s")
+        await asyncio.sleep(SONG_ENGINE_AGAIN_S)
+        voice, rate, details = await asyncio.to_thread(_ask_song_engine, part)
+    job["progress"] = {"done": 1, "total": 2, "section": "writing the notes"}
+    with tempfile.TemporaryDirectory(prefix="sheets-") as name:
+        folder = Path(name)
+        song, song_rate = await asyncio.to_thread(audio_edit.samples_of_bytes, base64.b64decode(req["source_b64"]))
+        (folder / "song.wav").write_bytes(await asyncio.to_thread(_wav_bytes, song, song_rate, False))
+        (folder / "voice.wav").write_bytes(await asyncio.to_thread(_wav_bytes, voice, rate, False))
+        (folder / "order.json").write_text(json.dumps({name: req.get(name) for name in ("title", "lyrics", "bpm")}), encoding="utf-8")
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, music_sheets.__file__, name, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+        )
+        _, errors = await process.communicate()
+        if process.returncode:
+            lines = errors.decode(errors="replace").strip().splitlines()
+            logger.error("[audio] writing the notes of a song: %s", " | ".join(lines[-6:]))
+            raise RuntimeError(f"the notes could not be written: {lines[-1].removeprefix('ValueError: ')[:200] if lines else 'stopped'}")
+        job["files"] = {one: base64.b64encode((folder / one).read_bytes()).decode("ascii") for one in music_sheets.FILES}
+        report = json.loads((folder / "report.json").read_text(encoding="utf-8"))
+    job["progress"] = {"done": 2, "total": 2, "section": "done"}
+    job["meta"] = {"engine": "sheets", "kind": "sheets", "duration_s": round(req["duration_s"], 2), "device": " + ".join(details.get("cards") or []),
+                   "elapsed_s": round(time.perf_counter() - started, 2), "report": report}
+
+
 async def _run_music_job(job: dict) -> None:
     import music_song
 
     req = job["request"]
+    if req.get("change") == "sheets":
+        return await _sheets_of_a_song(job)
     if SONG_ENGINE_URL:
         try:
             return await _song_from_engine(job)
@@ -1625,7 +1666,7 @@ def _parse_music_request(data: dict, song: bool) -> dict:
 
 #: How a song that exists may be changed -> what the engine calls it.
 SONG_CHANGES = {"style": "cover-nofsq", "section": "repaint", "longer": "repaint", "add": "lego", "separate": "separate",
-                "accompany": "complete"}
+                "accompany": "complete", "sheets": "separate"}
 SONG_CHANGE_FIELDS = ("task_type", "track", "repainting_start", "repainting_end", "audio_cover_strength", "source_b64")
 SONG_TRACKS = ("vocals", "backing_vocals", "drums", "bass", "guitar", "keyboard", "percussion", "strings", "synth",
                "fx", "brass", "woodwinds")
@@ -1641,6 +1682,7 @@ def _parse_song_change(data: dict) -> dict:
     ``separate``   only that ``track`` out of the song: vocals, drums, bass, guitar, keyboard, or
                    instruments (everything but the voice)
     ``accompany``  a band (``track``) around a single voice or instrument
+    ``sheets``     its chords and sheet music (music_sheets.py), with ``lyrics`` as sung, ``title`` and maybe ``bpm``
     """
     import audio_edit
 
@@ -1689,6 +1731,15 @@ def _parse_song_change(data: dict) -> dict:
         front = str(data.get("at") or "end") == "start"
         req.update(repainting_start=-seconds if front else length, repainting_end=0.0 if front else length + seconds)
         req["duration_s"] = length + seconds
+    elif change == "sheets":
+        if length < 8:
+            raise ValueError("the song must last at least 8 seconds to hear its beat and chords")
+        words = str(data.get("lyrics") or "").strip()
+        req.update(lyrics="" if words.lower() in ("auto", INSTRUMENTAL.lower()) else words[:20000], title=str(data.get("title") or "Song").strip()[:120])
+        if data.get("bpm") is not None:
+            req["bpm"] = number("bpm")
+            if not 30 <= req["bpm"] <= 300:
+                raise ValueError("bpm must be within 30..300")
     else:
         import music_parts
 
@@ -1868,7 +1919,7 @@ async def conversation(request: Request):
             process.kill()
     if process.returncode:
         lines = errors.decode(errors="replace").strip().splitlines()
-        logger.error("[audio] speaking a conversation: %s", " | ".join(lines[-3:]))
+        logger.error("[audio] speaking a conversation: %s", " | ".join(lines[-14:]))
         raise HTTPException(status_code=503, detail=f"the conversation could not be spoken: {lines[-1][:200] if lines else 'stopped'}")
     spoken = [{"audio_b64": base64.b64encode((folder / f"{number:03d}.wav").read_bytes()).decode()} for number in range(len(order["lines"]))]
     shutil.rmtree(folder, ignore_errors=True)

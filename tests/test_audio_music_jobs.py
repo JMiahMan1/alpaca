@@ -406,3 +406,59 @@ def test_taking_apart_can_be_stopped(scissors):
         time.sleep(0.05)
     asking.join(10)
     assert answers[0].status_code == 503 and audio._state["parting"] is None
+
+
+# --- chords and sheet music of a song ---
+
+
+@pytest.fixture
+def writer(monkeypatch, tmp_path, desk):
+    """A song order for sheets, with stand-ins for the engine and for the program that writes the notes."""
+    import asyncio
+    import base64
+    import io
+    import urllib.request
+
+    import music_sheets
+
+    class Answer(io.BytesIO):
+        headers: ClassVar[dict] = {"X-Song": base64.b64encode(b'{"engine": "demucs", "cards": ["one", "two"]}').decode()}
+
+    def order(program, **data):
+        import json as _json
+
+        asked = []
+        (tmp_path / "sheets.py").write_text("import json, os, sys\nfrom pathlib import Path\nhere = Path(sys.argv[1])\n" + program)
+        monkeypatch.setattr(music_sheets, "__file__", str(tmp_path / "sheets.py"))
+        monkeypatch.setattr("audio_edit.samples_of_bytes", lambda sound: (np.full((SR, 2), .1, dtype=np.float32), SR))
+        monkeypatch.setattr(urllib.request, "urlopen", lambda call, timeout: asked.append(_json.loads(call.data)) or Answer(audio._wav_bytes(np.full(SR, .1, dtype=np.float32), SR, False)))
+        job = {"id": "one", "status": "done", "request": desk(change="sheets", prompt="", **data)}
+        asyncio.run(audio._run_music_job(job))
+        return job, asked
+
+    return order
+
+
+def test_the_sheets_come_as_files_with_a_report(writer):
+    import base64
+
+    job, asked = writer(
+        "order = json.loads((here / 'order.json').read_text())\nassert (here / 'song.wav').stat().st_size and (here / 'voice.wav').stat().st_size\n"
+        "for name in ('song.musicxml', 'song.mid', 'song.chordpro', 'sheet.html', 'chords.html'):\n    (here / name).write_text(name + order['title'] + order['lyrics'])\n"
+        "(here / 'report.json').write_text(json.dumps({'cards': os.environ['CUDA_VISIBLE_DEVICES']}))",
+        title="Home", lyrics="[Verse]\nHome", bpm=82)
+    assert [(one["task_type"], one["track"]) for one in asked] == [("separate", "vocals")], "the voice is taken out once, on every card"
+    assert base64.b64decode(job["files"]["sheet.html"]) == b"sheet.htmlHome[Verse]\nHome" and len(job["files"]) == 5
+    assert job["meta"]["report"] == {"cards": ""}, "writing notes holds no memory of a card"
+    assert audio._music_job_view(job)["files"] == job["files"] and "files" not in audio._music_job_view(job, with_audio=False)
+
+
+def test_a_song_without_chords_says_so(writer):
+    with pytest.raises(RuntimeError, match="could not be written: no steady beat is heard"):
+        writer("raise ValueError('no steady beat is heard in the song')")
+
+
+@pytest.mark.parametrize("wrong", [{"bpm": 900}, {"bpm": "fast"}])
+def test_sheets_refuse_an_impossible_tempo(desk, wrong):
+    with pytest.raises(ValueError, match="bpm must"):
+        desk(change="sheets", **wrong)

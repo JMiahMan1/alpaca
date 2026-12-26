@@ -74,7 +74,11 @@ RUN mkdir /opt/breeze-tts && curl -fsSL "https://github.com/breezeblue-ai/breeze
     tokenizers==0.22.1 accelerate==1.12.0 qwen-tts==0.1.1 sox==1.5.0 \
     && PYTHONPATH=/opt/breeze-packages:/opt/breeze-tts python3 -c "import models.fast_streaming; from qwen_tts import Qwen3TTSTokenizer"
 
-COPY audio_server.py audio_edit.py audio_loops.py music_parts.py music_song.py talk_voices.py tts_helper.py tts_text.py voice_clone.py /app/
+# Sheet music (music_sheets.py): Verovio engraves it, Pyphen cuts words into syllables.
+# The speech model that hears when each word is sung is fetched once, into the model volume.
+RUN pip install --no-cache-dir --no-deps verovio==6.5.0 pyphen==0.17.2
+
+COPY audio_server.py audio_edit.py audio_loops.py music_parts.py music_sheets.py music_song.py talk_voices.py tts_helper.py tts_text.py voice_clone.py /app/
 COPY audio/ /app/audio/
 
 WORKDIR /app
