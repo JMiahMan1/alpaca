@@ -90,11 +90,12 @@ def flac_of(samples: Any, rate: int) -> bytes:
     """One channel of samples as FLAC: nothing is lost, at half the size of a WAV."""
     import numpy as np
 
-    call = ["ffmpeg", "-nostdin", "-v", "error", "-f", "f32le", "-ar", str(rate), "-ac", "1", "-i", "{in}", "-c:a", "flac", "-sample_fmt", "s16", "-f", "flac", "-"]
-    with tempfile.NamedTemporaryFile(prefix="flac-") as file:
-        file.write(np.asarray(samples, dtype="<f4").reshape(-1).tobytes())
-        file.flush()
-        return _run([file.name if one == "{in}" else one for one in call]).stdout
+    # Into a file, not a pipe: only there can ffmpeg go back and write how long it is, which some readers rely on.
+    with tempfile.TemporaryDirectory(prefix="flac-") as folder:
+        raw, done = Path(folder, "raw"), Path(folder, "done.flac")
+        raw.write_bytes(np.asarray(samples, dtype="<f4").reshape(-1).tobytes())
+        _run(["ffmpeg", "-nostdin", "-v", "error", "-f", "f32le", "-ar", str(rate), "-ac", "1", "-i", str(raw), "-c:a", "flac", "-sample_fmt", "s16", str(done)])
+        return done.read_bytes()
 
 
 def read_track(raw: Any, number: int) -> dict[str, Any]:
