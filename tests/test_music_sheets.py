@@ -1,5 +1,6 @@
 """Chords and notes heard in a song (music_sheets.py), without the big listening programs."""
 
+import json
 import re
 import xml.etree.ElementTree as ET
 
@@ -116,9 +117,78 @@ def test_the_chord_sheet_puts_each_chord_over_its_word_and_breaks_no_verse():
 def test_every_chord_has_a_shape_that_sounds_its_tones():
     strings = (4, 9, 2, 7, 11, 4)
     for root in range(12):
-        for kind, (steps, _, _) in sheets.KINDS.items():
+        for kind, (steps, _) in sheets.WRITTEN.items():
             shape = sheets.shape_of(root, kind)
             heard = {(strings[at] + int(one, 18)) % 12 for at, one in enumerate(shape) if one != "x"}
             tones = {(root + step) % 12 for step in steps}
             assert len(shape) == 6 and heard <= tones and len(heard) >= 3, (sheets.SHARPS[root] + kind, shape)
             assert re.fullmatch(r"[0-9a-hx]{6}", shape) and "<circle" in sheets.diagram("X", shape)
+
+
+# --- changed by a person ---
+
+
+def _score():
+    lines = [["Verse", "Tea for two"], ["Chorus", "Coming home"]]
+    words = [{"id": at, "line": line, "word": word, "start": start, "end": start + .8}
+             for at, (line, word, start) in enumerate([(0, "Tea", 0), (0, "for", 1), (0, "two", 2), (1, "Coming", 4), (1, "home", 6)])]
+    notes = [{**_note(0, 4, 67, "Tea"), "word": 0}, {**_note(4, 8, 66, "for"), "word": 1}, {**_note(8, 16, 69, "two"), "word": 2},
+             {**_note(16, 20, 67, "Com", "begin", 1), "word": 3}, {**_note(20, 24, 69, "ing", "end", 1), "word": 3}, {**_note(24, 32, 71, "home", line=1), "word": 4}]
+    return {"title": "Tea", "names": list(sheets.SHARPS), "fifths": 1, "key": "G", "bpm": 60, "size": 4, "low": False, "starts": [0, 16, 32], "edges": [float(one) for one in range(9)],
+            "sections": {"0": "Verse", "1": "Chorus"}, "changes": [[[0, 7, ""], [2, 0, ""]], []], "lines": lines, "words": words, "notes": notes, "report": {"key": "G", "tune_on_pitch_percent": 80}}
+
+
+def test_chords_title_and_words_are_changed_and_everything_else_stays(tmp_path, monkeypatch):
+    before = _score()
+    score = sheets.edited(before, {"title": "Coming Home", "bars": {"1": "Em C", "2": "D7/ G".replace("/", "")}, "sections": {"2": "Refrain"}})
+    assert before == _score(), "what was given is not touched"
+    assert score["changes"] == [[[0, 4, "m"], [2, 0, ""]], [[0, 2, "7"], [2, 7, ""]]]
+    assert score["sections"] == {"0": "Verse", "1": "Refrain"} and score["notes"] == before["notes"]
+    assert score["report"]["chords"] == ["Em", "C", "D7", "G"] and score["report"]["edited"] and score["report"]["tune_on_pitch_percent"] == 80
+    monkeypatch.setattr(sheets, "engraved", lambda xml, song: (f"<p>{song['title']}</p>{xml}", b"MThd"))
+    sheets.write(tmp_path, score)
+    assert {one.name for one in tmp_path.iterdir()} == {*sheets.FILES, "report.json"}
+    pro = (tmp_path / "song.chordpro").read_text()
+    assert "{title: Coming Home}" in pro and "[Em]Tea" in pro and "[D7]Coming" in pro and "[G]home" in pro
+    assert sheets.edited(json.loads((tmp_path / "song.json").read_text()), {})["changes"] == score["changes"], "it can be changed again"
+
+
+def test_another_key_moves_chords_and_notes_and_is_spelled_as_players_expect():
+    score = sheets.edited(_score(), {"transpose": 3})
+    assert score["key"] == "Bb" and score["fifths"] == -2 and score["report"]["bars_as_written"] == "Bb Eb | %"
+    assert [note["pitch"] for note in score["notes"][:2]] == [70, 69]
+    assert sheets.edited(score, {"transpose": -3})["report"]["bars_as_written"] == "G C | %"
+
+
+def test_notes_and_their_words_are_changed():
+    notes = _score()["notes"]
+    notes[0] |= {"pitch": 64}
+    notes[4] |= {"text": "in"}
+    del notes[1]
+    notes.append({"start": 4, "stop": 6, "pitch": 62, "text": "and"})
+    score = sheets.edited(_score(), {"notes": notes})
+    assert [note["pitch"] for note in score["notes"]] == [64, 62, 69, 67, 69, 71], "in the order they are sung"
+    assert [word["word"] for word in score["words"]] == ["Tea", "and", "two", "Comin", "home"]
+    assert score["notes"][3]["syllable"] == "begin" and score["notes"][1]["line"] == 0
+    assert ["".join(one.itertext()) for one in ET.fromstring(sheets.musicxml(_song(**{**score, "changes": [[], []], "sections": {}}), score["notes"])).iter("text")][:2] == ["Tea", "and"]
+
+
+@pytest.mark.parametrize(("change", "says"), [
+    ({"bars": {"1": "H7"}}, "'H7' is not a chord"),
+    ({"bars": {"9": "C"}}, "no bar 9"),
+    ({"bars": {"1": ""}}, "first bar needs a chord"),
+    ({"bars": {"1": "C D E F G"}}, "more chords than the bar has beats"),
+    ({"notes": [{"start": 0, "stop": 6, "pitch": 60}, {"start": 4, "stop": 8, "pitch": 62}]}, "same time in bar 1"),
+    ({"notes": [{"start": 30, "stop": 40, "pitch": 60}]}, "inside the song"),
+    ({"notes": [{"start": 0, "stop": 4}]}, "needs start, stop"),
+    ({"transpose": 40}, "within -12..12"),
+    ({"bpm": 900}, "bpm must"),
+])
+def test_an_impossible_change_says_why(change, says):
+    with pytest.raises(ValueError, match=says):
+        sheets.edited(_score(), change)
+
+
+def test_something_else_is_no_score():
+    with pytest.raises(ValueError, match=r"not a song\.json"):
+        sheets.edited({"title": "x"}, {})

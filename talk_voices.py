@@ -122,25 +122,73 @@ def own_copies(leaving: list[Any], staying: list[Any]) -> int:
 SPEECH_DB, TURN_S, BREATH_S = -20.0, 0.32, 0.22
 
 
-def joined(lines: list[tuple[str, Any]], rate: int) -> tuple[Any, list[dict[str, Any]]]:
-    """One conversation as [frame, 2] out of [(speaker, samples)], and when each line is said.
+#: Music under words: how long it is heard alone first, how soft it is then, and how soft it is at the end of a show.
+ALONE_S, UNDER, ENDING = 6.0, .16, .41
 
+
+def _even(sound: Any, rate: int, who: str) -> tuple[Any, int, int]:
+    """(as loud as everybody else, first sample that is heard, last one) of [frame] or [frame, channel]."""
+    import numpy as np
+
+    window = max(1, rate // 50)
+    power = np.square(sound if sound.ndim == 1 else sound.mean(axis=1))
+    level = np.sqrt(np.convolve(power, np.ones(window) / window, "same"))
+    top = float(level.max(initial=0.0))
+    if top <= 0:
+        raise RuntimeError(f"{who} stayed silent")
+    said = np.nonzero(level > max(10 ** (-50 / 20), top * 10 ** (-45 / 20)))[0]
+    loud = float(np.sqrt(np.mean(np.square(level[level > top * .1]))))
+    sound = sound * min(10 ** (SPEECH_DB / 20) / loud, .89 / float(np.abs(sound).max()))
+    return (sound, max(0, said[0] - window), said[-1] + 2 * window) if len(said) else (sound, 0, len(sound))
+
+
+def _faded(sound: Any, rate: int, rise_s: float, fall_s: float) -> Any:
+    import numpy as np
+
+    rise, fall = min(int(rise_s * rate), len(sound) // 2), min(int(fall_s * rate), len(sound) // 2)
+    sound[:rise] *= np.sin(np.linspace(0, np.pi / 2, rise, dtype=np.float32))[:, None]
+    sound[len(sound) - fall:] *= np.cos(np.linspace(0, np.pi / 2, fall, dtype=np.float32))[:, None]
+    return sound
+
+
+def joined(lines: list[Any], rate: int) -> tuple[Any, list[dict[str, Any]]]:
+    """One conversation as [frame, 2], and when each line is said.
+
+    A line is (speaker, samples), or ``{"music", "samples", "under"}`` for a piece of music: between two lines, or
+    ``under`` the words: it opens a show alone and goes on softly while somebody speaks, or begins under the last words.
     Silence around a line goes, everybody is equally loud, and people sit a little apart.
     """
     import numpy as np
 
-    window, people = max(1, rate // 50), list(dict.fromkeys(speaker for speaker, _ in lines))
+    people = list(dict.fromkeys(line[0] for line in lines if not isinstance(line, dict)))
     parts, times, at, before = [], [], 0, None
-    for speaker, samples in lines:
-        sound = np.asarray(samples, dtype=np.float32).reshape(-1)
-        level = np.sqrt(np.convolve(sound**2, np.ones(window) / window, "same"))
-        top = float(level.max(initial=0.0))
-        if top <= 0:
-            raise RuntimeError(f"{speaker} stayed silent")
-        said = np.nonzero(level > max(10 ** (-50 / 20), top * 10 ** (-45 / 20)))[0]
-        sound = sound[max(0, said[0] - window):said[-1] + 2 * window] if len(said) else sound
-        loud = float(np.sqrt(np.mean(np.square(level[level > top * .1]))))
-        sound = sound * min(10 ** (SPEECH_DB / 20) / loud, .89 / float(np.abs(sound).max()))
+    for number, line in enumerate(lines):
+        if isinstance(line, dict):
+            samples = np.asarray(line["samples"], dtype=np.float32)
+            sound, first, last = _even(np.repeat(samples, 2, axis=1) if samples.shape[1] == 1 else samples, rate, line["music"])
+            sound = np.array(sound[first:last])
+            if line.get("under") and any(not isinstance(one, dict) for one in lines[number + 1:]):
+                alone, turn = min(int(ALONE_S * rate), len(sound) // 2), int(1.5 * rate)
+                softer = np.full(len(sound), UNDER, dtype=np.float32)
+                softer[:alone] = 1
+                softer[alone:alone + turn] = np.linspace(1, UNDER, turn, dtype=np.float32)[:len(sound) - alone]
+                start = at
+                parts.append((start, _faded(sound * softer[:, None], rate, .3, 3)))
+                at = start + alone + rate
+            elif line.get("under"):
+                start = max(0, at - 2 * rate)
+                parts.append((start, _faded(sound * ENDING, rate, 1.5, 4)))
+                at = max(at, start + len(sound))
+            else:
+                start = at + (int(.35 * rate) if at else 0)
+                parts.append((start, _faded(sound, rate, .35, 1.2)))
+                at = start + len(sound) + int(.15 * rate)
+            times.append({"music": line["music"], "start_s": round(start / rate, 2), "end_s": round((start + len(sound)) / rate, 2)})
+            before = None
+            continue
+        speaker, samples = line
+        sound, first, last = _even(np.asarray(samples, dtype=np.float32).reshape(-1), rate, speaker)
+        sound = sound[first:last]
         edge = min(rate // 100, len(sound) // 2)
         sound[:edge] *= np.linspace(0, 1, edge, dtype=np.float32)
         sound[len(sound) - edge:] *= np.linspace(1, 0, edge, dtype=np.float32)
@@ -150,9 +198,9 @@ def joined(lines: list[tuple[str, Any]], rate: int) -> tuple[Any, list[dict[str,
         parts.append((at, np.stack([sound * (1 - .1 * max(0, aside)), sound * (1 - .1 * max(0, -aside))], 1)))
         times.append({"speaker": speaker, "start_s": round(at / rate, 2), "end_s": round((at + len(sound)) / rate, 2)})
         at, before = at + len(sound), speaker
-    out = np.zeros((at, 2), dtype=np.float32)
+    out = np.zeros((max(start + len(sound) for start, sound in parts), 2), dtype=np.float32)
     for start, sound in parts:
-        out[start:start + len(sound)] = sound
+        out[start:start + len(sound)] += sound
     return out, times
 
 

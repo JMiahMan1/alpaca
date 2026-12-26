@@ -831,6 +831,8 @@ services:
       # the cards first. MusicGen stays for when that server is not there.
       # Demucs' models, kept with the others when the container is made anew.
       - TORCH_HOME=/cache/huggingface/torch
+      # Speech recognition that checks which words are heard in songs and podcasts. Empty: not checked.
+      - LISTENER_ADDRESS=${LISTENER_ADDRESS-whisper:10300}
       - SONG_ENGINE_URL=${SONG_ENGINE_URL-http://host.docker.internal:11434}
       - MUSIC_MODEL_ID=facebook/musicgen-small
       - HUGGING_FACE_TOKEN=${HUGGING_FACE_TOKEN:-}
@@ -844,7 +846,9 @@ services:
       - ./audio:/app/audio:ro
       # The program itself, so a change needs a restart and not a new image.
       - ./audio_server.py:/app/audio_server.py:ro
+      - ./audio_edit.py:/app/audio_edit.py:ro
       - ./audio_loops.py:/app/audio_loops.py:ro
+      - ./listening.py:/app/listening.py:ro
       - ./music_parts.py:/app/music_parts.py:ro
       - ./music_sheets.py:/app/music_sheets.py:ro
       - ./talk_voices.py:/app/talk_voices.py:ro
