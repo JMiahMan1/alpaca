@@ -110,6 +110,8 @@
   const RM = FK.reducedMotion;
 
   const RED = "red", BLACK = "black";
+  // What people hold: a finger on a small screen is a phone, on a large one a tablet, a mouse means a computer.
+  const THING = !matchMedia("(pointer: coarse)").matches ? "computer" : Math.min(innerWidth, innerHeight) < 600 ? "phone" : "tablet";
   const HERO = `<svg viewBox="0 0 120 100" aria-hidden="true">
       <ellipse cx="62" cy="90" rx="46" ry="9" fill="rgba(0,0,0,.35)"/>
       <path d="M20 58v18c0 11 18 19 40 19s40-8 40-19V58z" fill="#23262d"/><ellipse cx="60" cy="58" rx="40" ry="19" fill="#4b515c"/>
@@ -144,7 +146,7 @@
     titleHtml: () => nameField(),
     choices: [
       ["▶ Play the computer", () => { way = () => showAiStrength(); }],
-      ["Two on this phone", () => { way = () => createRoom("two"); }],
+      ["Two on this " + THING, () => { way = () => createRoom("two"); }],
       ["Invite a friend", () => { way = () => createRoom("friend"); }],
       ["Quick match", () => { way = () => quickMatch(); }],
       ["Join with a code", () => { way = showJoin; }],
