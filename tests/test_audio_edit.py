@@ -87,3 +87,9 @@ def test_the_file_is_what_was_asked_for(kind, start):
 def test_what_is_wrong_is_said(wrong, why):
     with pytest.raises(audio_edit.EditError, match=why):
         audio_edit.mix(wrong)
+
+
+def test_a_flac_says_how_long_it_is():
+    """Written through a pipe the length stays 0, and the speech engine then wants room for a sound without end."""
+    sound = audio_edit.flac_of([0.1, -0.1] * 12000, 24000)
+    assert int.from_bytes(sound[18:26], "big") & (1 << 36) - 1 == 24000
