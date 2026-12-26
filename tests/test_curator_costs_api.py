@@ -227,3 +227,42 @@ def test_today_and_this_week_compare_the_same_span_whatever_dates_are_chosen(tmp
     assert one_day["overall"]["week"] == whole["overall"]["week"]
     assert [day["date"] for day in one_day["series"]] == ["2025-05-27"]
     assert one_day["coverage"]["attempts_without_price"] == 0
+
+
+def test_a_count_the_harness_finished_later_is_made_good(tmp_path, monkeypatch):
+    """What a session used after its run was closed, or a count that failed, is not lost."""
+    monkeypatch.setenv("TZ", "UTC")
+    store, api = _api(tmp_path)
+    _seed_route(store, "route_a", "openrouter", "openrouter/model-a", price_in=1_000_000, price_out=0)
+    _seed_job(store, "job1", "/tmp/wt-1")
+    _seed_attempt(store, "first", "job1", "route_a", "2025-06-01T10:00:00+00:00", "ses1", 1_000_000, 0)
+    _seed_attempt(store, "last", "job1", "route_a", "2025-06-01T11:00:00+00:00", "ses1", None, None)
+    store.execute("UPDATE attempts SET ended_at=started_at, tokens_reasoning=NULL, tokens_cache_read=NULL,"
+                  " tokens_cache_write=NULL WHERE id='last'")
+    store.execute("UPDATE attempts SET ended_at=started_at WHERE id='first'")
+    asked = []
+
+    def session_detail(session_id, *, cwd):
+        asked.append(session_id)
+        return {"tokens": {"input": 3_000_000, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}}
+
+    monkeypatch.setattr(api.harness, "session_detail", session_detail)
+    monkeypatch.setattr(api, "harness_for", lambda name: api.harness)
+    assert api.costs()["overall"]["would_have_cost_usd"] == 1.0
+    assert api.backfill_attempt_tokens() == {"scanned": 1, "updated": 1}
+    assert api.costs()["overall"]["would_have_cost_usd"] == 3.0
+    api.backfill_attempt_tokens()
+    assert asked == ["ses1"], "an old run is asked once, or the older ones never get their turn"
+
+
+def test_only_runs_that_used_tokens_count_as_without_a_price(tmp_path, monkeypatch):
+    monkeypatch.setenv("TZ", "UTC")
+    store, api = _api(tmp_path)
+    seed_route(store, "route_free", provider_id="opencode", native_id="opencode/nobody-sells-this-free", free=1)
+    _seed_job(store, "job1", "/tmp/wt-1")
+    _seed_attempt(store, "used", "job1", "route_free", "2025-06-01T10:00:00+00:00", "ses1", 900, 100)
+    _seed_attempt(store, "idle", "job1", "route_free", "2025-06-01T11:00:00+00:00", "ses2", 0, 0)
+    result = api.costs(group="model")
+    assert result["coverage"]["attempts_without_price"] == 1
+    assert result["coverage"]["tokens_without_price"] == 1000
+    assert result["rows"][0]["attempts_without_price"] == 1

@@ -593,6 +593,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             harness_for=self.harness_for,
         )
         self.supervisor.answering_now = self.answering_now
+        self._tokens_checked: set[str] = set()
         self.lessons = LessonBook(self.store, redact=_redact_line)
         # Roster cache: built at first use, kept for 60s, rebuilt in background
         self._roster: ModelRoster | None = None
@@ -1359,7 +1360,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         job_ids = [row["id"] for row in rows]
         marks = ", ".join("?" for _ in job_ids)
         attempts = self.store.fetchall(
-            "SELECT id, job_id, route_id, attempt_number, session_id, started_at, cost_microusd, tokens_in, tokens_out, tokens_reasoning,"
+            "SELECT id, job_id, route_id, attempt_number, session_id, started_at, ended_at, cost_microusd, tokens_in, tokens_out, tokens_reasoning,"
             " tokens_cache_read, tokens_cache_write, estimated_cost_microusd, estimated_cost_source, estimated_rate_kind"
             f" FROM attempts WHERE job_id IN ({marks}) ORDER BY job_id, attempt_number",
             job_ids,
@@ -1436,21 +1437,32 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         return enriched[0]
 
     def backfill_attempt_tokens(self, limit: int = 25) -> dict[str, int]:
-        """Backfill token counts and commercial cost for recent attempts missing them."""
-        rows = self.store.fetchall(
-            "SELECT a.id, a.job_id, a.session_id, a.route_id, j.worktree, j.harness, r.native_id"
+        """Give the last run of each session the totals its harness has now.
+
+        A run is counted the moment it ends, and what the harness adds after that, or a count
+        that failed, was lost. A run that ended over an hour ago is asked once per start of the
+        service, so runs without an answer never keep the older ones from their turn.
+        """
+        waiting = self.store.fetchall(
+            "SELECT a.id, a.job_id, a.session_id, a.route_id, a.started_at, a.ended_at, j.worktree, j.harness, r.native_id,"
+            " a.tokens_in, a.tokens_out, a.tokens_reasoning, a.tokens_cache_read, a.tokens_cache_write"
             " FROM attempts a"
             " JOIN jobs j ON j.id=a.job_id"
             " LEFT JOIN routes r ON r.id=a.route_id"
-            " WHERE a.session_id IS NOT NULL AND a.tokens_in IS NULL"
-            " ORDER BY a.started_at DESC LIMIT ?",
-            (max(1, int(limit)),),
+            " WHERE a.session_id IS NOT NULL AND (a.ended_at IS NOT NULL OR a.result_class IS NOT NULL)"
+            " AND NOT EXISTS (SELECT 1 FROM attempts b WHERE b.session_id=a.session_id"
+            " AND (b.ended_at>a.ended_at OR (b.ended_at=a.ended_at AND b.id>a.id)))"
+            " ORDER BY a.ended_at DESC"
         )
+        settled = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+        rows = [row for row in waiting if row["id"] not in self._tokens_checked][: max(1, int(limit))]
         routes = self._route_rows_for_pricing()
         updated = 0
         scanned = 0
         for row in rows:
             scanned += 1
+            if str(row["ended_at"] or row["started_at"]) < settled:
+                self._tokens_checked.add(row["id"])
             session_id = str(row.get("session_id") or "")
             if not session_id:
                 continue
@@ -1461,7 +1473,9 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             try:
                 detail = harness.session_detail(session_id, cwd=str(row.get("worktree") or ""))
                 tokens = extract_session_tokens(detail)
-                if not tokens:
+                if not tokens or tokens["total"] <= sum(
+                    int(row.get(f"tokens_{kind}") or 0) for kind in ("in", "out", "reasoning", "cache_read", "cache_write")
+                ):
                     continue
                 native_id = str(row.get("native_id") or "")
                 pricing = self._pricing_for_native(native_id, routes) if native_id else {"rate_kind": "unpriced", "representative": None}
@@ -1482,7 +1496,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 self.store.execute(
                     "UPDATE attempts SET tokens_in=?, tokens_out=?, tokens_reasoning=?, tokens_cache_read=?,"
                     " tokens_cache_write=?, estimated_cost_microusd=?, estimated_cost_source=?, estimated_rate_kind=?"
-                    " WHERE id=? AND tokens_in IS NULL",
+                    " WHERE id=?",
                     (
                         int(tokens.get("input") or 0),
                         int(tokens.get("output") or 0),
@@ -1620,6 +1634,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 a.attempt_number,
                 a.session_id,
                 a.started_at,
+                a.ended_at,
                 a.cost_microusd,
                 a.tokens_in,
                 a.tokens_out,
@@ -1777,7 +1792,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             agg["paid_microusd"] += cost.get("actual_cost_microusd") or 0
             if cost.get("would_have_cost_microusd") is not None:
                 agg["would_have_cost_microusd"] += int(cost["would_have_cost_microusd"])
-            else:
+            elif (cost.get("tokens") or {}).get("total"):
                 agg["attempts_without_price"] += 1
             tokens = cost.get("tokens")
             if tokens:
@@ -1865,9 +1880,11 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         attempts_with_tokens = sum(1 for a in attempts if any(
             a.get(k) is not None for k in ("tokens_in", "tokens_out", "tokens_reasoning", "tokens_cache_read", "tokens_cache_write")
         ))
-        attempts_priced = sum(
-            1 for a in attempts if cost_by_attempt_id[str(a["id"])].get("would_have_cost_microusd") is not None
-        )
+        # A run that used nothing needs no price.
+        without_price = [
+            c for c in (cost_by_attempt_id[str(a["id"])] for a in attempts)
+            if c.get("would_have_cost_microusd") is None and (c.get("tokens") or {}).get("total")
+        ]
 
         # Earliest date with tokens
         first_token_date = None
@@ -1884,7 +1901,8 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         coverage = {
             "recorded_since": first_token_date,
             "attempts_without_tokens": total_attempts - attempts_with_tokens,
-            "attempts_without_price": total_attempts - attempts_priced,
+            "attempts_without_price": len(without_price),
+            "tokens_without_price": sum(int(c["tokens"]["total"]) for c in without_price),
         }
 
         # Overall totals
@@ -1970,6 +1988,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             "recorded_since": None,
             "attempts_without_tokens": 0,
             "attempts_without_price": 0,
+            "tokens_without_price": 0,
         }
 
     def model_detail(self, model_query: str) -> dict[str, Any] | None:
