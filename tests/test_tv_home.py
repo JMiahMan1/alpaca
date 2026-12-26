@@ -69,7 +69,7 @@ def test_tv_home_no_rooms(page, arcade_server):
 
 def test_tv_home_offers_the_games_and_opens_a_table_for_one(page, arcade_server, monkeypatch):
     """With no game on: a card per TV game; picking one shows the code that joins that very game."""
-    from arcade import family
+    from arcade import family, party
 
     monkeypatch.setattr(arcade_app, "_game_card", lambda _slug: {"tagline": "", "art": None})
     monkeypatch.setattr(family, "state_of", lambda _slug: "published")
@@ -81,7 +81,7 @@ def test_tv_home_offers_the_games_and_opens_a_table_for_one(page, arcade_server,
     page.keyboard.press("Enter")
     page.wait_for_selector("#table:not([hidden]) #table-qr")
     code = page.inner_text("#table-code").replace(" ", "")
-    assert len(code) == 4
+    assert code[:4] in party.ROOM_WORDS and len(code) == 6
     assert code in page.get_attribute("#table-qr", "src")
 
 

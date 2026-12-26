@@ -181,28 +181,18 @@ REVEAL_SECONDS = 8
 REVEAL_PER_ANSWER_SECONDS = 3.5
 TOTAL_ROUNDS = 7
 
-# Memorable 4-letter Biblical room codes for easy TV-to-phone entry.
+# Friendly words for the room codes; :func:`presence.pick_code` puts two digits behind them (NOAH47).
 ROOM_WORDS = (
-    "NOAH",
-    "ZION",
-    "DOVE",
-    "LION",
-    "HARP",
-    "LAMP",
-    "SALT",
-    "STAR",
-    "VINE",
-    "ROCK",
-    "GOLD",
-    "EDEN",
-    "ARK7",
-    "CANA",
-    "RUTH",
-    "AMEN",
-    "HOPE",
-    "KING",
-    "LAMB",
-    "WAVE",
+    "NOAH", "ZION", "DOVE", "LION", "HARP", "LAMP", "SALT", "STAR", "VINE", "ROCK", "GOLD", "EDEN",
+    "CANA", "RUTH", "AMEN", "HOPE", "KING", "LAMB", "WAVE", "ABEL", "ADAM", "AMOS", "BARN", "BELL",
+    "BOAT", "BOAZ", "BOOK", "BOWL", "CAMP", "CAVE", "CITY", "COAT", "CORN", "CROP", "DAWN", "DEER",
+    "DOOR", "DUNE", "ESAU", "EZRA", "FARM", "FIGS", "FIRE", "FISH", "FLAX", "FOLD", "GATE", "GIFT",
+    "GOAT", "HAND", "HILL", "HOME", "HORN", "IRIS", "JOEL", "JOHN", "JUDE", "JUNE", "KIND", "LAKE",
+    "LAND", "LEAF", "LEAH", "LILY", "LOAF", "LOVE", "LUKE", "LUTE", "LYRE", "MARK", "MARY", "MILK",
+    "MINT", "MOON", "MULE", "NAIN", "NEST", "OAKS", "OATS", "PALM", "PATH", "PAUL", "PEAR", "PINE",
+    "PLOW", "POND", "PRAY", "RAIN", "REED", "REST", "RING", "ROAD", "ROBE", "ROSE", "SAIL", "SAND",
+    "SEAL", "SEED", "SHIP", "SILK", "SING", "SNOW", "SONG", "SOWN", "STEM", "TENT", "TREE", "TUNE",
+    "WELL", "WIND", "WINE", "WING", "WOOL", "WORD", "YOKE",
 )
 
 AI_COMPANIONS = (
