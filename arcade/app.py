@@ -25,6 +25,7 @@ import fcntl
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import shlex
@@ -2228,7 +2229,7 @@ def _family_og(meta: dict, name: str, room_code: str = "") -> dict | None:
     """
     base = _public_games_base_url()
     if not base:
-        log.warning("OG tags omitted: ARCADE_PUBLIC_URL is not configured")
+        logging.getLogger(__name__).warning("OG tags omitted: ARCADE_PUBLIC_URL is not configured")
         return None
     title = str(meta.get("title") or name)
     tagline = str(meta.get("tagline") or meta.get("description") or "A family game on Alpaca Arcade.")
