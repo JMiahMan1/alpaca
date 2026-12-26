@@ -2466,6 +2466,18 @@ def audio_music_jobs_api(job_id: str = ""):
         return jsonify({"error": f"audio-server unreachable: {exc}"}), 503
 
 
+@app.route("/api/audio/music/mix", methods=["POST"])
+def audio_music_mix_api():
+    """Several sound files become one (audio_edit.py): cut, move, fade, level, tempo, key, room."""
+    try:
+        with httpx.Client(timeout=900.0) as client:
+            resp = client.post(f"{AUDIO_SERVER_URL}/api/music/mix", content=request.get_data(),
+                               headers={"Content-Type": "application/json"})
+        return jsonify(resp.json()), resp.status_code
+    except (httpx.HTTPError, ValueError) as exc:
+        return jsonify({"error": f"audio-server unreachable: {exc}"}), 503
+
+
 @app.route("/api/audio/unload", methods=["POST"])
 def audio_unload_api():
     """Ask the audio-server to drop loaded models and free VRAM."""

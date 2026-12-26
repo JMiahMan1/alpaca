@@ -78,6 +78,14 @@ This document covers Podcast Studio, Piper voices, OpenVoice cloning, speaker id
 - **Request:** `lyrics` left out is instrumental, `"auto"` lets the engine write the words, anything else is sung as given
   (`[Verse]`, `[Chorus]` lines mark the parts). Also `language`, `bpm`, `key`, `seed`. The engine writes at least 10 s;
   a shorter clip is the start of one with a fade.
+- **Changing a song that exists** (`change` and `source_b64` in `POST /api/audio/music/jobs`): `style` (the same song in the
+  style of `prompt`, `closeness` 0..1), `section` (`from_s`..`to_s` new, `lyrics` for the whole song), `longer` (`seconds`,
+  `at: "start"` for in front), `add` (one more `track` to go with it), `separate` (only that `track`), `accompany` (a band
+  around one voice). The last three need the full sound model, `acestep-v15-xl-base-Q6_K` in the same folder; the server
+  names the model for every request, because the engine alone would take the first file it finds.
+- **Mixing desk** (`POST /api/audio/music/mix`, `audio_edit.py`): `tracks` with `audio_b64` and any of `start_s`, `from_s`,
+  `to_s`, `gain_db`, `pan`, `fade_in_s`, `fade_out_s`, `tempo`, `semitones`, `bass_db`, `treble_db`, `room`; `format` wav, flac
+  or mp3; `lufs` (default -14, `false` leaves the level alone). ffmpeg on the processor, it never waits for a card.
 - **MusicGen stays** for when the song engine is away or `SONG_ENGINE_URL` is empty. It cannot sing, so a song with words
   is then refused with the reason instead of coming back without a voice.
 
