@@ -73,6 +73,16 @@ MODEL_AWAY = re.compile(r"not found for account", re.IGNORECASE)
 MODEL_AWAY_COOLDOWN_S = MAX_COOLDOWN_S
 
 
+# "Quota exceeded ... model: gemini-3.8-flash", "limit exceeded for model gemini-3.8-flash (limit: 20 ...)"
+NAMED_MODEL = re.compile(r"\bmodel(?:\s*[:=]\s*|\s+)[\"'`]?((?:[\w~.-]+/)*[\w.:-]*\d[\w.:-]*)", re.IGNORECASE)
+
+
+def named_model(detail: str) -> str:
+    """The model a refusal is about, without its maker, or "" when it names none."""
+    found = NAMED_MODEL.search(detail or "")
+    return found.group(1).rstrip(".:-").rsplit("/", 1)[-1].lower() if found else ""
+
+
 def cooldown_seconds(error_class: str, detail: str = "", now: float | None = None) -> float:
     """How long a route stays out after ``error_class``, or 0 for no cooldown.
 
@@ -523,7 +533,7 @@ class Router:
                         }
                     )
                     # Record failure for cooldown tracking.
-                    entry.record_failure(classification, self.clock())
+                    entry.record_failure(classification, self.clock(), outcome.terminal.detail or "")
                     # Persist failure to database for cross-job cooldown tracking
                     if self.store is not None:
                         from curator.store import record_route_failure
@@ -539,6 +549,7 @@ class Router:
                             account_id,
                             classification,
                             self.clock(),
+                            detail=outcome.terminal.detail or "",
                         )
                     route_changes += 1
                     if route_changes >= self.max_route_changes_per_job:

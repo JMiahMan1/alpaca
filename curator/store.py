@@ -2540,17 +2540,21 @@ def record_route_failure(
     error_class: str,
     now_epoch: float | None = None,
     detail: str = "",
-) -> None:
+) -> str | None:
     """Record a route failure and update cooldown.
 
     Failure classes in curator.router.ROUTE_COOLDOWN_STATES set cooldown_until
     to now + router.cooldown_seconds (the provider's own reset time when
     ``detail`` states one). Other failure classes (for example caller_error)
     do not start a cooldown and must not erase an existing one either.
+
+    Some names stand for another model (``gemini-flash-latest``), and the
+    refusal then names the real one. That one rests too, on the same service
+    only, and its route id is returned.
     """
     import time as _time
 
-    from curator.router import ROUTE_COOLDOWN_STATES, cooldown_seconds
+    from curator.router import ROUTE_COOLDOWN_STATES, THROTTLE_STATES, cooldown_seconds, named_model
 
     now = now_epoch if now_epoch is not None else _time.time()
     now_iso = epoch_to_iso(now)
@@ -2587,6 +2591,22 @@ def record_route_failure(
             (new_id("rh"), route_id, model_id, provider_id, account_id,
              1, 0, error_class, now_iso, cooldown_until, now_iso, now_iso),
         )
+
+    name = named_model(detail) if error_class in THROTTLE_STATES else ""
+    asked = store.fetchone("SELECT native_id FROM routes WHERE id=?", (route_id,)) if name else None
+    if not asked or "/" not in asked["native_id"]:
+        return None
+    real = store.fetchone(
+        "SELECT id FROM routes WHERE lower(native_id)=? AND provider_id=? AND id<>?",
+        (f"{asked['native_id'].rsplit('/', 1)[0]}/{name}".lower(), provider_id, route_id),
+    )
+    if not real:
+        return None
+    set_route_cooldown(
+        store, real["id"], now + cooldown_seconds(error_class, detail, now),
+        now_epoch=now, error_class=error_class, detail=detail,
+    )
+    return str(real["id"])
 
 
 def record_route_success(
