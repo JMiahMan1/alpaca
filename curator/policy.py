@@ -233,7 +233,7 @@ PAID_DISPOSITIONS = (
 # Paid-approval kinds that bind to a job, route, cost ceiling, and expiry.
 #: A model that worked on this many different jobs in the window and finished
 #: none gets no more substantive work until those tries have aged out.
-HOPELESS_MIN_JOBS = 4
+HOPELESS_MIN_JOBS = 3
 HOPELESS_WINDOW_DAYS = 7
 #: The same rest for a model whose work was reviewed this often and never passed once.
 HOPELESS_MIN_REVIEWS = 8
