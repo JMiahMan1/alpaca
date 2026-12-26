@@ -2084,6 +2084,11 @@ def api_jubilee_react(code):
 # --- Multiplayer Party Room API ("Parable Party") + TV Cast View ---
 
 
+def _configured_public_url() -> str:
+    """Configured public arcade address (ARCADE_PUBLIC_URL), or empty string."""
+    return (os.getenv("ARCADE_PUBLIC_URL") or "").strip().rstrip("/")
+
+
 def _public_base_url() -> str:
     """The arcade's address as the caller reached it (honouring a TLS proxy).
 
@@ -2091,7 +2096,7 @@ def _public_base_url() -> str:
     LAN can open; ``ARCADE_PUBLIC_URL`` overrides it when the arcade sits behind
     a name the request does not carry.
     """
-    configured = (os.getenv("ARCADE_PUBLIC_URL") or "").strip().rstrip("/")
+    configured = _configured_public_url()
     if configured:
         return configured
     proto = (request.headers.get("X-Forwarded-Proto", "") or "").split(",")[0].strip().lower()
@@ -2099,14 +2104,15 @@ def _public_base_url() -> str:
     scheme = proto if proto in ("http", "https") else request.scheme
     return f"{scheme}://{host}".rstrip("/")
 
+
 def _public_games_base_url() -> str:
     """Configured public games address for share metadata.
 
-    Uses only ARCADE_PUBLIC_URL (the same configured public address the TV QR
-    code uses). Never falls back to request headers, so a crafted Host cannot
-    leak into share metadata. Returns empty string when not configured.
+    Uses only the configured public address (same source as ARCADE_PUBLIC_URL).
+    Never falls back to request headers, so a crafted Host cannot leak into
+    share metadata. Returns empty string when not configured.
     """
-    return (os.getenv("ARCADE_PUBLIC_URL") or "").strip().rstrip("/")
+    return _configured_public_url()
 
 
 _OG_IMAGE_CACHE: dict[str, bytes] = {}
