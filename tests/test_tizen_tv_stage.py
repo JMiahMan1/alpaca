@@ -361,3 +361,161 @@ def test_tizen_index_back_and_build_paths(tmp_path):
     assert run2.returncode == 0, run2.stdout + "\n" + run2.stderr
     assert "Server address from build-time argument" in run2.stdout
     assert (dest / "family-games.wgt").read_bytes() != (dest2 / "family-games.wgt").read_bytes()
+
+
+def _extract_index_html(package: Path) -> str:
+    """Read index.html from a built .wgt (ZIP) or .ipk (ar of gzip tar)."""
+    if package.suffix == ".wgt":
+        with zipfile.ZipFile(package) as zf:
+            return zf.read("index.html").decode("utf-8")
+    data_tar = None
+    pos = 8  # skip the ar magic
+    while pos + 60 <= len(package.read_bytes()):
+        raw = package.read_bytes()
+        name = raw[pos:pos + 16].decode("ascii").strip()
+        size = int(raw[pos + 48:pos + 58].decode("ascii").strip())
+        body = raw[pos + 60:pos + 60 + size]
+        if name.startswith("data.tar.gz"):
+            data_tar = body
+            break
+        pos += 60 + size + (size % 2)
+    assert data_tar is not None
+    import tarfile
+    with tarfile.open(fileobj=io.BytesIO(data_tar), mode="r:gz") as tf:
+        member = next(m for m in tf.getmembers() if m.name.endswith("/index.html"))
+        return tf.extractfile(member).read().decode("utf-8")
+
+
+def _index_script(index_html: str) -> str:
+    import re
+    m = re.search(r"<script\b[^>]*>(.*?)</script>", index_html, re.S)
+    assert m is not None, "no script block in built index.html"
+    return m.group(1)
+
+
+def _run_index_message_handler(tmp_path: Path, script_src: str, server_addr: str,
+                               with_tizen: bool) -> dict:
+    """Run the built index.html script in a DOM-less node harness and drive its
+    message listener with synthetic postMessage events, returning exit/close
+    counts for 'back', 'exit' and a wrong-origin 'back'."""
+    f = tmp_path / "index_harness.js"
+    f.write_text(
+        r"""
+const fs = require('fs');
+const vm = require('vm');
+const scriptSrc = fs.readFileSync(process.argv[2], 'utf8');
+const serverOrigin = process.argv[3];
+const withTizen = process.argv[4] === '1';
+const result = { backExit: 0, backClose: 0, exitExit: 0, exitClose: 0,
+                 wrongOriginBackExit: 0, wrongOriginBackClose: 0 };
+let exitCount = 0, closeCount = 0;
+const listeners = {};
+function fakeEl() {
+  return {
+    hidden: false, src: '', focus() {}, textContent: '', classList: {},
+    addEventListener() {}, removeEventListener() {}, parentNode: null,
+    style: {}, setAttribute() {}
+  };
+}
+const document = {
+  hidden: false,
+  getElementById: () => fakeEl(),
+  querySelector: () => fakeEl(),
+  addEventListener: (n, f) => { (listeners[n] = listeners[n] || []).push(f); },
+  createElement: () => fakeEl(),
+  body: { appendChild() {}, getElementsByTagName: () => ({ length: 0 }) },
+  documentElement: { className: '', style: {} }
+};
+const frame = fakeEl();
+frame.addEventListener = () => {};
+const window = {
+  innerWidth: 1920, innerHeight: 1080,
+  document, frame,
+  addEventListener: (n, f) => { (listeners[n] = listeners[n] || []).push(f); },
+  removeEventListener() {}, postMessage() {},
+  location: { search: '' }, navigator: { userAgent: 'Tizen' },
+  performance: { now: () => 0 },
+  setTimeout: (fn) => { fn(); return 1; },
+  clearTimeout() {}, close() { closeCount++; }, origin: serverOrigin,
+  top: { postMessage() {} }
+};
+if (withTizen) {
+  window.tizen = {
+    application: { getCurrentApplication: () => ({ exit: () => { exitCount++; } }) }
+  };
+}
+window.window = window;
+global.window = window;
+global.document = document;
+global.URL = URL;
+global.Image = function () { return { onload: null, onerror: null, src: '' }; };
+global.setTimeout = window.setTimeout;
+global.clearTimeout = window.clearTimeout;
+const sandbox = { window, document, URL, Image, setTimeout, clearTimeout,
+                  console, module, exports, process, Buffer, require };
+vm.runInNewContext(scriptSrc, sandbox, { filename: 'index.html' });
+const msgListeners = listeners['message'] || [];
+const onMessage = msgListeners[msgListeners.length - 1];
+function dispatch(origin, data) {
+  const e = { origin, data, preventDefault() {} };
+  msgListeners.forEach(fn => fn(e));
+}
+dispatch(serverOrigin, { familyGames: 'back' });
+result.backExit = exitCount; result.backClose = closeCount;
+exitCount = 0; closeCount = 0;
+dispatch(serverOrigin, { familyGames: 'exit' });
+result.exitExit = exitCount; result.exitClose = closeCount;
+exitCount = 0; closeCount = 0;
+dispatch('http://evil.example.invalid', { familyGames: 'back' });
+result.wrongOriginBackExit = exitCount; result.wrongOriginBackClose = closeCount;
+console.log(JSON.stringify(result));
+        """,
+        encoding="utf-8",
+    )
+    (tmp_path / "stage_src.js").write_text(script_src, encoding="utf-8")
+    out = subprocess.run([NODE, str(f), str(tmp_path / "stage_src.js"), server_addr,
+                          "1" if with_tizen else "0"],
+                         capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stdout + "\n" + out.stderr
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+@needs_node
+def test_tizen_webos_message_handler_back_not_exit(tmp_path):
+    """The built app shell must not close on {familyGames:'back'}: only
+    {familyGames:'exit'} closes the app, for both Tizen (tizen.exit) and
+    webOS (window.close). Messages from a foreign origin are ignored."""
+    import sys
+    scripts = ROOT / "scripts"
+
+    def build_and_extract(builder, server_addr):
+        dest = tmp_path / builder
+        run = subprocess.run(
+            [sys.executable, str(scripts / builder), server_addr, str(dest)],
+            capture_output=True, text=True, timeout=60,
+        )
+        assert run.returncode == 0, run.stdout + "\n" + run.stderr
+        package = dest / ("family-games.wgt" if builder.endswith("tizen_app.py")
+                          else "family-games.ipk")
+        assert package.exists(), package
+        return _extract_index_html(package)
+
+    tizen_index = build_and_extract("build_tizen_app.py", "http://10.0.0.5:5000")
+    webos_index = build_and_extract("build_webos_app.py", "http://10.0.0.5:5000")
+
+    for index_html, with_tizen in (
+        (tizen_index, True),
+        (webos_index, False),
+    ):
+        script_src = _index_script(index_html)
+        res = _run_index_message_handler(tmp_path, script_src,
+                                         "http://10.0.0.5:5000", with_tizen)
+        # 'back' while a game/target other than /tv-home is shown: never exits.
+        assert res["backExit"] == 0, res
+        assert res["backClose"] == 0, res
+        # 'exit' closes the app exactly once.
+        exit_key = "exitExit" if with_tizen else "exitClose"
+        assert res[exit_key] == 1, res
+        # A foreign origin is rejected: no exit/close on 'back'.
+        assert res["wrongOriginBackExit"] == 0, res
+        assert res["wrongOriginBackClose"] == 0, res
