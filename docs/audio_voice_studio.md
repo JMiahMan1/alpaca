@@ -83,6 +83,12 @@ This document covers Podcast Studio, Piper voices, OpenVoice cloning, speaker id
   `at: "start"` for in front), `add` (one more `track` to go with it), `separate` (only that `track`), `accompany` (a band
   around one voice). The last three need the full sound model, `acestep-v15-xl-base-Q6_K` in the same folder; the server
   names the model for every request, because the engine alone would take the first file it finds.
+- **Chords and sheet music of any song** (`change: "sheets"` in the same place, `music_sheets.py`): give the `lyrics` as they
+  are sung, a `title`, and `bpm` if it is known. The finished job has `files` (base64): `sheet.html` and `chords.html` to print,
+  `song.musicxml` for MuseScore and other programs, `song.mid`, `song.chordpro`; `meta.report` holds key, tempo, bars and
+  how well the notes fit the recording next to what chance would give. Everything is heard in the recording. The voice is
+  taken out on the cards, the rest is one to two minutes of processor. Harmonies and the picking of a guitar are not
+  written, and words can only be placed in English songs. Without `lyrics` the tune is written without words.
 - **Mixing desk** (`POST /api/audio/music/mix`, `audio_edit.py`): `tracks` with `audio_b64` and any of `start_s`, `from_s`,
   `to_s`, `gain_db`, `pan`, `fade_in_s`, `fade_out_s`, `tempo`, `semitones`, `bass_db`, `treble_db`, `room`; `format` wav, flac
   or mp3; `lufs` (default -14, `false` leaves the level alone). ffmpeg on the processor, it never waits for a card.

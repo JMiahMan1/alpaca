@@ -77,6 +77,43 @@ def test_both_cards_have_a_part_whatever_their_order():
     assert talk_voices.places([16]) == (0, 0)
 
 
+def test_a_line_leans_on_its_direction_without_leaving_the_person(tmp_path):
+    lines = [{"speaker": "Ann", "text": "One."}, {"speaker": "Ann", "text": "Two.", "follow": 2}, {"speaker": "Ann", "text": "Three.", "follow": 50}]
+    voices = PretendVoices()
+    talk_voices.speak(talk_voices.check({**ORDER, "lines": lines}), tmp_path, voices)
+    assert [named["follow"] for _, named in voices.said[2:]] == [talk_voices.LEAN, 2, talk_voices.FOLLOW]
+    assert all("follow" not in named for _, named in voices.said[:2]), "the person is made exactly as described"
+
+
+class PretendTable:
+    """As much of a table of the model as own_copies uses."""
+
+    def __init__(self, data, requires_grad=True):
+        self.data, self.requires_grad = data, requires_grad
+
+
+class PretendPart:
+    def __init__(self, **tables):
+        self.__dict__.update(tables)
+
+    def modules(self):
+        return [self]
+
+    def named_parameters(self, recurse):
+        return self.__dict__.items()
+
+    def parameters(self):
+        return self.__dict__.values()
+
+
+def test_a_part_that_leaves_for_the_other_card_leaves_the_shared_table_behind():
+    shared, own = PretendTable(type("Data", (), {"clone": lambda self: "a copy"})()), PretendTable(None)
+    staying, leaving = PretendPart(sound=shared), PretendPart(sound=shared, depth=own)
+    assert talk_voices.own_copies([leaving], [staying]) == 1
+    assert staying.sound is shared and leaving.sound is not shared and leaving.sound.data == "a copy"
+    assert leaving.depth is own
+
+
 @pytest.fixture
 def server(monkeypatch, tmp_path):
     from fastapi.testclient import TestClient

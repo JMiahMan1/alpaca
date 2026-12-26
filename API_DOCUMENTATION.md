@@ -785,6 +785,7 @@ waits its turn like a picture or a song. Jarvis' own voice may interrupt it; the
 
 A described voice is made once and stays the same person in all lines; `seed` on a speaker gives another
 person for the same description. `(laugh)`, `(sigh)`, `(clears throat)` and `(cough)` may stand in the text, `how`
-on a line directs that line. At most 200 lines of 900 characters.
+on a line directs that line and `follow` (1 to 4, 1.5 unless given) says how strongly: from about 2.5 on the voice
+drifts away from the person. Another `seed` on a line speaks it once more in another way. At most 200 lines of 900 characters.
 Answer: `{"lines": [{"audio_b64": "<WAV>"}], "details": {"engine", "cards", "took_s"}}`, 400 with the reason for a wrong order.
 Use your own or invented voices, or those of people who agreed. The weights are for non-commercial use.
