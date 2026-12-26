@@ -335,6 +335,7 @@ services:
       ALPACA_EXTRA_ENGINES: "${ALPACA_EXTRA_ENGINES:-}"
       SD_SERVER_URL: "http://localhost:8081"
       MUSIC_SERVER_URL: "http://localhost:8086"
+      AUDIO_SERVER_URL: "http://localhost:8082"
       # The picture model for callers that name none; empty lets the proxy choose.
       DEFAULT_IMAGE_MODEL: ${DEFAULT_IMAGE_MODEL:-}
       SD_CONTAINER_NAME: "sd-server"
@@ -828,6 +829,8 @@ services:
       - TTS_MODEL_ID=hexgrad/Kokoro-82M
       # Whole songs come from ACE-Step in music-server, asked for through the proxy, which clears
       # the cards first. MusicGen stays for when that server is not there.
+      # Demucs' models, kept with the others when the container is made anew.
+      - TORCH_HOME=/cache/huggingface/torch
       - SONG_ENGINE_URL=${SONG_ENGINE_URL-http://host.docker.internal:11434}
       - MUSIC_MODEL_ID=facebook/musicgen-small
       - HUGGING_FACE_TOKEN=${HUGGING_FACE_TOKEN:-}
@@ -842,6 +845,7 @@ services:
       # The program itself, so a change needs a restart and not a new image.
       - ./audio_server.py:/app/audio_server.py:ro
       - ./audio_loops.py:/app/audio_loops.py:ro
+      - ./music_parts.py:/app/music_parts.py:ro
       - ./music_song.py:/app/music_song.py:ro
       - ./tts_helper.py:/app/tts_helper.py:ro
       - ./tts_text.py:/app/tts_text.py:ro

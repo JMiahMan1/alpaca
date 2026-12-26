@@ -49,13 +49,16 @@ import json
 import logging
 import os
 import re
+import sys
+import tempfile
 import threading
 import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, Response
 
 import tts_helper
 import tts_text
@@ -1347,6 +1350,8 @@ def _ask_song_engine(req: dict):
         rate, channels = sound.getframerate(), sound.getnchannels()
         samples = np.frombuffer(sound.readframes(sound.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
     samples = samples.reshape(-1, channels)
+    if req.get("change") == "separate":
+        return samples, rate, details  # as loud as it is in the song, so the parts can be mixed again
     # The engine fills the scale to the top; between two samples a speaker or an MP3 would go over it.
     samples = samples * min(1.0, 0.84 / max(float(np.abs(samples).max(initial=0.0)), 1e-6))
     if req.get("task_type"):
@@ -1397,7 +1402,8 @@ async def _song_from_engine(job: dict) -> None:
 
     req = job["request"]
     started = time.perf_counter()
-    job["progress"] = {"done": 0, "total": 1, "section": "composing"}
+    apart = req.get("change") == "separate"
+    job["progress"] = {"done": 0, "total": 1, "section": "taking it apart" if apart else "composing"}
     try:
         samples, rate, details = await asyncio.to_thread(_song_as_long_as_asked, req)
     except _SongEngineAway as error:
@@ -1411,7 +1417,8 @@ async def _song_from_engine(job: dict) -> None:
 
         samples, info = await asyncio.to_thread(audio_loops.loop_to_bars, samples, rate)
         loop_meta = {"loop": True, **info.to_dict()}
-    samples = await asyncio.to_thread(music_song.evenly_loud, samples, rate)
+    if not apart:
+        samples = await asyncio.to_thread(music_song.evenly_loud, samples, rate)
     wav = await asyncio.to_thread(_wav_bytes, samples, rate, False)
     elapsed, duration = time.perf_counter() - started, len(samples) / rate
     job["progress"] = {"done": 1, "total": 1, "section": "done"}
@@ -1610,7 +1617,7 @@ def _parse_music_request(data: dict, song: bool) -> dict:
 
 
 #: How a song that exists may be changed -> what the engine calls it.
-SONG_CHANGES = {"style": "cover-nofsq", "section": "repaint", "longer": "repaint", "add": "lego", "separate": "extract",
+SONG_CHANGES = {"style": "cover-nofsq", "section": "repaint", "longer": "repaint", "add": "lego", "separate": "separate",
                 "accompany": "complete"}
 SONG_CHANGE_FIELDS = ("task_type", "track", "repainting_start", "repainting_end", "audio_cover_strength", "source_b64")
 SONG_TRACKS = ("vocals", "backing_vocals", "drums", "bass", "guitar", "keyboard", "percussion", "strings", "synth",
@@ -1624,7 +1631,8 @@ def _parse_song_change(data: dict) -> dict:
     ``section``    ``from_s``..``to_s`` new, with ``lyrics`` for the whole song
     ``longer``     ``seconds`` more at the end, or in front with ``at: "start"``
     ``add``        one more ``track`` (guitar, strings, backing_vocals...) to go with the song
-    ``separate``   only that ``track`` out of the song
+    ``separate``   only that ``track`` out of the song: vocals, drums, bass, guitar, keyboard, or
+                   instruments (everything but the voice)
     ``accompany``  a band (``track``) around a single voice or instrument
     """
     import audio_edit
@@ -1675,9 +1683,12 @@ def _parse_song_change(data: dict) -> dict:
         req.update(repainting_start=-seconds if front else length, repainting_end=0.0 if front else length + seconds)
         req["duration_s"] = length + seconds
     else:
+        import music_parts
+
         names = [part.strip().lower() for part in str(data.get("track") or "").split("|")]
-        if any(name not in SONG_TRACKS for name in names) or (change == "separate" and len(names) > 1):
-            raise ValueError(f"track must be one of {', '.join(SONG_TRACKS)}")
+        known = tuple(music_parts.PARTS) if change == "separate" else SONG_TRACKS
+        if any(name not in known for name in names) or (change == "separate" and len(names) > 1):
+            raise ValueError(f"track must be one of {', '.join(known)}")
         req["track"] = " | ".join(names)
     return req
 
@@ -1759,6 +1770,50 @@ async def api_music_job_cancel(job_id: str):
     job["status"] = "cancelled"
     job["finished_at"] = time.time()
     return _music_job_view(job)
+
+
+@app.post("/song")
+async def part_of_a_song(request: Request):
+    """{source_b64, track}: that part of the song as a WAV, details in X-Song, like the song engine answers.
+
+    Only the proxy asks here, after it has cleared both cards (its /v1/audio/music).
+    """
+    import music_parts
+
+    data = await request.json()
+    part = str(data.get("track") or "")
+    if part not in music_parts.PARTS:
+        raise HTTPException(status_code=400, detail=f"track must be one of {', '.join(music_parts.PARTS)}")
+    if _state.get("parting") is not None:
+        raise HTTPException(status_code=503, detail="another song is being taken apart")
+    with tempfile.TemporaryDirectory(prefix="parts-") as folder:
+        song, out = Path(folder) / "song", Path(folder) / "part.wav"
+        song.write_bytes(base64.b64decode(data["source_b64"]))
+        _state["parting"] = process = await asyncio.create_subprocess_exec(
+            sys.executable, music_parts.__file__, str(song), part, str(out),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            said, errors = await process.communicate()
+        finally:
+            _state["parting"] = None
+            if process.returncode is None:
+                process.kill()
+        if process.returncode:
+            lines = errors.decode(errors="replace").strip().splitlines()
+            logger.error("[audio] taking a song apart: %s", " | ".join(lines[-3:]))
+            raise HTTPException(status_code=503, detail=f"the song could not be taken apart: {lines[-1][:200] if lines else 'stopped'}")
+        wav = out.read_bytes()
+    details = said.decode().strip().splitlines()[-1]
+    return Response(wav, media_type="audio/wav", headers={"X-Song": base64.b64encode(details.encode()).decode()})
+
+
+@app.delete("/song")
+async def stop_taking_apart() -> dict:
+    process = _state.get("parting")
+    if process is not None:
+        process.kill()  # type: ignore[attr-defined]
+    return {"stopped": process is not None}
 
 
 @app.post("/api/music/mix")
