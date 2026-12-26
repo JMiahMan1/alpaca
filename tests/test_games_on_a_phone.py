@@ -181,10 +181,11 @@ def phone_page(client):
                 server.shutdown()
                 pytest.skip("no browser here")
 
-        def start(game: str, width: int, height: int, start: str = "[data-fk=go]"):
+        def start(game: str, width: int, height: int, start: str = "[data-fk=go]", room: str = ""):
             page = browser.new_context(viewport={"width": width, "height": height}, is_mobile=True, has_touch=True).new_page()
-            page.goto(f"http://127.0.0.1:{server.server_port}/game/family-{game}/index.html?embed=1")
-            page.tap(start)
+            page.goto(f"http://127.0.0.1:{server.server_port}/game/family-{game}/index.html?embed=1{room and '&room=' + room}")
+            if start:
+                page.tap(start)
             return page
 
         yield start
@@ -275,3 +276,26 @@ def test_an_invitation_to_checkers_fits_the_phone(phone_page, width: int, height
     for what in ("code", "copy", "ai", "tv", "cancel"):
         box = page.eval_on_selector(f'[data-ck="{what}"]', "n => { const b = n.getBoundingClientRect(); return [b.top, b.bottom, innerHeight]; }")
         assert box[0] >= 0 and box[1] <= box[2], (what, box)
+
+
+@pytest.mark.parametrize(("width", "height"), [(320, 568), (360, 740), (740, 360)])
+@pytest.mark.parametrize(("game", "rooms", "host", "name", "join", "own", "new"), [
+    ("jubilee", "/api/jubilee/rooms", {"name": "Annabelle", "token": "ark"}, "#jb-name", "#jb-join", "#jb-own", "#jb-create"),
+    ("good-word", "/api/party/rooms", {"name": "Annabelle"}, "#gw-name", "#gw-join", "#gw-own", "#gw-host"),
+])
+def test_who_scans_the_code_on_the_tv_gets_one_big_button_to_join(phone_page, client, game, rooms, host, name, join, own, new, width, height):
+    """"New game" used to be the big button and "Join" lay below the edge of a small phone."""
+    code = client.post(rooms, json=host).get_json()["room"]["code"]
+    page = phone_page(game, width, height, start="", room=code)
+    page.wait_for_selector(join, state="visible")
+    page.wait_for_timeout(600)
+    assert not page.is_visible(new), "one way in"
+    box = page.eval_on_selector(join, "n => { const b = n.getBoundingClientRect(); return [b.top, b.bottom, innerHeight, b.width / innerWidth]; }")
+    assert box[0] >= 0 and box[1] <= box[2] and box[3] > (0.4 if width > height else 0.7), box
+    page.tap(own)
+    assert page.is_visible(new) and not page.is_visible(own), "a game of their own is one tap away"
+    page.reload()
+    page.fill(name, "Ben")
+    page.tap(join)
+    page.wait_for_function("name => document.body.innerText.includes(name)", arg="Annabelle")
+    assert "Ben" in [p["name"] for p in client.get(f"{rooms}/{code}").get_json()["room"]["players"]]

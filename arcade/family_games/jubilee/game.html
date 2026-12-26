@@ -493,6 +493,11 @@
     .jb-qr { width: 128px; height: 128px; }
     .jb-roomcode { font-size: 38px; }
   }
+  /* Arrived by a scanned code or an invitation. */
+  #jb-own, .invited #jb-create-block, .invited .jb-or, .invited #jb-code-in { display: none; }
+  .invited #jb-own { display: block; width: 100%; margin-top: 12px; }
+  .invited #jb-join-block { margin-top: 18px; }
+  .invited #jb-join { flex: 1 1 auto !important; min-height: 60px; font-size: 20px; }
   @media (max-width: 359px) {
     .jb-rulesets.seg .jb-ruleset b { font-size: 12.5px; }
     .jb-rulesets.seg { gap: 5px; }
@@ -508,6 +513,7 @@
     #jb-lobby-main > * { grid-column: 1; }
     #jb-lobby-main > #jb-create-block { grid-column: 2; grid-row: 1 / span 12; margin-top: 0; }
     #jb-lobby-main .jb-tag { display: none; }
+    #jb-lobby-main.invited { grid-template-columns: minmax(0, 420px); justify-content: center; }
     .jb-biglogo { font-size: 30px; }
     #jb-lobby-wait { display: grid; grid-template-columns: auto 1fr; column-gap: 22px; align-items: center; text-align: center; }
     #jb-lobby-wait > * { grid-column: 2; }
@@ -594,6 +600,7 @@
           <input class="jb-field" id="jb-code-in" maxlength="8" placeholder="CODE" style="text-transform:uppercase;letter-spacing:.25em;text-align:center;font-size:22px;min-width:0" autocomplete="off" autocapitalize="characters" enterkeyhint="go">
           <button class="jb-btn teal" id="jb-join" style="flex:0 0 auto;width:auto;padding:0 22px">Join</button>
         </div>
+        <button class="jb-btn ghost" id="jb-own">Start my own game instead</button>
       </div>
       <div class="jb-err" id="jb-lobby-err" role="alert"></div>
     </div>
@@ -1395,6 +1402,11 @@ $('jb-exit').innerHTML = ui('close');
     });
   }
 
+  tap($('jb-own'), function () {
+    $('jb-lobby-main').classList.remove('invited');
+    $('jb-join').textContent = 'Join';
+    $('jb-lobby-err').textContent = '';
+  });
   tap($('jb-join'), async function () {
     var name = nameInput.value.trim();
     if (!name) { $('jb-lobby-err').textContent = 'What should we call you?'; nameInput.focus(); return; }
@@ -3319,7 +3331,9 @@ $('jb-exit').innerHTML = ui('close');
     showLobbyMain();
     $('jb-code-in').value = launchRoom;
     $('jb-lobby-err').textContent = '';
-    var jl = document.querySelector('.jb-or'); if (jl) jl.textContent = '- JOIN ROOM ' + launchRoom + ' -';
+    // They came to join: that is the one big button, a game of their own is one tap away.
+    $('jb-lobby-main').classList.add('invited');
+    $('jb-join').textContent = 'Join the game';
     window.setTimeout(function () { try { nameInput.focus(); } catch (e) {} }, 300);
   } else if (launchRoom) {
     var stored = store.get('pid:' + launchRoom);
