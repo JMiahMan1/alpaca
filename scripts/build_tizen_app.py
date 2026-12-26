@@ -199,7 +199,15 @@ def main():
       // Back on the page's first screen: the page itself cannot close the app.
       window.addEventListener("message", function (event) {
         if (event.origin !== new URL(SERVER).origin || !event.data) return;
-        if (event.data.familyGames === "back" || event.data.familyGames === "exit") exitApp();
+        if (event.data.familyGames === "exit") { exitApp(); return; }
+        if (event.data.familyGames === "back") {
+          // Return to the TV home page instead of closing the app; only
+          // familyGames:exit closes it.
+          target = HOME;
+          opened = false;
+          probeServer();
+          return;
+        }
         if (event.data.familyGames === "playing") playedAt = Date.now();
       });
 
