@@ -36,8 +36,9 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         if self.headers["Content-Type"].startswith("multipart/"):
-            assert body.count(b"the old song") == 2 and b'name="audio"' in body and b'name="ref_audio"' in body
             song = json.loads(body.split(b"\\r\\n\\r\\n", 1)[1].split(b"\\r\\n--", 1)[0])
+            alike = song["task_type"] not in ("lego", "extract", "complete")
+            assert body.count(b"the old song") == 1 + alike and b'name="audio"' in body and (b'name="ref_audio"' in body) == alike
             song["audio_codes"] = "1,2,3"
         else:
             song = json.loads(body)

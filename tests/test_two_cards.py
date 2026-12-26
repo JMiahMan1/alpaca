@@ -301,7 +301,7 @@ class _MusicServer:
         assert self.done == ["language models", "picture model"], "the cards are cleared before the song"
         assert proxy.active_sd_requests == 1, "language models wait while the song is made"
         assert proxy.cards_busy_with() == "song"
-        self.sent = json.loads(request.content)
+        self.sent, self.host = json.loads(request.content), request.url.host
         return httpx.Response(200, content=b"RIFFsong", headers={"X-Song": "e30=", "Content-Type": "audio/wav"})
 
 
@@ -326,10 +326,19 @@ def music(monkeypatch):
     return server
 
 
-async def _ask_for_a_song():
+async def _ask_for_a_song(**order):
     transport = httpx.ASGITransport(app=proxy.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://proxy") as client:
-        return await client.post("/v1/audio/music", json={"caption": "calm piano"})
+        return await client.post("/v1/audio/music", json={"caption": "calm piano", **order})
+
+
+@pytest.mark.asyncio
+async def test_a_song_is_taken_apart_by_the_audio_server_with_both_cards_free(music, monkeypatch):
+    monkeypatch.setenv("AUDIO_SERVER_URL", "http://audio")
+    for order, host in (({"task_type": "separate"}, "audio"), ({"task_type": "lego"}, "music"), ({}, "music")):
+        music.done.clear()
+        assert (await _ask_for_a_song(**order)).status_code == 200
+        assert music.host == host
 
 
 @pytest.mark.asyncio

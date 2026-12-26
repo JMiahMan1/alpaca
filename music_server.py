@@ -114,12 +114,16 @@ def read_source(data: dict[str, Any], song: dict[str, Any]) -> bytes | None:
 
 
 def with_file(song: dict[str, Any], source: bytes) -> tuple[bytes, str]:
-    """The request and the song as one form. The song is also what the new sound is to resemble."""
+    """The request and the song as one form.
+
+    For a new style or section the song is also what the new sound is to resemble. A new
+    instrument or band is not to sound like the song it joins.
+    """
     edge = uuid.uuid4().hex
     body = b""
+    files = ("audio", "ref_audio") if CHANGES.get(song.get("task_type", "")) == "turbo" else ("audio",)
     for name, kind, content in (("request", "application/json", json.dumps(song).encode()),
-                                ("audio", "application/octet-stream", source),
-                                ("ref_audio", "application/octet-stream", source)):
+                                *((name, "application/octet-stream", source) for name in files)):
         body += (f'--{edge}\r\nContent-Disposition: form-data; name="{name}"; filename="{name}"\r\n'
                  f"Content-Type: {kind}\r\n\r\n").encode() + content + b"\r\n"
     return body + f"--{edge}--\r\n".encode(), f"multipart/form-data; boundary={edge}"

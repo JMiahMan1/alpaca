@@ -3,6 +3,7 @@ import asyncio
 import sys
 import types
 from pathlib import Path
+from typing import ClassVar
 from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
@@ -293,14 +294,15 @@ def test_the_changes_of_a_song_reach_the_engine_in_its_words(desk):
     front = desk(change="longer", seconds=5, at="start")
     assert (front["repainting_start"], front["repainting_end"]) == (-5, 0)
     assert desk(change="add", track="Strings")["track"] == "strings"
-    assert desk(change="separate", track="vocals", prompt="")["task_type"] == "extract"
+    assert desk(change="separate", track="Instruments", prompt="")["track"] == "instruments"
 
 
 @pytest.mark.parametrize("wrong,why", [
     ({"change": "eat"}, "change must"), ({"change": "style", "prompt": ""}, "prompt is required"),
     ({"change": "section"}, "from_s is required"), ({"change": "section", "from_s": 5, "to_s": 90}, "within the song"),
     ({"change": "longer", "seconds": 500}, "seconds must"), ({"change": "add", "track": "spoons"}, "track must"),
-    ({"change": "separate", "track": "vocals|drums"}, "track must"), ({"change": "style", "closeness": 3}, "closeness"),
+    ({"change": "separate", "track": "vocals|drums"}, "track must"),
+    ({"change": "separate", "track": "strings"}, "track must be one of vocals"), ({"change": "style", "closeness": 3}, "closeness"),
 ])
 def test_a_wrong_change_is_refused_before_it_waits(desk, wrong, why):
     with pytest.raises(ValueError, match=why):
@@ -327,6 +329,80 @@ def test_a_change_is_asked_of_the_engine_without_a_length_and_is_kept_whole(desk
     import urllib.request
 
     monkeypatch.setattr(urllib.request, "urlopen", lambda call, timeout: asked.append(_json.loads(call.data)) or Answer())
-    samples, rate, _details = audio._song_as_long_as_asked(desk(change="separate", track="vocals"))
-    assert len(asked) == 1 and "duration" not in asked[0] and asked[0]["task_type"] == "extract"
+    samples, rate, _details = audio._song_as_long_as_asked(desk(change="add", track="strings"))
+    assert len(asked) == 1 and "duration" not in asked[0] and asked[0]["task_type"] == "lego"
     assert asked[0]["source_b64"] and len(samples) == 3 * rate, "a quiet or short result of a change is not composed again"
+
+
+@pytest.mark.parametrize("loud", [0.02, 0.97])
+def test_a_part_of_a_song_stays_as_loud_as_it_is_in_the_song(desk, monkeypatch, loud):
+    import asyncio
+    import base64
+    import io
+    import urllib.request
+    import wave
+
+    class Answer(io.BytesIO):
+        headers: ClassVar[dict] = {"X-Song": base64.b64encode(b'{"engine": "demucs", "cards": ["one", "two"]}').decode()}
+
+    sound = np.full(SR * 3, loud, dtype=np.float32)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda call, timeout: Answer(audio._wav_bytes(sound, SR, False)))
+    job = {"request": desk(change="separate", track="vocals", prompt="")}
+    asyncio.run(audio._run_music_job(job))
+    assert job["meta"]["engine"] == "demucs" and job["meta"]["device"] == "one + two"
+    with wave.open(io.BytesIO(base64.b64decode(job["audio_b64"])), "rb") as part:
+        got = np.frombuffer(part.readframes(part.getnframes()), dtype="<i2")
+    assert np.abs(got).max() / 32767 == pytest.approx(loud, abs=0.002)
+
+
+@pytest.fixture
+def scissors(monkeypatch, tmp_path):
+    """The audio server's door for the proxy, with a stand-in for the program that takes songs apart."""
+    import music_parts
+
+    def program(text):
+        (tmp_path / "parts.py").write_text("import sys, time\n" + text)
+        monkeypatch.setattr(music_parts, "__file__", str(tmp_path / "parts.py"))
+        return TestClient(audio.app)
+
+    return program
+
+
+def _part(client, track="vocals"):
+    import base64
+
+    return client.post("/song", json={"source_b64": base64.b64encode(b"a song").decode(), "track": track})
+
+
+def test_the_proxy_gets_a_part_in_the_words_of_the_song_engine(scissors):
+    import base64
+    import json as _json
+
+    answer = _part(scissors("open(sys.argv[3], 'wb').write(open(sys.argv[1], 'rb').read() + sys.argv[2].encode())\nprint('{\"cards\": [1]}')"))
+    assert (answer.status_code, answer.content) == (200, b"a songvocals")
+    assert _json.loads(base64.b64decode(answer.headers["X-Song"])) == {"cards": [1]}
+    assert _part(scissors(""), "spoons").status_code == 400
+
+
+def test_a_failed_part_says_why_and_the_next_one_works(scissors):
+    client = scissors("sys.exit('no such song')")
+    for _ in range(2):
+        answer = _part(client)
+        assert answer.status_code == 503 and "no such song" in answer.json()["detail"]
+
+
+def test_taking_apart_can_be_stopped(scissors):
+    import threading
+    import time
+
+    client = scissors("time.sleep(20)")
+    assert client.delete("/song").json() == {"stopped": False}
+    answers = []
+    asking = threading.Thread(target=lambda: answers.append(_part(client)))
+    started = time.monotonic()
+    asking.start()
+    while not client.delete("/song").json()["stopped"]:
+        assert time.monotonic() - started < 10
+        time.sleep(0.05)
+    asking.join(10)
+    assert answers[0].status_code == 503 and audio._state["parting"] is None

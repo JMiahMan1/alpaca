@@ -70,6 +70,22 @@ def seconds_of_bytes(sound: bytes) -> float:
         return seconds_of(Path(file.name))
 
 
+def samples_of_bytes(sound: bytes, rate: int = 44100):
+    """(samples as [frame, channel], rate) of a WAV, MP3 or anything else ffmpeg reads; two channels at most."""
+    import numpy as np
+
+    with tempfile.NamedTemporaryFile(prefix="song-") as file:
+        file.write(sound)
+        file.flush()
+        asked = _run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels", "-of", "csv=p=0", file.name])
+        # One channel stays one: made into two by ffmpeg, it would come back 3 dB softer.
+        channels = min(2, int(asked.stdout.split()[0])) if asked.stdout.split() else 2
+        raw = _run(["ffmpeg", "-nostdin", "-v", "error", "-i", file.name, "-ac", str(channels), "-ar", str(rate), "-f", "f32le", "-"]).stdout
+    if not raw:
+        raise EditError("the sound could not be read")
+    return np.frombuffer(raw, dtype="<f4").reshape(-1, channels), rate
+
+
 def read_track(raw: Any, number: int) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise EditError(f"track {number} must be an object")

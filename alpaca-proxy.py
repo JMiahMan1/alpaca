@@ -8381,6 +8381,10 @@ async def make_music(request: Request) -> Response:
     if not music_url:
         raise HTTPException(status_code=503, detail="No music server is set up (MUSIC_SERVER_URL).")
     body = await request.body()
+    with suppress(ValueError, AttributeError):
+        if json.loads(body).get("task_type") == "separate":
+            # Taking a song apart is not the song model's work, but needs the cards and its turn as much.
+            music_url = os.getenv("AUDIO_SERVER_URL") or music_url
     async with active_sd_requests_lock:
         active_sd_requests += 1
     my_turn = False
