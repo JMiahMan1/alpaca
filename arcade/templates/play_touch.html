@@ -4,6 +4,15 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>{{ card.title }}</title>
+{% if og %}
+<meta property="og:title" content="{{ og['og:title'] }}">
+<meta property="og:description" content="{{ og['og:description'] }}">
+<meta property="og:image" content="{{ og['og:image'] }}">
+<meta property="og:image:width" content="{{ og['og:image:width'] }}">
+<meta property="og:image:height" content="{{ og['og:image:height'] }}">
+<meta property="og:image:alt" content="{{ og['og:image:alt'] }}">
+<meta name="twitter:card" content="{{ og['twitter:card'] }}">
+{% endif %}
 <meta name="theme-color" content="#120a2e">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">

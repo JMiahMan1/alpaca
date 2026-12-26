@@ -440,7 +440,7 @@ def test_join_link_and_qr_code(client):
     client.post("/api/party/rooms", json={"code": "ZION", "name": "Ann"})
     resp = client.get("/join/zion")
     assert resp.status_code == 302
-    assert resp.headers["Location"].endswith("/game/family-good-word/index.html#room=ZION")
+    assert resp.headers["Location"].endswith("/play/family-good-word?room=ZION#room=ZION")
     qr = client.get("/api/party/rooms/ZION/join.svg")
     if qr.status_code == 404:
         pytest.skip("segno is not installed")

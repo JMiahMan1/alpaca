@@ -25,6 +25,7 @@ import fcntl
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import shlex
@@ -843,6 +844,8 @@ def play(slug):
         meta["plays"] = int(meta.get("plays", 0) or 0) + 1
         _write_json(d / "meta.json", meta)
         card["plays"] = meta["plays"]
+    room_code = (request.args.get("room") or request.args.get("code") or "").strip()
+    og = _family_og(meta, slug.removeprefix(family.SLUG_PREFIX), room_code) if family.is_family(slug) else None
     if meta.get("score_bridge"):
         # A touch game (the family games): the lean full-screen page, in the
         # family app and in a plain browser alike (a join link or QR code
@@ -851,10 +854,10 @@ def play(slug):
         # The player's details go to the game in the URL fragment so the game
         # page itself stays one cacheable URL.
         fragment = urllib.parse.urlencode(
-            {k: v for k, v in request.args.items() if k in ("embed", "player", "name", "safe", "home")}
+            {k: v for k, v in request.args.items() if k in ("embed", "player", "name", "safe", "home", "room", "code")}
         )
         return render_template("play_touch.html", card=card, fragment=fragment,
-                               standalone=not request.args.get("embed"))
+                               standalone=not request.args.get("embed"), og=og)
     scores = _read_json(d / "scores.json", {}).get("scores", [])
     kind = meta.get("kind") or ("code" if (d / "game.py").exists() else "playable")
     code_text = (d / "game.py").read_text(encoding="utf-8", errors="replace") if (d / "game.py").exists() else ""
@@ -873,6 +876,7 @@ def play(slug):
         smart_keys=detect_game_keys(code_text) if kind == "code" else None,
         has_screenshot=(d / "screenshot.png").exists(),
         score_bridge=bool(meta.get("score_bridge")),
+        og=og,
     )
 
 
@@ -905,6 +909,19 @@ def play_icon(slug):
                     headers={"Cache-Control": "public, max-age=3600"})
 
 
+@app.route("/og/family/<name>.png", methods=["GET"])
+def family_og_image(name):
+    """1200x630 share image for a family game, drawn once and cached."""
+    if not family.NAME_RE.match(name or "") and name != "games":
+        return jsonify({"error": "not found"}), 404
+    data = _family_og_image(name)
+    if data is None:
+        return jsonify({"error": "not found"}), 404
+    resp = Response(data, mimetype="image/png")
+    resp.headers["Cache-Control"] = "public, max-age=86400, immutable"
+    return resp
+
+
 @app.route("/games", methods=["GET"])
 def phone_home_page():
     """Every published family game on a phone, with no TV and no account: tap one, or type a code.
@@ -927,8 +944,10 @@ def phone_home_page():
             "who": "1 player" if players == "1" else f"{players.replace('-', ' to ')} players", "start": start, "end": end})
     ua = request.headers.get("User-Agent", "")
     offer = os.environ.get("FAMILY_GAMES_APK_URL", "") if "Android" in ua and "FamilyGamesApp/" not in ua else ""
+    room_code = (request.args.get("room") or request.args.get("code") or "").strip()
+    og = _family_og({"title": "Family Games", "tagline": "Play together on Alpaca Arcade."}, "games", room_code)
     return render_template("phone_home.html", app_url=offer, shelves=(
-        ("Play together", "big", shelves[True]), ("Play on your own", "small", shelves[False])))
+        ("Play together", "big", shelves[True]), ("Play on your own", "small", shelves[False])), og=og)
 
 
 @app.route("/games/scores", methods=["GET"])
@@ -1891,7 +1910,7 @@ def jubilee_tv_page(code: str = ""):
 def jubilee_join_page(code: str):
     """Where the TV's QR code points: straight into the room on a phone."""
     clean_code = jubilee._clean_code(code)
-    return redirect(f"/play/family-jubilee#room={clean_code}", code=302)
+    return redirect(f"/play/family-jubilee?room={clean_code}#room={clean_code}", code=302)
 
 @app.route("/api/jubilee/rooms", methods=["GET", "POST"])
 def api_jubilee_rooms():
@@ -2065,6 +2084,11 @@ def api_jubilee_react(code):
 # --- Multiplayer Party Room API ("Parable Party") + TV Cast View ---
 
 
+def _configured_public_url() -> str:
+    """Configured public arcade address (ARCADE_PUBLIC_URL), or empty string."""
+    return (os.getenv("ARCADE_PUBLIC_URL") or "").strip().rstrip("/")
+
+
 def _public_base_url() -> str:
     """The arcade's address as the caller reached it (honouring a TLS proxy).
 
@@ -2072,13 +2096,147 @@ def _public_base_url() -> str:
     LAN can open; ``ARCADE_PUBLIC_URL`` overrides it when the arcade sits behind
     a name the request does not carry.
     """
-    configured = (os.getenv("ARCADE_PUBLIC_URL") or "").strip().rstrip("/")
+    configured = _configured_public_url()
     if configured:
         return configured
     proto = (request.headers.get("X-Forwarded-Proto", "") or "").split(",")[0].strip().lower()
     host = (request.headers.get("X-Forwarded-Host", "") or "").split(",")[0].strip() or request.host
     scheme = proto if proto in ("http", "https") else request.scheme
     return f"{scheme}://{host}".rstrip("/")
+
+
+def _public_games_base_url() -> str:
+    """Configured public games address for share metadata.
+
+    Uses only the configured public address (same source as ARCADE_PUBLIC_URL).
+    Never falls back to request headers, so a crafted Host cannot leak into
+    share metadata. Returns empty string when not configured.
+    """
+    return _configured_public_url()
+
+
+_OG_IMAGE_CACHE: dict[str, bytes] = {}
+
+
+#: The lettering of the games themselves.
+_OG_FONT = Path(__file__).parent / "static" / "fonts" / "baloo2-800.woff2"
+
+
+def _draw_og_image(title: str, color_from: str, color_to: str):
+    from PIL import Image, ImageDraw, ImageFont
+
+    w, h = 1200, 630
+
+    def parse_hex(color: str, default: tuple[int, int, int]) -> tuple[int, int, int]:
+        c = (color or "").strip().lstrip("#")
+        if len(c) == 6:
+            try:
+                return (int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16))
+            except ValueError:
+                return default
+        return default
+
+    top = parse_hex(color_from, (74, 42, 138))
+    bot = parse_hex(color_to, (26, 16, 56))
+    img = Image.new("RGB", (w, h), top)
+    draw = ImageDraw.Draw(img)
+    for y in range(h):
+        t = y / max(h - 1, 1)
+        r = int(top[0] + (bot[0] - top[0]) * t)
+        g = int(top[1] + (bot[1] - top[1]) * t)
+        b = int(top[2] + (bot[2] - top[2]) * t)
+        draw.line([(0, y), (w, y)], fill=(r, g, b))
+
+    font_path = str(_OG_FONT)
+    # Guard non-ASCII titles: if the font cannot render them, fall back to an
+    # ASCII-safe form so image generation never crashes on odd titles.
+    render_title = str(title or "Family Game")
+    try:
+        render_title.encode("latin-1")
+    except UnicodeEncodeError:
+        render_title = render_title.encode("ascii", "ignore").decode("ascii").strip() or "Family Game"
+
+    font_size = 132
+    max_width = w - 160
+    size = font_size
+    font = ImageFont.truetype(font_path, size)
+    while size > 44:
+        font = ImageFont.truetype(font_path, size)
+        bbox = draw.textbbox((0, 0), render_title, font=font)
+        if bbox[2] - bbox[0] <= max_width:
+            break
+        size -= 4
+    else:
+        font = ImageFont.truetype(font_path, size)
+
+    bbox = draw.textbbox((0, 0), render_title, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    x = (w - tw) / 2 - bbox[0]
+    y = (h - th) / 2 - bbox[1] - 24
+    draw.text((x + 4, y + 4), render_title, font=font, fill=(0, 0, 0))
+    draw.text((x, y), render_title, font=font, fill=(255, 255, 255))
+
+    label = "Play together" if render_title == "Family Games" else "Family Games"
+    small = ImageFont.truetype(font_path, 38)
+    lb = draw.textbbox((0, 0), label, font=small)
+    lx = (w - (lb[2] - lb[0])) / 2 - lb[0]
+    ly = y + bbox[3] + 34 - lb[1]
+    draw.text((lx, ly), label, font=small, fill=(235, 228, 255))
+    return img
+
+
+def _family_og_image(name: str) -> bytes | None:
+    cached = _OG_IMAGE_CACHE.get(name)
+    if cached is not None:
+        return cached
+    meta_path = family.SOURCE_DIR / name / "meta.json"
+    meta = _read_json(meta_path, {}) if meta_path.is_file() else {}
+    if not meta:
+        if name == "games":
+            meta = {"title": "Family Games", "art": {"from": "#5b34b8", "to": "#140b30"}}
+        else:
+            return None
+    title = str(meta.get("title") or name)
+    art = meta.get("art") if isinstance(meta.get("art"), dict) else {}
+    start = str(art.get("from") or "#4a2a8a")
+    end = str(art.get("to") or "#1a1038")
+    img = _draw_og_image(title, start, end)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    data = buf.getvalue()
+    _OG_IMAGE_CACHE[name] = data
+    return data
+
+
+def _family_og(meta: dict, name: str, room_code: str = "") -> dict | None:
+    """Build OG/Twitter head tags from a family game's own meta.json.
+
+    One helper used by the family game page and the games start pages. Values
+    are plain strings (templates HTML-escape them). When a room code is in the
+    address the description is a generic invite that never names who is playing
+    and is identical for an existing or a made-up code, so codes cannot be
+    probed. The image URL is absolute, from the configured public games address
+    (ARCADE_PUBLIC_URL), never from request headers. Returns None when no public
+    address is configured, so a relative og:image is never emitted.
+    """
+    base = _public_games_base_url()
+    if not base:
+        logging.getLogger(__name__).warning("OG tags omitted: ARCADE_PUBLIC_URL is not configured")
+        return None
+    title = str(meta.get("title") or name)
+    tagline = str(meta.get("tagline") or meta.get("description") or "A family game on Alpaca Arcade.")
+    description = "Friends are waiting. Tap to join the game." if room_code else tagline
+    image = f"{base}/og/family/{name}.png"
+    return {
+        "og:title": title,
+        "og:description": description,
+        "og:image": image,
+        "og:image:width": "1200",
+        "og:image:height": "630",
+        "og:image:alt": f"{title} - family game",
+        "twitter:card": "summary_large_image",
+    }
 
 
 @app.route("/tv", methods=["GET"])
@@ -2176,7 +2334,7 @@ def api_tv_home_join_qr():
 def party_join_page(code: str):
     """Where the TV's QR code points: straight into the room on a phone."""
     clean_code = party._clean_code(code)
-    return redirect(f"/game/family-good-word/index.html#room={clean_code}", code=302)
+    return redirect(f"/play/family-good-word?room={clean_code}#room={clean_code}", code=302)
 
 
 @app.route("/api/rooms/live", methods=["GET"])
@@ -2634,7 +2792,8 @@ def checkers_tv_page(code: str):
 
 @app.route("/join/checkers/<code>", methods=["GET"])
 def checkers_join_page(code: str):
-    return redirect(f"/play/family-checkers#room={checkers._clean_code(code)}", code=302)
+    clean_code = checkers._clean_code(code)
+    return redirect(f"/play/family-checkers?room={clean_code}#room={clean_code}", code=302)
 
 
 if __name__ == "__main__":
