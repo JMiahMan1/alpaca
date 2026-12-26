@@ -22,7 +22,8 @@ import time
 import zipfile
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from app_icon import draw_icon
 
 #: One source of truth for the app id.
 APP_ID = "com.alpaca.familygames"
@@ -33,34 +34,6 @@ APP_VENDOR = "Alpaca"
 #: The date of every file inside, always the same so that building twice gives the same bytes.
 #: Never 0: a TV refuses a package with files from 1970.
 FILE_TIME = 1767225600
-
-
-def _draw_icon(size):
-    """A drawn icon (not blank): a gold TV on a violet rounded card."""
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    inset = size // 10
-    # Violet card
-    d.rounded_rectangle([inset, inset, size - inset, size - inset],
-                        radius=size // 8, fill=(59, 13, 122, 255))
-    # TV body (gold)
-    tx0, ty0 = int(size * 0.22), int(size * 0.26)
-    tx1, ty1 = int(size * 0.78), int(size * 0.62)
-    d.rounded_rectangle([tx0, ty0, tx1, ty1], radius=max(2, size // 20), fill=(251, 191, 36, 255))
-    # Screen (dark)
-    m = max(2, size // 22)
-    d.rounded_rectangle([tx0 + m, ty0 + m, tx1 - m, ty1 - m],
-                        radius=max(1, size // 40), fill=(16, 21, 36, 255))
-    # Play triangle on the screen
-    cx, cy = (tx0 + tx1) // 2, (ty0 + ty1) // 2
-    r = size // 10
-    d.polygon([(cx - r // 2, cy - r), (cx - r // 2, cy + r), (cx + r, cy)], fill=(255, 255, 255, 255))
-    # Stand (gold)
-    leg = max(2, size // 20)
-    d.rectangle([int(size * 0.44), ty1 + 1, int(size * 0.44) + leg, int(size * 0.78)], fill=(251, 191, 36, 255))
-    d.rectangle([int(size * 0.34), int(size * 0.78), int(size * 0.66), int(size * 0.78) + leg],
-                fill=(251, 191, 36, 255))
-    return img
 
 
 def main():
@@ -312,8 +285,8 @@ def main():
         config_path.write_text(config_xml, encoding="utf-8")
 
         # ---------- icons (PNG, drawn by the script) ----------
-        _draw_icon(80).save(build_dir / "icon.png", format="PNG")
-        _draw_icon(120).save(build_dir / "icon@2x.png", format="PNG")
+        draw_icon(80).save(build_dir / "icon.png", format="PNG")
+        draw_icon(120).save(build_dir / "icon@2x.png", format="PNG")
 
         # ---------- the .wgt: ZIP archive ----------
         # config.xml expects content at root (src="index.html") and icon at root (src="icon.png").

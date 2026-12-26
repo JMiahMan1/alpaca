@@ -171,15 +171,17 @@ The `.wgt` is a ZIP archive (MIME type `application/x-wgt`), built deterministic
 
 Building and installing on Samsung TV Tizen:
 
-1. Enable Developer Mode on the TV (press Home x3, then Tools > Enter PIN 0000). The TV restarts.
-2. Connect the TV to the same network as your computer.
-3. Build the WGT: `WEBOS_SERVER_ADDR=http://<TV-or-computer-ip>:5001 python scripts/build_tizen_app.py`
-4. Install the WGT on the TV:
-   - Using the TV's web browser: navigate to the WGT file location and click to install, or
-   - Using sdb: `sdb install family-games.wgt`
-5. Launch the app: press the Home button, navigate to "Apps" or "My Apps", and select **Family Games**.
+This package has not been tried on a real Samsung TV yet.
 
-Note: This is an unsigned WGT. On real Tizen devices, you may need to test in Developer Mode only. The same `index.html` and server address logic applies as with the webOS app - the built WGT only works with the address it was built against.
+1. Enable Developer Mode on the TV: open Smart Hub, select Apps, go to App Settings, enter `12345`, switch Developer Mode to On, enter the IP address of your computer as Host PC IP, and reboot the TV.
+2. Connect the TV and the computer to the same network. On the computer, install Tizen Studio with the TV extensions and make sure `sdb` and `tizen` are on your PATH.
+3. Build the WGT: `WEBOS_SERVER_ADDR=http://<TV-or-computer-ip>:5001 python scripts/build_tizen_app.py <folder>`. The folder receives `family-games.wgt`.
+4. Create a Samsung certificate in Tizen Studio Certificate Manager and include the TV's own DUID (Device ID). You can read the DUID on the TV under Menu > Support > Contact Samsung > Unique Device ID, or pick the connected TV with the `+` button in Certificate Manager.
+5. Sign the package with that certificate: `tizen package -t wgt -s <certificate-profile-name> -- <folder>/family-games.wgt`
+6. Connect to the TV and install the signed package: `sdb connect <TV-ip>:26101` then `tizen install -n <folder>/family-games.wgt -t <TV-device-name>`
+7. Launch the app: press the Home button, open Apps, and select **Family Games**.
+
+The same `index.html` and server address logic applies as with the webOS app - the built WGT only works with the address it was built against.
 
 ## Family/party error gotchas (selected)
 

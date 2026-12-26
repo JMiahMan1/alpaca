@@ -5,9 +5,12 @@ This covers fixup points 1,5,6 from the Samsung Tizen review.
 """
 from __future__ import annotations
 
+import io
 import json
 import shutil
 import subprocess
+import tarfile
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -213,9 +216,12 @@ env.fireKey(10009, '');
 env.result.exitedAfterSecondBack = exited;
 env.result.messagesAfterSecondBack = env.result.messages.slice();
 
-// Screensaver: playing() turns off.
+// Screensaver: playing() turns off, leaving/resting turns on again.
 env.window.TVStage.playing();
-env.result.screensaver = screensaver;
+env.window.TVStage.playing(); // no-op within 30s window but should not throw
+env.result.screensaverAfterPlaying = screensaver.slice();
+env.window.TVStage.leave();
+env.result.screensaverAfterLeave = screensaver.slice();
 
 console.log(JSON.stringify({ missing: missing.result, throwing: throwing.result, env: env.result }));
 """
@@ -238,8 +244,10 @@ console.log(JSON.stringify({ missing: missing.result, throwing: throwing.result,
     # second back exits app
     assert env["exitedAfterSecondBack"] == 1
     assert {"familyGames": "back"} in env["messagesAfterSecondBack"]
-    # screensaver turned off
-    assert 0 in env["screensaver"]
+    # screensaver turned off in a game and on again after leaving
+    assert 0 in env["screensaverAfterPlaying"]
+    assert env["screensaverAfterLeave"][-1] == 1
+    assert env["screensaverAfterLeave"].index(0) < len(env["screensaverAfterLeave"]) - 1
 
 
 def _run_node_with_args(tmp_path: Path, src: str, args: list[str]) -> dict:
@@ -249,3 +257,47 @@ def _run_node_with_args(tmp_path: Path, src: str, args: list[str]) -> dict:
     assert out.returncode == 0, out.stdout + "\n" + out.stderr
     line = out.stdout.strip().splitlines()[-1]
     return json.loads(line)
+
+
+def test_tizen_and_webos_share_the_drawn_icon(tmp_path):
+    import sys
+
+    scripts = ROOT / "scripts"
+    sys.path.insert(0, str(scripts))
+    from app_icon import draw_icon
+
+    out = io.BytesIO()
+    draw_icon(80).save(out, format="PNG")
+    expected = out.getvalue()
+
+    for builder in ("build_tizen_app.py", "build_webos_app.py"):
+        src = (scripts / builder).read_text(encoding="utf-8")
+        assert "from app_icon import draw_icon" in src
+        assert "def _draw_icon" not in src
+
+    dest = tmp_path / "pkg"
+    for builder in ("build_tizen_app.py", "build_webos_app.py"):
+        run = subprocess.run(
+            [sys.executable, str(scripts / builder), "http://10.0.0.5:5000", str(dest)],
+            capture_output=True, text=True, timeout=60,
+        )
+        assert run.returncode == 0, run.stdout + "\n" + run.stderr
+
+    with zipfile.ZipFile(dest / "family-games.wgt") as zf:
+        assert zf.read("icon.png") == expected
+    # The .ipk is an ar archive of gzip-compressed tar members.
+    ipk = (dest / "family-games.ipk").read_bytes()
+    pos = 8  # skip the ar magic
+    data_tar = None
+    while pos + 60 <= len(ipk):
+        name = ipk[pos:pos + 16].decode("ascii").strip()
+        size = int(ipk[pos + 48:pos + 58].decode("ascii").strip())
+        body = ipk[pos + 60:pos + 60 + size]
+        if name.startswith("data.tar.gz"):
+            data_tar = body
+            break
+        pos += 60 + size + (size % 2)
+    assert data_tar is not None
+    with tarfile.open(fileobj=io.BytesIO(data_tar), mode="r:gz") as tf:
+        member = next(m for m in tf.getmembers() if m.name.endswith("/icon.png"))
+        assert tf.extractfile(member).read() == expected
