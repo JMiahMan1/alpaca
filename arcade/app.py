@@ -2099,22 +2099,33 @@ def _public_base_url() -> str:
     return f"{scheme}://{host}".rstrip("/")
 
 def _public_games_base_url() -> str:
-    """Configured public games address (same source the TV's QR code uses).
+    """Configured public games address for share metadata.
 
-    Never falls back to the request Host header, so a crafted Host cannot leak
-    into share metadata.
+    Uses only ARCADE_PUBLIC_URL (the same configured public address the TV QR
+    code uses). Never falls back to request headers, so a crafted Host cannot
+    leak into share metadata. Returns empty string when not configured.
     """
-    configured = (os.getenv("ARCADE_PUBLIC_URL") or "").strip().rstrip("/")
-    if configured:
-        return configured
-    proto = (request.headers.get("X-Forwarded-Proto", "") or "").split(",")[0].strip().lower()
-    host = (request.headers.get("X-Forwarded-Host", "") or "").split(",")[0].strip()
-    if host:
-        return f"{proto if proto in ('http', 'https') else 'https'}://{host}".rstrip("/")
-    return ""
+    return (os.getenv("ARCADE_PUBLIC_URL") or "").strip().rstrip("/")
 
 
 _OG_IMAGE_CACHE: dict[str, bytes] = {}
+
+
+def _og_font_path() -> str:
+    """Resolve the font path for OG image rendering.
+
+    Uses ARCADE_OG_FONT_PATH when configured; defaults to the Liberation Sans
+    Bold font installed on the server image. Raises a clear error when the font
+    file is missing so the problem is visible instead of silently degrading to a
+    tiny default bitmap font.
+    """
+    configured = (os.getenv("ARCADE_OG_FONT_PATH") or "").strip()
+    path = configured or "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
+    if not Path(path).is_file():
+        raise RuntimeError(
+            f"OG image font not found at {path!r}. Set ARCADE_OG_FONT_PATH to a valid .ttf font file."
+        )
+    return path
 
 
 def _draw_og_image(title: str, color_from: str, color_to: str):
@@ -2142,40 +2153,38 @@ def _draw_og_image(title: str, color_from: str, color_to: str):
         b = int(top[2] + (bot[2] - top[2]) * t)
         draw.line([(0, y), (w, y)], fill=(r, g, b))
 
-    font_path = "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
+    font_path = _og_font_path()
+    # Guard non-ASCII titles: if the font cannot render them, fall back to an
+    # ASCII-safe form so image generation never crashes on odd titles.
+    render_title = str(title or "Family Game")
+    try:
+        render_title.encode("latin-1")
+    except UnicodeEncodeError:
+        render_title = render_title.encode("ascii", "ignore").decode("ascii").strip() or "Family Game"
+
     font_size = 132
-    font = ImageFont.load_default()
     max_width = w - 160
     size = font_size
+    font = ImageFont.truetype(font_path, size)
     while size > 44:
-        try:
-            font = ImageFont.truetype(font_path, size)
-        except Exception:
-            font = ImageFont.load_default()
-            break
-        bbox = draw.textbbox((0, 0), title, font=font)
+        font = ImageFont.truetype(font_path, size)
+        bbox = draw.textbbox((0, 0), render_title, font=font)
         if bbox[2] - bbox[0] <= max_width:
             break
         size -= 4
     else:
-        try:
-            font = ImageFont.truetype(font_path, size)
-        except Exception:
-            font = ImageFont.load_default()
+        font = ImageFont.truetype(font_path, size)
 
-    bbox = draw.textbbox((0, 0), title, font=font)
+    bbox = draw.textbbox((0, 0), render_title, font=font)
     tw = bbox[2] - bbox[0]
     th = bbox[3] - bbox[1]
     x = (w - tw) / 2 - bbox[0]
     y = (h - th) / 2 - bbox[1] - 24
-    draw.text((x + 4, y + 4), title, font=font, fill=(0, 0, 0))
-    draw.text((x, y), title, font=font, fill=(255, 255, 255))
+    draw.text((x + 4, y + 4), render_title, font=font, fill=(0, 0, 0))
+    draw.text((x, y), render_title, font=font, fill=(255, 255, 255))
 
     label = "Family Games"
-    try:
-        small = ImageFont.truetype(font_path, 38)
-    except Exception:
-        small = font
+    small = ImageFont.truetype(font_path, 38)
     lb = draw.textbbox((0, 0), label, font=small)
     lx = (w - (lb[2] - lb[0])) / 2 - lb[0]
     ly = y + th + 44
@@ -2206,7 +2215,7 @@ def _family_og_image(name: str) -> bytes | None:
     return data
 
 
-def _family_og(meta: dict, name: str, room_code: str = "") -> dict:
+def _family_og(meta: dict, name: str, room_code: str = "") -> dict | None:
     """Build OG/Twitter head tags from a family game's own meta.json.
 
     One helper used by the family game page and the games start pages. Values
@@ -2214,13 +2223,17 @@ def _family_og(meta: dict, name: str, room_code: str = "") -> dict:
     address the description is a generic invite that never names who is playing
     and is identical for an existing or a made-up code, so codes cannot be
     probed. The image URL is absolute, from the configured public games address
-    (same source the TV's QR code uses), never from the request Host header.
+    (ARCADE_PUBLIC_URL), never from request headers. Returns None when no public
+    address is configured, so a relative og:image is never emitted.
     """
+    base = _public_games_base_url()
+    if not base:
+        log.warning("OG tags omitted: ARCADE_PUBLIC_URL is not configured")
+        return None
     title = str(meta.get("title") or name)
     tagline = str(meta.get("tagline") or meta.get("description") or "A family game on Alpaca Arcade.")
     description = "Friends are waiting. Tap to join the game." if room_code else tagline
-    base = _public_games_base_url()
-    image = f"{base}/og/family/{name}.png" if base else f"/og/family/{name}.png"
+    image = f"{base}/og/family/{name}.png"
     return {
         "og:title": title,
         "og:description": description,
