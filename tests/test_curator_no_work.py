@@ -11,11 +11,17 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from curator.policy import Constraints, bootstrap_scores, select
 from curator.scoring import (
     NOWORK_MIN_TRIES,
     no_work_record,
 )
 from curator.store import Store
+from tests.curator_fakes import (
+    probe_states_for,
+    route_row,
+    seed_route,
+)
 
 NOW = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
 
@@ -131,3 +137,88 @@ def test_old_attempts_fall_out_of_the_window(store):
     attempt(store, "j2", "r1", "ok", days_ago=8.0)
 
     assert no_work_record(store, now_epoch=NOW.timestamp()) == {}
+
+
+# --------------------------------------------------------------- selection
+
+DS = "opencode/deepseek-v4.1-flash-free"
+KIMI = "nvidia/moonshotai/kimi-k3.1-pro"
+FLINT = "opencode/flint-40b-free"
+LAZY = "opencode/lazy-40b-free"
+
+
+def _routes(store: Store):
+    rows = [
+        route_row(DS, family="deepseek-v4.1-flash"),
+        route_row(KIMI, family="kimi-k3.1-pro", concurrency_group="account:nvidia"),
+        route_row(LAZY, family="lazy-40b"),
+    ]
+    for row in rows:
+        seed_route(store, str(row["id"]), provider_id=str(row["provider_id"]),
+                   native_id=str(row["native_id"]), model_id=str(row["model_id"]))
+    return rows
+
+
+def _selection(store: Store, routes, *, kind: str = "backend_agentic"):
+    return select(
+        store, Constraints(kind=kind, privacy="dev"), routes, probe_states_for(routes),
+        bootstrap_scores(store, routes), purpose="agent_job",
+        free_routes_for_certificate=[route for route in routes if route["free"]],
+    )
+
+
+def _seed_nowork(store: Store, route_id: str, *, kinds: tuple[str, ...] = ("backend_agentic",),
+                 ok_last: bool = False) -> None:
+    """Three determinate tries, all handing in nothing (rate 3/3)."""
+    for kind in kinds:
+        for number in range(3):
+            last = number == 2
+            if last and ok_last:
+                attempt(store, f"j_{route_id}_{kind}_{number}", route_id, "ok", kind=kind,
+                        days_ago=0.5)
+            else:
+                attempt(store, f"j_{route_id}_{kind}_{number}", route_id, "no_progress",
+                        kind=kind, days_ago=1.0 + 0.1 * number)
+
+
+def test_a_route_that_hands_in_no_work_goes_behind_every_capable_route(store):
+    routes = _routes(store)
+    _seed_nowork(store, "route_opencode_lazy-40b-free")
+    for row in routes:
+        seed_route(store, str(row["id"]), provider_id=str(row["provider_id"]),
+                   native_id=str(row["native_id"]), model_id=str(row["model_id"]))
+
+    selection = _selection(store, routes)
+    ranked = [candidate.route["native_id"] for candidate in selection.ranked]
+
+    # Still on the roster, but behind every other free capable route.
+    assert ranked[-1] == LAZY
+    assert set(ranked) == {DS, KIMI, LAZY}
+    reason = next(item for item in selection.reasons if LAZY in item)
+    assert "hands in no work: 3 of 3 tries in the last 7 days" in reason
+
+
+def test_the_no_work_route_alone_still_gets_the_job_at_once(store):
+    routes = [route_row(LAZY, family="lazy-40b")]
+    for row in routes:
+        seed_route(store, str(row["id"]), provider_id=str(row["provider_id"]),
+                   native_id=str(row["native_id"]), model_id=str(row["model_id"]))
+    _seed_nowork(store, "route_opencode_lazy-40b-free")
+
+    selection = _selection(store, routes)
+
+    # Never shut out: the only free route left is asked first, not excluded.
+    assert [candidate.route["native_id"] for candidate in selection.ranked] == [LAZY]
+    assert all(item.reason != "below_capability_floor" for item in selection.excluded)
+
+
+def test_one_success_moves_the_route_back_up(store):
+    routes = _routes(store)
+    _seed_nowork(store, "route_opencode_lazy-40b-free", ok_last=True)
+    for row in routes:
+        seed_route(store, str(row["id"]), provider_id=str(row["provider_id"]),
+                   native_id=str(row["native_id"]), model_id=str(row["model_id"]))
+
+    selection = _selection(store, routes)
+    reasons = " | ".join(selection.reasons)
+    assert "hands in no work" not in reasons
