@@ -284,39 +284,23 @@ def main():
         # internet access and the address of the games server allowed to load and navigate,
         # the privileges for internet, tv.inputdevice, and power/screensaver.
         config_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
-<widget:widget xmlns:widget="http://www.w3.org/ns/widgets"
-               xmlns:tizen="http://tizen.org/ns/widgets"
-               version="{APP_VERSION}">
-
-  <widget:tizen:privilege>internet</widget:tizen:privilege>
-  <widget:tizen:privilege>tv.inputdevice</widget:tizen:privilege>
-  <widget:tizen:privilege>power.manage</widget:tizen:privilege>
-
-  <widget:tizen:setting>
-    <widget:tizen:wallpaper>false</widget:tizen:wallpaper>
-    <widget:tizen:orientation>landscape</widget:tizen:orientation>
-  </widget:tizen:setting>
-
-  <widget:tizen:defaultapplist>
-    <widget:tizen:defaultapplist-entry>
-      <widget:tizen:application id="com.alpaca.familygames"/>
-    </widget:tizen:defaultapplist-entry>
-  </widget:tizen:defaultapplist>
-
-  <widget:info>
-    <widget:title>Family Games</widget:title>
-    <widget:id>{APP_ID}</widget:id>
-    <widget:version>{APP_VERSION}</widget:version>
-    <widget:type>application</widget:type>
-    <widget:icon>icon.png</widget:icon>
-  </widget:info>
-
-  <widget:content>
-    <widget:url value="{server_addr}"/>
-    <widget:raw-url value="{server_addr}/tv-home"/>
-  </widget:content>
-
-</widget:widget>"""
+<widget xmlns="http://www.w3.org/ns/widgets"
+        xmlns:tizen="http://tizen.org/ns/widgets"
+        id="http://alpaca.local/familygames"
+        version="{APP_VERSION}"
+        viewmodes="maximized">
+  <tizen:application id="{APP_ID}.FamilyGames" package="{APP_ID}" required_version="2.3"/>
+  <content src="index.html"/>
+  <icon src="icon.png"/>
+  <name>{APP_TITLE}</name>
+  <tizen:profile name="tv-samsung"/>
+  <tizen:setting screen-orientation="landscape" context-menu="enable" background-support="disable" encryption="disable" install-location="auto" hwkey-event="enable"/>
+  <tizen:privilege name="http://tizen.org/privilege/internet"/>
+  <tizen:privilege name="http://tizen.org/privilege/tv.inputdevice"/>
+  <tizen:privilege name="http://tizen.org/privilege/power"/>
+  <access origin="{server_addr}" subdomains="true"/>
+  <access origin="*" subdomains="true"/>
+</widget>"""
 
         config_path = build_dir / "config.xml"
         config_path.write_text(config_xml, encoding="utf-8")
@@ -326,16 +310,13 @@ def main():
         _draw_icon(120).save(build_dir / "icon@2x.png", format="PNG")
 
         # ---------- the .wgt: ZIP archive ----------
+        # config.xml expects content at root (src="index.html") and icon at root (src="icon.png").
         wgt_path = data_dir / "family-games.wgt"
         with zipfile.ZipFile(wgt_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-            # Add config.xml
             zf.write(config_path, "config.xml")
-            # Add index.html
-            zf.write(index_path, "www/index.html")
-            # Add icon.png
-            zf.write(build_dir / "icon.png", "www/icon.png")
-            # Add icon@2x.png
-            zf.write(build_dir / "icon@2x.png", "www/icon@2x.png")
+            zf.write(index_path, "index.html")
+            zf.write(build_dir / "icon.png", "icon.png")
+            zf.write(build_dir / "icon@2x.png", "icon@2x.png")
 
         # Calculate checksums
         with open(wgt_path, "rb") as f:

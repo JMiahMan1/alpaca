@@ -193,50 +193,18 @@
     if (onKey && onKey(name)) e.preventDefault();
     else if (name === "back" && S.inApp) { e.preventDefault(); S.leave(); }
   });
-  /* Samsung Tizen-specific remote key handling.
-     Register play/pause and coloured keys with tizen.tvinputdevice.registerKey.
-     Back (10009) leaves the app only on the first page. */
-  var samsungRegistered = false;
-  function registerSamsungKeys() {
-    if (!window.tizen || samsungRegistered) return;
+  /* Samsung Tizen: register media/colour keys when available. Back (10009) is already in KEYS. */
+  (function registerSamsungKeys() {
+    if (!window.tizen || !window.tizen.tvinputdevice || !window.tizen.tvinputdevice.registerKey) return;
     try {
-      // Play key
-      window.tizen.tvinputdevice.registerKey("KEY_PLAY", function(){}, function(){});
-      // Pause key
-      window.tizen.tvinputdevice.registerKey("KEY_PAUSE", function(){}, function(){});
-      // Colour keys (red, green, yellow, blue)
-      window.tizen.tvinputdevice.registerKey("KEY_RED", function(){}, function(){});
-      window.tizen.tvinputdevice.registerKey("KEY_GREEN", function(){}, function(){});
-      window.tizen.tvinputdevice.registerKey("KEY_YELLOW", function(){}, function(){});
-      window.tizen.tvinputdevice.registerKey("KEY_BLUE", function(){}, function(){});
-      samsungRegistered = true;
+      window.tizen.tvinputdevice.registerKey("MediaPlay");
+      window.tizen.tvinputdevice.registerKey("MediaPause");
+      window.tizen.tvinputdevice.registerKey("ColorF0Red");
+      window.tizen.tvinputdevice.registerKey("ColorF1Green");
+      window.tizen.tvinputdevice.registerKey("ColorF2Yellow");
+      window.tizen.tvinputdevice.registerKey("ColorF3Blue");
     } catch (e) { /* Samsung keys not available on this device */ }
-  }
-  registerSamsungKeys();
-  S.keyName = function (e) {
-    var kc = e.keyCode;
-    // Samsung 10009 Back: only exit if on the first (waiting) page
-    if (kc === 10009) {
-      // If we're not on the TV home page, just prevent default and let the game handle it
-      // The app-level back handling will exit only on first page
-      if (S.inApp && S.isTv) {
-        // Let the app-level handle it; tizen.application.getCurrentApplication().exit() 
-        // will be called from the game page when it wants to exit
-      }
-    }
-    return kc === 10009 ? "back" : (KEYS[kc] || "");
-  };
-  S.remoteSeen = S.inApp;
-  var onKey = null;
-  /* fn(name) returns true when it used the key. Back that nobody uses leads out of the page. */
-  S.onKey = function (fn) { onKey = fn; };
-  document.addEventListener("keydown", function (e) {
-    var name = S.keyName(e);
-    if (!name) return;
-    S.remoteSeen = true;
-    if (onKey && onKey(name)) e.preventDefault();
-    else if (name === "back" && S.inApp) { e.preventDefault(); S.leave(); }
-  });
+  })();
   /* The remote's keys go to the page that has the focus, and in the TV's app this page sits in a frame of
      the app's own page. When that one has the focus (after the screensaver, a TV that woke up, an app
      that came back) nobody hears the remote: the game list stood there and could not be used. A page
@@ -265,7 +233,15 @@
       }
     } catch (e) { /* this TV has neither */ }
   };
-  S.leave = function () { window.parent.postMessage({ familyGames: "back" }, "*"); };
+  S.leave = function () {
+    window.parent.postMessage({ familyGames: "back" }, "*");
+    /* Samsung Tizen app: exit when Back is pressed on the first page. */
+    try {
+      if (window.tizen && window.tizen.application && window.tizen.application.getCurrentApplication) {
+        window.tizen.application.getCurrentApplication().exit();
+      }
+    } catch (e) { /* not a Tizen app or exit not allowed here */ }
+  };
   /* The nearest of ``items`` ({x, y}) from ``from`` in the direction of an arrow key. */
   S.nearest = function (items, from, key) {
     var best = null, cost = Infinity, i, dx, dy, along, aside;
