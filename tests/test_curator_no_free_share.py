@@ -7,7 +7,7 @@ import pytest
 from curator.api import CuratorAPI
 from curator.catalog import Catalog
 from curator.policy import Constraints, eligible_free_routes
-from curator.probes import ProbeOutcome
+from curator.probes import ProbeOutcome, classify_output
 from curator.provider_status import classify_http_status
 from curator.server import create_app
 from curator.store import Store
@@ -26,6 +26,19 @@ GOOGLE = ("You exceeded your current quota. * Quota exceeded for metric: generat
 ])
 def test_nothing_for_free_is_not_the_same_as_used_up(status, body, provider, state):
     assert classify_http_status(status, body, provider=provider)[0] == state
+
+
+@pytest.mark.parametrize("limit,state", [("16000", "rate_limited"), ("0", "paid_only")])
+def test_an_offer_to_upgrade_does_not_make_a_free_model_a_paid_one(limit, state):
+    said = (f"! retrying (attempt 3): Rate limit exceeded for model gemma-4 (limit: {limit} input tokens per minute on Free Tier)."
+            " Please retry in 46s or upgrade your tier at https://example.test/rate-limit.\n> a\n> b\n> c\nError: Session interrupted: user")
+    assert classify_output(said, 1).state == state
+
+
+def test_a_model_that_asks_for_credit_is_not_free(curator):
+    route = curator.catalog.routes()[0]
+    curator.probes.record_direct(str(route["id"]), "text", ProbeOutcome("credit_error", "credit_error", "Add usage credits"))
+    assert not _may_work(curator)
 
 
 @pytest.fixture

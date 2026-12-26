@@ -976,7 +976,7 @@ def test_a_throttled_route_hands_its_session_to_the_next_group(store, worktree, 
     assert THROTTLE_COOLDOWN_S > 0
 
 
-def test_a_spent_group_quota_skips_its_other_routes(store, worktree, harness, tmp_path, monkeypatch):
+def test_a_used_up_model_does_not_speak_for_its_neighbours(store, worktree, harness, tmp_path, monkeypatch):
     from tests.curator_fakes import route_row
 
     monkeypatch.chdir(tmp_path)
@@ -996,10 +996,10 @@ def test_a_spent_group_quota_skips_its_other_routes(store, worktree, harness, tm
     result = supervisor.run(job_id, plan)
 
     assert result["status"] == "awaiting_review"
-    assert [c["entry"].native_id for c in launcher.calls] == [zen_ds["native_id"], nemotron["native_id"]]
+    assert [c["entry"].native_id for c in launcher.calls] == [zen_ds["native_id"], zen_mimo["native_id"]]
     assert launcher.calls[1]["state"].continue_session_id == "ses_zen"
     rotate = next(e for e in store.events(job_id) if e["type"] == "THROTTLE_ROTATE")
-    assert rotate["payload"]["skipped"] == [zen_mimo["native_id"]]
+    assert rotate["payload"]["skipped"] == []
 
 
 def test_the_harness_launcher_continues_a_carried_session(tmp_path):

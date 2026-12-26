@@ -1984,7 +1984,8 @@ def create_app(
 
         Most cooldowns are guesses and even a stated one can end early, so a model that is
         cooling down is asked one short question after 1, 2, 4 and 8 minutes. An answer ends
-        its cooldown and wakes the jobs that can use it. Open models are not asked: that would
+        its cooldown and wakes the jobs that can use it. After that every quarter of an hour, until
+        it answers, also when the cooldown is over. Open models are not asked: that would
         only spend what jobs need. Models never asked before are asked once.
         """
         now = time.time() if now is None else now
@@ -2009,15 +2010,15 @@ def create_app(
                 continue
             if route.get("provider_id") == "local_proxy" or route.get("privacy_class") == "local":
                 continue
-            # "Only for money" is no cooldown that ends by itself: asked on, or the model would stay out.
-            closed = cooling.get(route_id, 0.0) > now or route.get("direct_probe_state") == "paid_only"
-            if not closed and route.get("direct_probe_at"):
+            # A cooldown that ran out is no answer: asked on until the model gives one. (Ten models whose daily
+            # share was back at midnight still showed as used up in the morning, because nobody asked.)
+            if cooling.get(route_id, 0.0) <= now and route.get("direct_probe_state") == "ok":
                 route_next_check.pop(route_id, None)
                 route_next_check.pop("gap:" + route_id, None)
                 continue
             if now < route_next_check.get(route_id, 0.0):
                 continue
-            if curator.probes._get_provider_endpoint_and_key(str(route.get("provider_id") or "")) is None:
+            if curator.probes.direct_address(route) is None:
                 group = str(route.get("quota_group") or route.get("provider_id"))
                 if group in by_hand:
                     continue
@@ -2026,7 +2027,7 @@ def create_app(
 
         def ask(route: dict[str, Any]) -> tuple[dict[str, Any], str]:
             try:
-                if curator.probes._get_provider_endpoint_and_key(str(route.get("provider_id") or "")) is not None:
+                if curator.probes.direct_address(route) is not None:
                     return route, str(curator.probes.probe_direct_text(route).state)
                 outcome = curator.probes.probe_text(route)
                 curator.probes.record_direct(str(route["id"]), "text", outcome)
