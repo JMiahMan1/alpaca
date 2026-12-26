@@ -75,9 +75,9 @@ def _orders(monkeypatch, done):
     def call(path, data=None, content_type="application/json"):
         if data is None:
             assert path == "/api/audio/music/jobs/j1"
-            return {"job": {"id": "j1", **next(looks)}}
+            return {"id": "j1", **next(looks)}
         asked.append((path, json.loads(data)))
-        return {"job": {"id": "j1", "status": "queued"}}
+        return {"id": "j1", "status": "queued"}
 
     monkeypatch.setattr(studio, "_call", call)
     monkeypatch.setattr(studio, "ASK_AGAIN_S", 0)

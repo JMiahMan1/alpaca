@@ -147,12 +147,12 @@ def music(a: argparse.Namespace) -> str:
 
 def _ordered(request: dict[str, Any]) -> dict[str, Any]:
     """A long piece of sound: ordered, then asked for until it is there."""
-    job = _post("/api/audio/music/jobs", request).get("job") or {}
-    while job.get("status") not in ("done", "error"):
+    job = _post("/api/audio/music/jobs", request)
+    while job.get("status") in ("queued", "running"):
         time.sleep(ASK_AGAIN_S)
-        job = _call(f"/api/audio/music/jobs/{job['id']}").get("job") or {}
-    if job["status"] == "error":
-        raise StudioError(f"it could not be made: {job.get('error')}")
+        job = _call(f"/api/audio/music/jobs/{job['id']}")
+    if job.get("status") != "done":
+        raise StudioError(f"it could not be made: {job.get('error') or job.get('status')}")
     return job
 
 
