@@ -156,18 +156,18 @@ Use one address everywhere: build the WGT with the same address as `ARCADE_PUBLI
 `scripts/build_tizen_app.py` builds an installable `.wgt` file in plain Python, without Tizen's tools. The argument is the arcade server's address (the page inside opens `/tv-home` on it):
 
 ```
-WEBOS_SERVER_ADDR=http://localhost:5001 python scripts/build_tizen_app.py
+TIZEN_SERVER_ADDR=http://localhost:5001 python scripts/build_tizen_app.py data
 ```
 or:
 ```
-python scripts/build_tizen_app.py http://localhost:5001
+python scripts/build_tizen_app.py http://localhost:5001 data
 ```
 
 The `.wgt` is a ZIP archive (MIME type `application/x-wgt`), built deterministically (fixed mtimes, so building twice gives the same bytes). It contains:
 
 - `config.xml`: tv profile, package and application id, version, landscape, internet access and the address of the games server allowed to load and navigate, the privileges for internet, `tv.inputdevice`, and power/screensaver
-- `www/index.html`: opens the server's `/tv-home` in a full-screen frame as soon as a probe picture answers. The probe is an `<img>` of the arcade's join QR (`/api/tv-home/join.svg`), since an app page has no web origin and an XHR would be refused by CORS. While the server cannot be reached it shows "Cannot reach server." with a "Try again" link and retries by itself every 15 s. Launch parameters are read from `webOSSystem.launchParams` (JSON text) at start and from `event.detail` at `webOSRelaunch`; `contentTarget` (or `url`) names the page to show, for example a game's `/tv/<code>`; only pages of the configured server (same scheme, host and port) are opened. The back key leads from a game to `/tv-home`, and from there out of the app.
-- `www/icon.png` (80x80) and `www/icon@2x.png` (120x120): drawn by the script with Pillow (same drawn icon as the LG app, code shared, not copied)
+- `index.html`: opens the server's `/tv-home` in a full-screen frame as soon as a probe picture answers. The probe is an `<img>` of the arcade's join QR (`/api/tv-home/join.svg`), since an app page has no web origin and an XHR would be refused by CORS. While the server cannot be reached it shows "Cannot reach server." with a "Try again" link and retries by itself every 15 s. Launch parameters are read from `webOSSystem.launchParams` (JSON text) at start and from `event.detail` at `webOSRelaunch`; `contentTarget` (or `url`) names the page to show, for example a game's `/tv/<code>`; only pages of the configured server (same scheme, host and port) are opened. The back key leads from a game to `/tv-home`, and from there out of the app.
+- `icon.png` (80x80) and `icon@2x.png` (120x120): drawn by the script with Pillow (same drawn icon as the LG app, code shared, not copied)
 
 Building and installing on Samsung TV Tizen:
 
