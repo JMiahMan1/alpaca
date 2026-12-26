@@ -2440,7 +2440,16 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             "report_summary": self._report_summary(data),
             "is_local_model": is_local_model(job.get("model"), job.get("model_provider_id")),
             "log_tail": self._log_tail(job["id"], log_lines),
+            "look_back": self._look_back(job["id"]),
         }
+
+    def _look_back(self, job_id: str) -> dict[str, Any] | None:
+        """What was found when this merged work was read once more, and which job repairs it."""
+        row = self.store.fetchone("SELECT * FROM look_backs WHERE job_id=?", (job_id,))
+        if row is None:
+            return None
+        return {"state": row["state"], "at": row["updated_at"], "detail": row["detail"], "repair_job_id": row["repair_job_id"] or None,
+                "fault": json.loads(row["fault_json"]) if row["fault_json"] else None}
 
     def jobs_overview(
         self,

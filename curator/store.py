@@ -862,6 +862,24 @@ def _migration_028(conn: sqlite3.Connection) -> None:
     conn.executescript("ALTER TABLE jobs ADD COLUMN findings_json TEXT;")
 
 
+def _migration_029(conn: sqlite3.Connection) -> None:
+    # What came of reading merged work once more (curator/look_back.py).
+    conn.executescript(
+        """
+        CREATE TABLE look_backs (
+            job_id TEXT PRIMARY KEY REFERENCES jobs(id),
+            state TEXT NOT NULL,
+            reviewer TEXT NOT NULL DEFAULT '',
+            fault_json TEXT NOT NULL DEFAULT '',
+            detail TEXT NOT NULL DEFAULT '',
+            repair_job_id TEXT NOT NULL DEFAULT '',
+            asked INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -891,6 +909,7 @@ _MIGRATIONS: Sequence = (
     _migration_026,
     _migration_027,
     _migration_028,
+    _migration_029,
 )
 
 # Reminder bounds enforced by the store; the HTTP layer validates first so a
