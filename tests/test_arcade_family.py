@@ -584,3 +584,33 @@ def test_every_real_family_game_has_og_tags(monkeypatch):
     finally:
         real_family.SOURCE_DIR = old_src
         arcade_app._OG_IMAGE_CACHE.clear()
+
+
+def test_og_image_ignores_spoofed_host_headers(env, monkeypatch):
+    """A crafted Host/X-Forwarded-Host must not change og:image."""
+    monkeypatch.setenv("ARCADE_PUBLIC_URL", "https://games.example.com")
+    env["family"].sync()
+    r = env["client"].get(
+        "/play/family-cloud-hop?room=ROOM1",
+        headers={
+            "Host": "evil.example",
+            "X-Forwarded-Host": "evil.example",
+            "X-Forwarded-Proto": "http",
+        },
+    )
+    assert r.status_code == 200
+    og = _og_tags(r.get_data(as_text=True))
+    assert og["og:image"] == "https://games.example.com/og/family/cloud-hop.png"
+    assert "evil.example" not in og["og:image"]
+
+
+def test_og_tags_omitted_when_public_url_not_configured(env, monkeypatch):
+    """Without a configured public address, no relative og:image is emitted."""
+    monkeypatch.delenv("ARCADE_PUBLIC_URL", raising=False)
+    env["family"].sync()
+    r = env["client"].get("/play/family-cloud-hop?room=ROOM1")
+    assert r.status_code == 200
+    html = r.get_data(as_text=True)
+    assert 'property="og:image"' not in html
+    assert 'name="twitter:card"' not in html
+    assert 'property="og:title"' not in html
