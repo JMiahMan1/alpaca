@@ -79,6 +79,7 @@ def test_two_reviewers_agree_and_a_job_repairs_it(world):
     assert files == ["a.txt", "b.txt", "later.txt"], "it reads the project as it is today"
     world.looker.tick()
     assert [one[0] for one in world.asked] == ["one", "two"] and "the last word is lost" in world.asked[1][1]
+    assert all("counts only with proof" in one[1] for one in world.asked), "what a device does is not taken from memory"
     assert world.row["state"] == "confirmed" and world.row["repair_job_id"] == "job_2"
     [order] = world.submitted
     assert "the last word is lost" in order["brief"] and "it drops the end" in order["brief"] and "see it fail" in order["brief"]
