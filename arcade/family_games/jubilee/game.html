@@ -849,6 +849,20 @@
   .jb-deed .mtag { color: #b91c1c; display: inline-flex; align-items: center; gap: 3px; } .jb-deed .mtag .jb-ui { width: 12px; height: 12px; }
   .jb-deed.mortgaged { opacity: .7; }
   .jb-empty { padding: 14px; border-radius: 12px; border: 1px dashed var(--line); color: #cbb9ff; font-weight: 700; font-size: 13.5px; line-height: 1.45; }
+  /* Four or more beside the board: two in a row, so a name stays in one piece. */
+  @media (orientation: landscape) and (min-width: 900px) and (min-height: 600px) {
+    #jb-players:has(> :nth-child(4)) { display: grid; grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); overflow: visible; }
+  }
+  .jb-table { display: none; }
+  @media (min-width: 1000px) and (min-height: 640px) {
+    .jb-table { display: block; margin-top: 16px; }
+    .jb-table h3 { margin: 14px 0 6px; font-size: 13px; font-weight: 900; letter-spacing: .06em; text-transform: uppercase; color: var(--gold2); }
+    .jb-other { display: flex; gap: 12px; padding: 8px 10px; border-radius: 10px; font-size: 14px; line-height: 1.5; }
+    .jb-other:nth-of-type(odd) { background: rgba(255,255,255,.05); }
+    .jb-other b { flex: 0 0 34%; overflow-wrap: anywhere; } .jb-other span { flex: 1; min-width: 0; font-weight: 700; color: #d9d0ff; } .jb-other u { text-decoration: none; }
+    .jb-other i { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 5px; border: 1px solid rgba(255,255,255,.5); }
+    .jb-table .jb-logline { font-size: 14px; }
+  }
   .jb-bankline { margin-top: 10px; font-size: 11.5px; font-weight: 800; color: #8f82c2; text-align: center; letter-spacing: .04em; }
   #jb-tabbody { padding-bottom: 72px; }
   @media (min-width: 820px) { #jb-tabbody { padding-bottom: 12px; } }
@@ -2397,7 +2411,7 @@ $('jb-exit').innerHTML = ui('close');
       + '<div><small>Net worth</small><b>$' + fmt(mine.net_worth || 0) + '</b></div>'
       + '<div><small>Deeds</small><b>' + deeds.length + '</b></div>'
       + (mine.jail_cards ? '<div><small>Get-out cards</small><b>' + mine.jail_cards + '</b></div>' : '') + '</div>';
-    if (!deeds.length) return html + '<div class="jb-empty">No land yet. Buy what you land on, and own a whole colour group to start building.</div>';
+    if (!deeds.length) return html + '<div class="jb-empty">No land yet. Buy what you land on, and own a whole colour group to start building.</div>' + tableTalk();
     html += '<div class="jb-deeds">';
     deeds.forEach(function (sp) {
       var built = sp.houses === 5 ? 'Hotel' : sp.houses ? sp.houses + (sp.houses > 1 ? ' houses' : ' house') : sp.kind === 'street' ? 'No buildings' : sp.kind === 'railroad' ? 'Road' : 'Utility';
@@ -2406,7 +2420,20 @@ $('jb-exit').innerHTML = ui('close');
         + '<span class="band" style="background:' + spaceColor(sp) + '">' + esc(sp.name) + '</span>'
         + '<span class="meta"><span>' + built + '</span>' + (sp.mortgaged ? '<span class="mtag">' + ui('lock') + ' Mortgaged</span>' : rent ? '<span>' + rent + '</span>' : '') + '</span></button>';
     });
-    return html + '</div><div class="jb-bankline">Bank: ' + fmt(room.bank_houses) + ' houses · ' + fmt(room.bank_hotels) + ' hotels left</div>';
+    return html + '</div><div class="jb-bankline">Bank: ' + fmt(room.bank_houses) + ' houses · ' + fmt(room.bank_hotels) + ' hotels left</div>' + tableTalk();
+  }
+  /* A tablet or a computer has room under My Land (a phone does not show this): who owns what, and what just happened. */
+  function tableTalk() {
+    var room = state.room, me = meSeat(), html = '';
+    (room.players || []).forEach(function (p, seat) {
+      if (seat === me || p.bankrupt) return;
+      var land = (room.board || []).filter(function (sp) { return sp.owner === seat; });
+      html += '<div class="jb-other"><b>' + esc(p.name) + '</b><span>' + (land.length
+        ? land.map(function (sp) { return '<i style="background:' + spaceColor(sp) + '"></i>' + esc(sp.name) + (sp.houses === 5 ? ' (hotel)' : sp.houses ? ' (' + sp.houses + ')' : ''); }).join('<u>, </u>')
+        : 'No land yet') + '</span></div>';
+    });
+    var log = (room.log || []).slice(-6).reverse().map(function (l) { return '<div class="jb-logline">' + esc(l) + '</div>'; }).join('');
+    return '<div class="jb-table"><h3>The others</h3>' + html + (log ? '<h3>Just now</h3>' + log : '') + '</div>';
   }
 
   function renderTradesTab() {
