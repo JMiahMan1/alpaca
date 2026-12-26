@@ -431,7 +431,7 @@ OpenCodeRun = Callable[[list[str], str], tuple[int, str]]
 
 
 def _run_opencode(argv: list[str], cwd: str) -> tuple[int, str]:
-    result = subprocess.run(["opencode", *argv], cwd=cwd, capture_output=True, text=True, timeout=120)
+    result = subprocess.run(["opencode", *argv], cwd=cwd, capture_output=True, text=True, errors="replace", timeout=120)
     return result.returncode, result.stdout
 
 

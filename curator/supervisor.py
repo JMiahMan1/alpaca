@@ -586,7 +586,7 @@ def _exclude_from_git(worktree: str, name: str) -> None:
         out = subprocess.run(
             ["git", "-C", worktree, "rev-parse", "--git-path", "info/exclude"],
             capture_output=True,
-            text=True,
+            text=True, errors="replace",
             timeout=10,
             check=True,
         ).stdout.strip()

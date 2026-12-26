@@ -205,7 +205,7 @@ def ensure_detached_worktree(repo_root: str, worktree_path: str) -> str:
     proc = subprocess.run(
         ["git", "-C", repo_root, "worktree", "add", "--detach", str(wt), "HEAD"],
         capture_output=True,
-        text=True,
+        text=True, errors="replace",
         timeout=30,
     )
     if proc.returncode != 0:

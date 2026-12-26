@@ -37,7 +37,7 @@ class HarnessInfo:
         if not shutil.which(bin_name):
             return "not installed"
         try:
-            res = subprocess.run([bin_name, "--version"], capture_output=True, text=True, timeout=3.0)
+            res = subprocess.run([bin_name, "--version"], capture_output=True, text=True, errors="replace", timeout=3.0)
             if res.returncode == 0:
                 out = (res.stdout or res.stderr).strip()
                 return out.splitlines()[0] if out else "unknown"

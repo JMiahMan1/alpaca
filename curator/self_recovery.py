@@ -221,7 +221,7 @@ def original_brief(text: str) -> str:
 
 def _git(worktree: str, *args: str) -> str:
     try:
-        result = subprocess.run(["git", *args], cwd=worktree, capture_output=True, text=True, timeout=30)
+        result = subprocess.run(["git", *args], cwd=worktree, capture_output=True, text=True, errors="replace", timeout=30)
     except (OSError, subprocess.SubprocessError):
         return ""
     return result.stdout.strip() if result.returncode == 0 else ""

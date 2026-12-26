@@ -86,7 +86,7 @@ def run_git_status(cwd: str | Path, *args: str, timeout: float = 30.0) -> tuple[
             ["git", *args],
             cwd=str(cwd),
             capture_output=True,
-            text=True,
+            text=True, errors="replace",
             timeout=timeout,
         )
         return result.returncode, result.stdout, result.stderr

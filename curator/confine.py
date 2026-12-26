@@ -295,7 +295,7 @@ def _find_git_dirs(folder: Path) -> tuple[Path | None, Path | None]:
     try:
         result = subprocess.run(
             ["git", "rev-parse", "--git-dir", "--git-common-dir"],
-            cwd=str(folder), capture_output=True, text=True, timeout=5,
+            cwd=str(folder), capture_output=True, text=True, errors="replace", timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None, None

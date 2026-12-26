@@ -224,7 +224,7 @@ def read_checks_file(worktree: str, base_sha: str | None) -> ChecksFile | None:
             ["git", "show", f"{base_sha}:.curator/checks.json"],
             cwd=worktree,
             capture_output=True,
-            text=True,
+            text=True, errors="replace",
             timeout=30,
         )
         if result.returncode != 0:
@@ -357,7 +357,7 @@ def run_check(
             cwd=str(cwd),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
+            text=True, errors="replace",
             env=env,
             start_new_session=True,
         )

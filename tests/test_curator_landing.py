@@ -1,4 +1,5 @@
 """Approved work lands by itself, with real git repositories and a stand-in for GitHub's check results."""
+import shutil
 import subprocess
 
 import pytest
@@ -269,3 +270,14 @@ def test_merged_work_can_not_be_taken_back(world):
     world.landing.tick()
     world.later()
     assert world.state == "merged" and world.landing.on_the_way(world.job) == "" and not world.landing.take_back(world.job)
+
+
+def test_finished_work_whose_folder_is_gone_does_not_hold_up_the_others(world):
+    """Its place was held for hours: there was no folder to delete the branch from, and every pass failed there."""
+    world.landing.tick()
+    world.runs = "running"
+    world.approve("accepted_with_fixes", 2)
+    shutil.rmtree(world.work)
+    world.later()
+    assert world.state == "reviewed again"
+    assert world.main("for-each-ref", "--format=%(refname:short)") == "main"

@@ -52,7 +52,7 @@ def _run_git(args: list[str], *, cwd: str | Path | None = None, timeout: float =
             ["git", *args],
             cwd=str(cwd) if cwd is not None else None,
             capture_output=True,
-            text=True,
+            text=True, errors="replace",
             timeout=timeout,
             check=False,
         )

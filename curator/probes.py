@@ -731,7 +731,7 @@ def _run_cli_probe(native_id: str, prompt: str, timeout: float, cwd: str) -> Com
         cwd=cwd or None,
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        text=True,
+        text=True, errors="replace",
         timeout=timeout,
     )
     return CommandResult([OPENCODE_BIN, "run"], proc.returncode, proc.stdout, proc.stderr)
