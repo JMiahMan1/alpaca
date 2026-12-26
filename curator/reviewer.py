@@ -906,6 +906,19 @@ def collect_review_context(
     }
 
 
+_TEST_PATH = re.compile(r"^\+\+\+ b/(?:.*/)?(?:tests?|e2e|__tests__)/|^\+\+\+ b/.*(?:\.(?:spec|test)\.\w+|/test_\w+\.py)$", re.MULTILINE)
+
+# Three jobs in a row handed in passing tests that opened the first tab four times over, or read an empty page.
+TESTS_BLOCK = (
+    "## Do the tests reach what they name\n"
+    "A passing test proves nothing when it looks at the wrong place. For each new or changed test, read the code it"
+    " runs and answer: does it really open every page, tab, view or case it names, and does it check that it arrived;"
+    " does the invented server data have the fields the code reads, so the page is filled and not empty; does an"
+    " exception list, a skip or a caught error hide a fault; would it fail without the change. A no is a high"
+    " finding: name the test and what it really looks at.\n\n"
+)
+
+
 def build_review_prompt(ctx: dict[str, Any]) -> str:
     """Ask the reviewer for strict JSON only: verdict, summary, issues."""
     test_failure_flags = ctx.get("test_failure_flags") or []
@@ -956,6 +969,7 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
         " to put them back as they were.\n"
         "A branch that is behind the main branch is not an issue: it is merged with the newest one and tested again"
         " before it lands. Name a fault only when you have seen it in the files, never as something to confirm.\n\n"
+        f"{TESTS_BLOCK if _TEST_PATH.search(ctx.get('diff') or '') else ''}"
         f"## Brief (truncated to {BRIEF_MAX_CHARS} chars)\n{ctx.get('brief', '')}\n\n"
         f"## Git diff {ctx.get('base_sha', '')}..{ctx.get('commit_sha', 'HEAD')}\n{ctx.get('diff', '')}\n\n"
         f"## Git log\n{ctx.get('log', '')}\n\n"

@@ -1756,3 +1756,19 @@ def test_answers_that_cannot_be_used_do_count_as_attempts(tmp_path, monkeypatch)
 
     assert curator.ai_review_job(job_id, auto_fixup=False)["status"] == "reviewer_failed"
     assert len(calls) == MAX_REVIEWER_ATTEMPTS
+
+
+@pytest.mark.parametrize(
+    ("path", "asked"),
+    [
+        ("services/ui/e2e/layout/notes-labels.spec.ts", True),
+        ("tests/test_store.py", True),
+        ("src/test/Notes.test.tsx", True),
+        ("src/pages/Notes.tsx", False),
+        ("src/latest/notes.py", False),
+    ],
+)
+def test_the_reviewer_is_asked_whether_tests_reach_what_they_name(path, asked):
+    prompt = build_review_prompt({"brief": "x", "diff": f"--- a/{path}\n+++ b/{path}\n@@ -0,0 +1 @@\n+x\n", "lessons": "\n\n## Lessons\nL1"})
+    assert ("Do the tests reach what they name" in prompt) is asked
+    assert prompt.index("## Lessons") < prompt.index("## Brief")
