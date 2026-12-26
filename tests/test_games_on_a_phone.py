@@ -264,3 +264,14 @@ def test_the_computer_is_as_strong_as_asked(client, asked, played):
     room = client.post("/api/checkers/rooms", json={"mode": "ai", "name": "Anna", "ai_level": asked}).get_json()["room"]
     assert room["ai_level"] == played
     assert room["players"]["black"]["name"] == "Computer"
+
+
+@pytest.mark.parametrize(("width", "height"), [(320, 568), (740, 360)])
+def test_an_invitation_to_checkers_fits_the_phone(phone_page, width: int, height: int) -> None:
+    """Held sideways, "Send the invitation" used to lie below the edge."""
+    page = phone_page("checkers", width, height, start='text="Invite a friend"')
+    page.wait_for_selector('[data-ck="copy"]')
+    page.wait_for_timeout(300)
+    for what in ("code", "copy", "ai", "tv", "cancel"):
+        box = page.eval_on_selector(f'[data-ck="{what}"]', "n => { const b = n.getBoundingClientRect(); return [b.top, b.bottom, innerHeight]; }")
+        assert box[0] >= 0 and box[1] <= box[2], (what, box)
