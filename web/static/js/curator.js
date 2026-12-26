@@ -1004,6 +1004,7 @@ function renderRatingsPanelHtml(data, state) {
         { key: 'accuracy', label: 'Accuracy' },
         { key: 'completeness', label: 'Completeness' },
         { key: 'findings_confirmed', label: 'Confirmed findings' },
+        { key: 'no_work', label: 'Hands in no work' },
     ];
     const heading = (col) => {
         const active = sortColumn === col.key;
@@ -1041,6 +1042,7 @@ function renderRatingsPanelHtml(data, state) {
                     <td data-label="Accuracy" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.accuracy, 'accuracy'))}</td>
                     <td data-label="Completeness" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.completeness, 'completeness'))}</td>
                     <td data-label="Confirmed findings" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.findings_confirmed, 'findings_confirmed'))}</td>
+                    <td data-label="Hands in no work" class="curator-costs-num">${escapeHtml(ratingsFormatValue(m.no_work, 'no_work'))}</td>
                 </tr>`;
     }).join('');
 
@@ -1060,6 +1062,7 @@ function renderRatingsPanelHtml(data, state) {
                     ${line('Accuracy', ratingsFormatValue(m.accuracy, 'accuracy'))}
                     ${line('Completeness', ratingsFormatValue(m.completeness, 'completeness'))}
                     ${line('Confirmed findings', ratingsFormatValue(m.findings_confirmed, 'findings_confirmed'))}
+                    ${line('Hands in no work', ratingsFormatValue(m.no_work, 'no_work'))}
                 </article>`;
     }).join('');
 
