@@ -21,6 +21,8 @@ from .provider_status import provider_vision_caveat
 from .router import MAX_COOLDOWN_S
 from .scoring import (
     KINDS,
+    NOWORK_MOSTLY_RATE,
+    NOWORK_WINDOW_DAYS,
     SCORING_VERSION,
     STRENGTH_ORDER,
     Candidate,
@@ -29,6 +31,7 @@ from .scoring import (
     family_of_route,
     is_free_route,
     job_track_record,
+    no_work_record,
     rank_candidates,
     seed_observations,
     track_key,
@@ -800,6 +803,24 @@ def select(
         # better one can run the job now, so that the job never waits for one.
         last_choice = {str(route.get("id")): hopeless(route) for route in floor_eligible if hopeless(route)}
         eligible = floor_eligible
+
+    # A route that keeps taking real jobs of this kind and handing in nothing
+    # also goes to the end of the line for that kind (Dec 2026: one free model
+    # burned its turns again and again while the provider answered fine). The
+    # tally says "unknown" with too few tries, and one success moves the route
+    # back up at once, so it is never shut out of the roster. Its reason is the
+    # specific per-kind one: it counts tries, so it replaces the vaguer one.
+    nowork = no_work_record(store, now_epoch=now_epoch, window_days=NOWORK_WINDOW_DAYS)
+    for route in eligible:
+        record = nowork.get((str(route.get("id")), kind_for_floor))
+        if record is None:
+            continue
+        if record.last_ok or record.rate == "unknown":
+            continue
+        if isinstance(record.rate, float) and record.rate >= NOWORK_MOSTLY_RATE:
+            last_choice[str(route.get("id"))] = (
+                f"hands in no work: {record.no_work} of {record.tries} tries in the last {NOWORK_WINDOW_DAYS} days"
+            )
 
     # If no eligible routes remain after capability floor, fail early with clear reason.
     if not eligible:

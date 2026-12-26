@@ -2289,10 +2289,11 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         Per-model: output tokens per second, median time to finish a job,
         finished jobs, share of work accepted without fixes (accuracy),
         share finished with all checks passing (completeness), confirmed
-        reviewer findings, and an all-round score. Plus the best writer,
-        reviewer, fastest, and all-round model. ``kind`` selects a single
-        winner category (writer, reviewer, fastest, allround) or ``all``
-        for all four.
+        reviewer findings, tries that handed in no work ("hands in no work:
+        7 of 9 tries", "unknown" with too few tries), and an all-round score.
+        Plus the best writer, reviewer, fastest, and all-round model.
+        ``kind`` selects a single winner category (writer, reviewer, fastest,
+        allround) or ``all`` for all four.
 
         One query per table, not one per model. Read-only: it never writes.
         Unknown values are reported as ``"unknown"``, never zero.

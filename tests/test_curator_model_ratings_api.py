@@ -28,14 +28,14 @@ def store(tmp_path):
     store.close()
 
 
-def attempt(store, job_id, route_id, minutes, error_class, *, days_ago=0.5, tokens_out=None, running=False):
+def attempt(store, job_id, route_id, minutes, error_class, *, days_ago=0.5, tokens_out=None, running=False, kind=None, anchor=None):
     if store.fetchone("SELECT id FROM jobs WHERE id=?", (job_id,)) is None:
         store.execute(
-            "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, state, created_at, updated_at)"
-            " VALUES (?, 'local', '/tmp/w', '', 1, 'done', ?, ?)",
-            (job_id, NOW.isoformat(), NOW.isoformat()),
+            "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, kind, state, created_at, updated_at)"
+            " VALUES (?, 'local', '/tmp/w', '', 1, ?, 'done', ?, ?)",
+            (job_id, kind, NOW.isoformat(), NOW.isoformat()),
         )
-    start = NOW - timedelta(days=days_ago)
+    start = (anchor or NOW) - timedelta(days=days_ago)
     ended = None if running else (start + timedelta(minutes=minutes))
     store.execute(
         "INSERT INTO attempts (id, job_id, route_id, attempt_number, started_at, ended_at, error_class, tokens_out)"
@@ -172,3 +172,35 @@ def test_bad_period_returns_422(store, tmp_path):
 def test_bad_kind_returns_422(store, tmp_path):
     response = client(store, tmp_path).get("/api/models/ratings?kind=nonsense")
     assert response.status_code == 422
+
+
+def test_hands_in_no_work_is_shown_per_model(store, tmp_path):
+    seed_route(store, "lazy", native_id="opencode/lazy-40b-free")
+    seed_route(store, "keen", native_id="opencode/keen-40b-free")
+    # lazy: three real tries, all handing in nothing (7-day window, no
+    # provider fault involved). keen: one idle try, too few to judge. The
+    # attempts are anchored to now so they sit inside the live 7-day window.
+    import time
+
+    for index in range(3):
+        attempt(store, f"jl{index}", "lazy", 30, "no_progress", kind="backend_agentic",
+                anchor=datetime.fromtimestamp(time.time(), tz=UTC))
+    attempt(store, "jk1", "keen", 30, "no_progress", kind="backend_agentic",
+            anchor=datetime.fromtimestamp(time.time(), tz=UTC))
+
+    body = client(store, tmp_path).get("/api/models/ratings?period=all").json()
+    models = {m["model"]: m for m in body["models"]}
+    assert models["lazy-40b"]["no_work"] == "3 of 3 tries"
+    assert (models["lazy-40b"]["no_work_tries"], models["lazy-40b"]["no_work_count"]) == (3, 3)
+    # Too few tries say "unknown", never 0: they are left out of the count.
+    assert models["keen-40b"]["no_work"] == UNKNOWN
+    assert models["keen-40b"]["no_work_tries"] == 0
+
+
+def test_a_model_with_no_tries_reports_unknown_no_work(store, tmp_path):
+    seed_route(store, "a", native_id="nvidia/acme/quick-30b")
+    attempt(store, "j1", "a", 30, "ok", tokens_out=300)
+
+    body = client(store, tmp_path).get("/api/models/ratings?period=all").json()
+    models = {m["model"]: m for m in body["models"]}
+    assert models["quick-30b"]["no_work"] == UNKNOWN

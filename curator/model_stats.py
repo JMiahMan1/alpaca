@@ -27,6 +27,7 @@ from .scoring import (
     REVIEW_FAILED,
     REVIEW_PASSED,
     job_track_record,
+    no_work_record,
     track_key,
 )
 from .store import iso_to_epoch
@@ -62,6 +63,18 @@ class ModelStats:
     findings_confirmed: int
     jobs_worked: int = 0
     all_round_score: float | str = UNKNOWN
+    #: Real tries of the last days that can be judged either way, and how many
+    #: ended without any change in the worktree. 0 tries stays ``unknown``:
+    #: never shown as "0 of 0", which would read as a clean record.
+    no_work_tries: int = 0
+    no_work_count: int = 0
+
+    @property
+    def no_work_display(self) -> str:
+        """``7 of 9 tries`` handed in no work, or ``unknown`` with too few tries."""
+        if self.no_work_tries <= 0:
+            return UNKNOWN
+        return f"{self.no_work_count} of {self.no_work_tries} tries"
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -75,6 +88,9 @@ class ModelStats:
             "completeness": self.completeness,
             "findings_confirmed": self.findings_confirmed,
             "all_round_score": self.all_round_score,
+            "no_work": self.no_work_display,
+            "no_work_tries": self.no_work_tries,
+            "no_work_count": self.no_work_count,
         }
 
 
@@ -139,6 +155,22 @@ def model_stats(
 
     route_keys = _route_keys(store)
 
+    # No-work tries per route and kind over the last days (scoring's tally),
+    # aggregated per model across kinds for the ratings display. A record with
+    # too few tries is "unknown": it contributes nothing rather than a made-up
+    # count, so the model line never reads "1 of 1 tries" as a verdict.
+    nowork = no_work_record(store, now_epoch=now, window_days=min(window_days, 7))
+    model_no_work_tries: dict[str, int] = {}
+    model_no_work_count: dict[str, int] = {}
+    for (route_id, _kind), record in nowork.items():
+        if record.rate == UNKNOWN:
+            continue
+        key = route_keys.get(str(route_id))
+        if not key:
+            continue
+        model_no_work_tries[key] = model_no_work_tries.get(key, 0) + record.tries
+        model_no_work_count[key] = model_no_work_count.get(key, 0) + record.no_work
+
     # Finished attempts within the window, with output tokens: one query, not
     # one per model. error_class='ok' already excludes provider limits; ended_at
     # excludes interrupted (still running) attempts.
@@ -199,6 +231,8 @@ def model_stats(
             accuracy=UNKNOWN,
             completeness=UNKNOWN,
             findings_confirmed=0,
+            no_work_tries=model_no_work_tries.get(model, 0),
+            no_work_count=model_no_work_count.get(model, 0),
         )
         if model_seconds.get(model, 0.0) > 0 and model_tokens.get(model, 0.0) > 0:
             stats[model].tokens_per_second = round(model_tokens[model] / model_seconds[model], 4)

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from .store import Store, new_id, utc_now_iso
+from .store import Store, iso_to_epoch, new_id, utc_now_iso
 
 SCORING_VERSION = 1
 PRIOR_WEIGHT = 2.0
@@ -267,6 +267,142 @@ def track_points(record: TrackRecord | None, reference: float) -> float:
 
 #: Jobs a local model must have finished before its speed counts: one quick job proves nothing.
 LOCAL_SPEED_MIN_FINISHED = 3
+
+
+# Models that keep doing nothing (Dec 2026: one free model took jobs again and
+# again, used its turns, and handed in no change, while the provider was fine).
+#: How far back the no-work tally looks: recent behavior only.
+NOWORK_WINDOW_DAYS = 7
+#: Fewer determinate tries than this say "unknown", never a rate of 0.
+NOWORK_MIN_TRIES = 3
+#: A route that ends without handing in work at least this often, with enough
+#: tries, goes to the end of the line for that kind of work.
+NOWORK_MOSTLY_RATE = 0.5
+
+#: Attempts that say nothing about the model: the provider, a person, or an
+#: operator restart ended them, so they are neither a try with work nor one
+#: without. Mirrors the provider/cooldown classes in :mod:`curator.router` plus
+#: the classes recorded for orphaned attempts on shutdown (``close_orphaned_attempts``).
+NOWORK_EXCLUDED_CLASSES = frozenset({
+    "paid_only", "capacity_limited", "rate_limited", "quota_exhausted", "unavailable",
+    "credit_error", "auth_error", "transport_error", "transport_error_exhausted",
+    "slow_first_word", "too_large", "safety_blocked",
+    "cancelled", "interrupted", "maintenance_stop", "needs_human", "unknown",
+})
+#: The one terminal class that by definition handed in nothing: the watchdog
+#: ended the attempt with no commit and no worktree edit.
+NOWORK_NO_PROGRESS_CLASS = "no_progress"
+
+
+@dataclass
+class NoWorkRecord:
+    """Determinate tries for one route on one kind of work, and how many handed in nothing.
+
+    ``tries`` counts only attempts with a determinate outcome: the model either
+    finished the job (``ok``) or provably handed in no change. Attempts whose
+    outcome cannot be read either way (stalled, looping, timed out) stay out,
+    so the rate is never guessed.
+    """
+
+    route_id: str
+    kind: str
+    tries: int = 0
+    no_work: int = 0
+    #: True when the most recent determinate attempt finished its job: one
+    #: success moves the route back up immediately.
+    last_ok: bool = False
+
+    @property
+    def rate(self) -> float | str:
+        """Share of tries that handed in no work; "unknown" with too few tries."""
+        if self.tries < NOWORK_MIN_TRIES:
+            return "unknown"
+        return round(self.no_work / self.tries, 4)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "route_id": self.route_id,
+            "kind": self.kind,
+            "tries": self.tries,
+            "no_work": self.no_work,
+            "last_ok": self.last_ok,
+            "rate": self.rate,
+        }
+
+
+def no_work_record(store: Store, *, now_epoch: float | None = None,
+                   window_days: int = NOWORK_WINDOW_DAYS) -> dict[tuple[str, str], NoWorkRecord]:
+    """Per route and kind: how often recent real attempts handed in no change.
+
+    An attempt counts when it ended on its own (no provider fault, limit,
+    person stop, maintenance, or restart) on a real work job (the seven public
+    kinds; test runs and benchmarks are not kinds here). It is a no-work try
+    when the job provably got no change from it: the no-progress watchdog
+    ended it, or verification failed for lack of any commit since the job's
+    base (a post-commit verification failure - which emits a VERIFICATION_FAILED
+    event - is not a no-work try; the model did hand work in).
+    """
+    now = now_epoch if now_epoch is not None else time.time()
+    since = datetime.fromtimestamp(now - window_days * 86400, UTC).isoformat()
+    rows = store.fetchall(
+        "SELECT a.id, a.job_id, a.route_id, a.started_at, a.ended_at, a.error_class, j.kind"
+        " FROM attempts a JOIN jobs j ON j.id = a.job_id"
+        " WHERE a.started_at >= ? AND a.ended_at IS NOT NULL",
+        (since,),
+    )
+    kinds = set(KINDS)
+    kept: list[dict[str, Any]] = []
+    job_ids: set[str] = set()
+    for row in rows:
+        if row["error_class"] in NOWORK_EXCLUDED_CLASSES:
+            continue
+        if str(row["kind"] or "") not in kinds:
+            continue
+        kept.append(dict(row))
+        job_ids.add(str(row["job_id"]))
+
+    # One commit-verification fact per job: which attempts saw a VERIFICATION_FAILED
+    # event. That event only exists when the model had committed work and the
+    # verification of that work failed, so its attempts are not no-work tries.
+    verified: dict[str, set[str]] = {}
+    if job_ids:
+        marks = ",".join("?" for _ in job_ids)
+        for row in store.fetchall(
+            "SELECT je.job_id, je.payload_json, je.created_at FROM job_events je"
+            f" WHERE je.type='VERIFICATION_FAILED' AND je.job_id IN ({marks})",
+            tuple(sorted(job_ids)),
+        ):
+            event_at = iso_to_epoch(str(row["created_at"] or ""))
+            for attempt in kept:
+                if attempt["job_id"] != row["job_id"] or attempt["error_class"] != "verification_failed":
+                    continue
+                ended = iso_to_epoch(str(attempt["ended_at"] or ""))
+                if ended is None or event_at is None:
+                    continue
+                if event_at >= ended:
+                    verified.setdefault(str(attempt["id"]), set()).add(str(row["job_id"]))
+
+    records: dict[tuple[str, str], NoWorkRecord] = {}
+    ordered = sorted(kept, key=lambda row: str(row["ended_at"]))
+    for row in ordered:
+        error_class = str(row["error_class"] or "")
+        # Only determinate outcomes count: the model either finished the job
+        # or provably handed in no change. stalled, looping and timeout are
+        # left out because they prove neither.
+        if error_class not in ("ok", NOWORK_NO_PROGRESS_CLASS, "verification_failed"):
+            continue
+        key = (str(row["route_id"]), str(row["kind"]))
+        record = records.get(key)
+        if record is None:
+            record = records.setdefault(key, NoWorkRecord(route_id=key[0], kind=key[1]))
+        record.tries += 1
+        if error_class == NOWORK_NO_PROGRESS_CLASS:
+            record.no_work += 1
+        elif error_class == "verification_failed" and str(row["id"]) not in verified:
+            # Exit zero or a failed check with no commit since the base: nothing handed in.
+            record.no_work += 1
+        record.last_ok = error_class == "ok"  # the newest try decides, not one good try days ago
+    return records
 
 
 def minutes_to_approval(record: TrackRecord | None, reference: float, pass_rate: float) -> float:
