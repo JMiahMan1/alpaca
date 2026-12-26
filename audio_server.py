@@ -1480,10 +1480,58 @@ async def _sheets_of_a_song(job: dict) -> None:
                    "elapsed_s": round(time.perf_counter() - started, 2), "report": report}
 
 
+def _ask_for_talk(order: dict) -> dict:
+    """{lines: [{audio_b64}], details} from the proxy, which clears both cards for it."""
+    import urllib.error
+    import urllib.request
+
+    call = urllib.request.Request(f"{SONG_ENGINE_URL}/v1/audio/talk", json.dumps(order).encode(), {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(call, timeout=TALK_TIMEOUT_S) as answer:
+            return json.loads(answer.read())
+    except urllib.error.HTTPError as error:
+        raise _SongEngineAway(f"{error.code}: {error.read().decode(errors='replace')[:300]}") from error
+    except OSError as error:
+        raise _SongEngineAway(str(error)) from error
+
+
+async def _spoken_conversation(job: dict) -> None:
+    """A podcast or a scene: every line in its person's voice, joined into one sound."""
+    import numpy as np
+
+    import audio_edit
+    import talk_voices
+
+    order, started = job["request"]["talk"], time.perf_counter()
+    job["progress"] = {"done": 0, "total": 1, "section": "speaking"}
+    for again in range(3):
+        try:
+            answer = await asyncio.to_thread(_ask_for_talk, order)
+            break
+        except _SongEngineAway as error:
+            if again == 2:
+                raise RuntimeError(f"the conversation could not be spoken: {error}") from error
+            # What was already said is kept by the voices, so asking again goes on from there.
+            logger.warning(f"[audio] conversation: {error}; asked again in {SONG_ENGINE_AGAIN_S:g} s")
+            await asyncio.sleep(SONG_ENGINE_AGAIN_S)
+    sounds, rate = [], 0
+    for line, said in zip(order["lines"], answer["lines"], strict=True):
+        samples, rate = await asyncio.to_thread(audio_edit.samples_of_bytes, base64.b64decode(said["audio_b64"]))
+        sounds.append((line["speaker"], np.mean(np.atleast_2d(samples.T), axis=0)))
+    whole, times = await asyncio.to_thread(talk_voices.joined, sounds, rate)
+    details, duration = answer.get("details") or {}, len(whole) / rate
+    job["audio_b64"] = base64.b64encode(await asyncio.to_thread(_wav_bytes, whole, rate, False)).decode("ascii")
+    job["progress"] = {"done": 1, "total": 1, "section": "done"}
+    job["meta"] = {"engine": details.get("engine"), "model": "Breeze TTS 2", "kind": "talk", "duration_s": round(duration, 2), "sample_rate": rate,
+                   "channels": 2, "device": " + ".join(details.get("cards") or []), "elapsed_s": round(time.perf_counter() - started, 2), "lines": times}
+
+
 async def _run_music_job(job: dict) -> None:
     import music_song
 
     req = job["request"]
+    if req["kind"] == "talk":
+        return await _spoken_conversation(job)
     if req.get("change") == "sheets":
         return await _sheets_of_a_song(job)
     if SONG_ENGINE_URL:
@@ -1751,6 +1799,26 @@ def _parse_song_change(data: dict) -> dict:
     return req
 
 
+#: Two hundred lines take a while, and a voice in the house may interrupt them.
+TALK_TIMEOUT_S = 7200
+
+
+def _parse_talk(order: object) -> dict:
+    """{speakers, lines} as ``/v1/audio/talk`` takes them, checked before they wait in the queue."""
+    import talk_voices
+
+    if not SONG_ENGINE_URL:
+        raise ValueError("lifelike voices need the proxy (SONG_ENGINE_URL), which is not set up here")
+    if not isinstance(order, dict):
+        raise ValueError("talk must be {speakers, lines}")
+    voices = order.get("speakers") if isinstance(order.get("speakers"), dict) else {}
+    try:  # a recording counts as a voice here; the server that speaks opens it
+        talk_voices.check({**order, "speakers": {name: {**voice, "ref": "x"} if voice.get("ref_b64") else voice for name, voice in voices.items()}})
+    except (AttributeError, TypeError) as error:
+        raise ValueError(f"talk must be {{speakers: {{name: {{how}}}}, lines: [{{speaker, text}}]}}: {error}") from error
+    return {"kind": "talk", "talk": {"speakers": voices, "lines": order["lines"]}}
+
+
 def _enqueue_music(req: dict, with_future: bool = False) -> dict:
     if len(_music_order) >= MAX_QUEUED_MUSIC_JOBS:
         raise OverflowError(f"{len(_music_order)} songs are already waiting; try again in a few minutes")
@@ -1793,11 +1861,14 @@ async def api_music_job_create(request: Request):
 
     ``structure`` is a preset (song, short, ballad, pop, loop) or a list of
     sections (intro, verse, pre-chorus, chorus, bridge, solo, outro).
+    With ``talk`` ({speakers, lines}, see talk_voices.py) it is a spoken conversation, joined into one sound.
     With ``change`` and ``source_b64`` a song that exists is changed, see ``_parse_song_change``.
     """
     try:
         data = await request.json()
-        if data.get("change"):
+        if data.get("talk"):
+            req = _parse_talk(data["talk"])
+        elif data.get("change"):
             req = await asyncio.to_thread(_parse_song_change, data)
         else:
             req = _parse_music_request(data, song=True)

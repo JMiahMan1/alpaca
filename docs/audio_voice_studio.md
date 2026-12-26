@@ -89,6 +89,9 @@ This document covers Podcast Studio, Piper voices, OpenVoice cloning, speaker id
   how well the notes fit the recording next to what chance would give. Everything is heard in the recording. The voice is
   taken out on the cards, the rest is one to two minutes of processor. Harmonies and the picking of a guitar are not
   written, and words can only be placed in English songs. Without `lyrics` the tune is written without words.
+- **A podcast or a scene** (`talk: {speakers, lines}` in the same place, the shape of `/v1/audio/talk`): every line in its
+  person's voice, silence around lines cut, everybody equally loud and a little apart. `meta.lines` says when each line is
+  said, so that music can be mixed in.
 - **Mixing desk** (`POST /api/audio/music/mix`, `audio_edit.py`): `tracks` with `audio_b64` and any of `start_s`, `from_s`,
   `to_s`, `gain_db`, `pan`, `fade_in_s`, `fade_out_s`, `tempo`, `semitones`, `bass_db`, `treble_db`, `room`; `format` wav, flac
   or mp3; `lufs` (default -14, `false` leaves the level alone). ffmpeg on the processor, it never waits for a card.
