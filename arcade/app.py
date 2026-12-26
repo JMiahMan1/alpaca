@@ -2118,21 +2118,8 @@ def _public_games_base_url() -> str:
 _OG_IMAGE_CACHE: dict[str, bytes] = {}
 
 
-def _og_font_path() -> str:
-    """Resolve the font path for OG image rendering.
-
-    Uses ARCADE_OG_FONT_PATH when configured; defaults to the Liberation Sans
-    Bold font installed on the server image. Raises a clear error when the font
-    file is missing so the problem is visible instead of silently degrading to a
-    tiny default bitmap font.
-    """
-    configured = (os.getenv("ARCADE_OG_FONT_PATH") or "").strip()
-    path = configured or "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
-    if not Path(path).is_file():
-        raise RuntimeError(
-            f"OG image font not found at {path!r}. Set ARCADE_OG_FONT_PATH to a valid .ttf font file."
-        )
-    return path
+#: The lettering of the games themselves.
+_OG_FONT = Path(__file__).parent / "static" / "fonts" / "baloo2-800.woff2"
 
 
 def _draw_og_image(title: str, color_from: str, color_to: str):
@@ -2160,7 +2147,7 @@ def _draw_og_image(title: str, color_from: str, color_to: str):
         b = int(top[2] + (bot[2] - top[2]) * t)
         draw.line([(0, y), (w, y)], fill=(r, g, b))
 
-    font_path = _og_font_path()
+    font_path = str(_OG_FONT)
     # Guard non-ASCII titles: if the font cannot render them, fall back to an
     # ASCII-safe form so image generation never crashes on odd titles.
     render_title = str(title or "Family Game")
@@ -2190,11 +2177,11 @@ def _draw_og_image(title: str, color_from: str, color_to: str):
     draw.text((x + 4, y + 4), render_title, font=font, fill=(0, 0, 0))
     draw.text((x, y), render_title, font=font, fill=(255, 255, 255))
 
-    label = "Family Games"
+    label = "Play together" if render_title == "Family Games" else "Family Games"
     small = ImageFont.truetype(font_path, 38)
     lb = draw.textbbox((0, 0), label, font=small)
     lx = (w - (lb[2] - lb[0])) / 2 - lb[0]
-    ly = y + th + 44
+    ly = y + bbox[3] + 34 - lb[1]
     draw.text((lx, ly), label, font=small, fill=(235, 228, 255))
     return img
 
@@ -2805,7 +2792,8 @@ def checkers_tv_page(code: str):
 
 @app.route("/join/checkers/<code>", methods=["GET"])
 def checkers_join_page(code: str):
-    return redirect(f"/play/family-checkers#room={checkers._clean_code(code)}", code=302)
+    clean_code = checkers._clean_code(code)
+    return redirect(f"/play/family-checkers?room={clean_code}#room={clean_code}", code=302)
 
 
 if __name__ == "__main__":

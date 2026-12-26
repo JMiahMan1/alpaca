@@ -5,6 +5,7 @@ list and the lifecycle file are all monkeypatched.
 """
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -614,3 +615,10 @@ def test_og_tags_omitted_when_public_url_not_configured(env, monkeypatch):
     assert 'property="og:image"' not in html
     assert 'name="twitter:card"' not in html
     assert 'property="og:title"' not in html
+
+
+def test_the_arcade_image_has_what_the_share_pictures_need():
+    """The tests run where Pillow happens to be installed; the arcade's own image must bring it."""
+    dockerfile = (Path(__file__).resolve().parents[1] / "Dockerfile.arcade").read_text(encoding="utf-8")
+    installed = next(line for line in dockerfile.splitlines() if line.startswith("RUN pip install"))
+    assert "pillow" in installed.lower().split()

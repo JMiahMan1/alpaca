@@ -540,8 +540,6 @@ services:
       EXECUTION_SVC_URL: "${EXECUTION_SVC_URL:-}"
       # The address TVs and phones open (for example the public https one). Empty: the one the request came in on.
       ARCADE_PUBLIC_URL: "${ARCADE_PUBLIC_URL:-}"
-      # Font used to draw family game share preview images (1200x630 PNG). Must be a .ttf present in the arcade image.
-      ARCADE_OG_FONT_PATH: "${ARCADE_OG_FONT_PATH:-/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
