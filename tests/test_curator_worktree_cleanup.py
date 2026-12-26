@@ -10,8 +10,12 @@ from fastapi.testclient import TestClient
 
 from curator.api import CuratorAPI
 from curator.server import create_app
-from curator.store import Store, utc_now_iso
-from curator.worktree_cleanup import cleanup_merged_worktrees
+from curator.store import Store, iso_to_epoch, utc_now_iso
+from curator.worktree_cleanup import (
+    DEFAULT_CANCELLED_GRACE_S,
+    cleanup_cancelled_worktrees,
+    cleanup_merged_worktrees,
+)
 from tests.curator_fakes import FakeHarness
 
 
@@ -335,4 +339,158 @@ def test_cleanup_does_not_save_for_a_non_rejected_dirty_worktree(tmp_path: Path)
     keep_branches = git(repo, "branch", "--list", "keep/*").stdout.strip()
     assert keep_branches == ""
     assert any(s["path"] in {str(wt), str(wt.resolve())} and "dirty" in s["reason"] for s in result["skipped"])
+    store.close()
+
+
+def test_cleanup_cancelled_puts_folder_away_and_keeps_work_via_ref(tmp_path: Path):
+    store = Store(tmp_path / "curator.db")
+    repo = init_repo(tmp_path / "repo")
+    wt = add_worktree(repo, tmp_path / "repo-wt-cancelled", "curator/cancelled-folder")
+    commit_file(wt, "tracked.txt", "tracked\n", "initial")
+    (wt / "untracked.txt").write_text("never committed\n", encoding="utf-8")
+    (wt / "tracked.txt").write_text("modified\n", encoding="utf-8")
+    job_id = make_job(store, worktree=str(wt), state="cancelled", updated_at="2000-01-01T00:00:00+00:00")
+
+    result = cleanup_cancelled_worktrees(store, [tmp_path], grace_s=0)
+
+    assert any(r["path"] in {str(wt), str(wt.resolve())} for r in result["removed"])
+    # Folder and branch are gone.
+    assert not wt.exists()
+    branches = git(repo, "branch", "--list", "curator/cancelled-folder").stdout.strip()
+    assert branches == ""
+    # refs/keep/<folder name> points at a commit holding all the work.
+    keep_ref = f"refs/keep/{wt.name}"
+    assert git(repo, "rev-parse", "--verify", "--quiet", keep_ref).returncode == 0
+    # The work is found again through the ref.
+    recovery = tmp_path / "recovery"
+    git(repo, "worktree", "add", str(recovery), keep_ref)
+    assert (recovery / "untracked.txt").read_text(encoding="utf-8") == "never committed\n"
+    assert (recovery / "tracked.txt").read_text(encoding="utf-8") == "modified\n"
+    git(repo, "worktree", "remove", "--force", str(recovery))
+    git(repo, "worktree", "prune")
+    # Event recorded on the job with the ref.
+    events = [e["type"] for e in store.events(job_id)]
+    assert "WORKTREE_PUT_AWAY" in events
+    row = store.fetchone(
+        "SELECT payload_json FROM job_events WHERE job_id=? AND type='WORKTREE_PUT_AWAY'", (job_id,)
+    )
+    payload = json.loads(str(row["payload_json"]))
+    assert payload["keep_ref"] == keep_ref
+    assert payload["commit_sha"] == git(repo, "rev-parse", keep_ref).stdout.strip()
+    assert payload["folder"] == wt.name
+    store.close()
+
+
+def test_cleanup_cancelled_skips_too_young(tmp_path: Path):
+    store = Store(tmp_path / "curator.db")
+    repo = init_repo(tmp_path / "repo")
+    wt = add_worktree(repo, tmp_path / "repo-wt-young", "curator/young")
+    commit_file(wt, "x.txt", "x\n", "initial")
+    job_id = make_job(store, worktree=str(wt), state="cancelled", updated_at="2026-12-25T00:00:00+00:00")
+    # Newest ended one hour ago; the three-day grace has not elapsed.
+    updated = iso_to_epoch("2026-12-25T00:00:00+00:00")
+    assert updated is not None
+    result = cleanup_cancelled_worktrees(store, [tmp_path], grace_s=DEFAULT_CANCELLED_GRACE_S, now=updated + 3600)
+
+    assert wt.exists()
+    assert any(
+        s["path"] in {str(wt), str(wt.resolve())} and "grace" in s["reason"]
+        for s in result["skipped"]
+    )
+    events = [e["type"] for e in store.events(job_id)]
+    assert "WORKTREE_PUT_AWAY" not in events
+    store.close()
+
+
+def test_cleanup_cancelled_skips_active_job_beside_cancelled(tmp_path: Path):
+    store = Store(tmp_path / "curator.db")
+    repo = init_repo(tmp_path / "repo")
+    wt = add_worktree(repo, tmp_path / "repo-wt-mixed", "curator/mixed")
+    commit_file(wt, "x.txt", "x\n", "initial")
+    make_job(store, worktree=str(wt), state="cancelled", updated_at="2000-01-01T00:00:00+00:00")
+    make_job(store, worktree=str(wt), state="running", updated_at="2000-01-01T00:00:00+00:00")
+
+    result = cleanup_cancelled_worktrees(store, [tmp_path], grace_s=0)
+
+    assert wt.exists()
+    assert any(
+        s["path"] in {str(wt), str(wt.resolve())} and "not every job cancelled" in s["reason"]
+        for s in result["skipped"]
+    )
+    store.close()
+
+
+def test_cleanup_cancelled_skips_when_keep_ref_cannot_be_written(tmp_path: Path):
+    store = Store(tmp_path / "curator.db")
+    repo = init_repo(tmp_path / "repo")
+    wt = add_worktree(repo, tmp_path / "repo-wt-noref", "curator/noref")
+    commit_file(wt, "x.txt", "x\n", "initial")
+    job_id = make_job(store, worktree=str(wt), state="cancelled", updated_at="2000-01-01T00:00:00+00:00")
+    # refs/keep as a plain file cannot hold refs/keep/<name>.
+    (repo / ".git" / "refs" / "keep").write_text("not a directory\n", encoding="utf-8")
+
+    result = cleanup_cancelled_worktrees(store, [tmp_path], grace_s=0)
+
+    assert wt.exists()
+    assert any(
+        s["path"] in {str(wt), str(wt.resolve())} and "keep ref write failed" in s["reason"]
+        for s in result["skipped"]
+    )
+    # No put-away event was recorded since nothing was put away.
+    events = [e["type"] for e in store.events(job_id)]
+    assert "WORKTREE_PUT_AWAY" not in events
+    store.close()
+
+
+def test_cleanup_cancelled_numbers_a_taken_keep_name_and_never_moves_older(tmp_path: Path):
+    store = Store(tmp_path / "curator.db")
+    repo = init_repo(tmp_path / "repo")
+    wt = add_worktree(repo, tmp_path / "repo-wt-taken", "curator/taken")
+    commit_file(wt, "x.txt", "x\n", "initial")
+    job_id = make_job(store, worktree=str(wt), state="cancelled", updated_at="2000-01-01T00:00:00+00:00")
+    keep_ref = f"refs/keep/{wt.name}"
+    other_sha = commit_file(repo, "other.txt", "other\n", "other commit")
+    git(repo, "update-ref", keep_ref, other_sha)
+
+    result = cleanup_cancelled_worktrees(store, [tmp_path], grace_s=0)
+
+    assert any(r["path"] in {str(wt), str(wt.resolve())} for r in result["removed"])
+    assert not wt.exists()
+    # Older ref never moved.
+    assert git(repo, "rev-parse", keep_ref).stdout.strip() == other_sha
+    # New ref gets a number.
+    numbered = f"refs/keep/{wt.name}-2"
+    assert git(repo, "rev-parse", "--verify", "--quiet", numbered).returncode == 0
+    events = [e["type"] for e in store.events(job_id)]
+    assert "WORKTREE_PUT_AWAY" in events
+    store.close()
+
+
+def test_cleanup_cancelled_dry_run_changes_nothing(tmp_path: Path):
+    store = Store(tmp_path / "curator.db")
+    repo = init_repo(tmp_path / "repo")
+    wt = add_worktree(repo, tmp_path / "repo-wt-dry-cancelled", "curator/dry-cancelled")
+    commit_file(wt, "x.txt", "x\n", "initial")
+    (wt / "dirty.txt").write_text("never committed\n", encoding="utf-8")
+    job_id = make_job(store, worktree=str(wt), state="cancelled", updated_at="2000-01-01T00:00:00+00:00")
+    head_before = git(wt, "rev-parse", "HEAD").stdout.strip()
+
+    result = cleanup_cancelled_worktrees(store, [tmp_path], grace_s=0, dry_run=True)
+
+    assert result["dry_run"] is True
+    assert wt.exists()
+    assert (wt / "dirty.txt").exists()
+    # No commit was made: HEAD is unchanged.
+    assert git(wt, "rev-parse", "HEAD").stdout.strip() == head_before
+    keep_ref = f"refs/keep/{wt.name}"
+    ref_check = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", keep_ref],
+        capture_output=True,
+        text=True,
+    )
+    assert ref_check.returncode != 0
+    branches = git(repo, "branch", "--list", "curator/dry-cancelled").stdout.strip()
+    assert "curator/dry-cancelled" in branches
+    events = [e["type"] for e in store.events(job_id)]
+    assert "WORKTREE_PUT_AWAY" not in events
     store.close()
