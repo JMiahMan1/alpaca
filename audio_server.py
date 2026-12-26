@@ -1498,8 +1498,8 @@ def _ask_for_talk(order: dict) -> dict:
 async def _spoken_conversation(job: dict) -> None:
     """A podcast or a scene: every line in its person's voice, joined into one sound."""
     import numpy as np
-    import soundfile
 
+    import audio_edit
     import talk_voices
 
     order, started = job["request"]["talk"], time.perf_counter()
@@ -1516,8 +1516,8 @@ async def _spoken_conversation(job: dict) -> None:
             await asyncio.sleep(SONG_ENGINE_AGAIN_S)
     sounds, rate = [], 0
     for line, said in zip(order["lines"], answer["lines"], strict=True):
-        samples, rate = soundfile.read(io.BytesIO(base64.b64decode(said["audio_b64"])), dtype="float32", always_2d=True)
-        sounds.append((line["speaker"], np.mean(samples, axis=1)))
+        samples, rate = await asyncio.to_thread(audio_edit.samples_of_bytes, base64.b64decode(said["audio_b64"]))
+        sounds.append((line["speaker"], np.mean(np.atleast_2d(samples.T), axis=0)))
     whole, times = await asyncio.to_thread(talk_voices.joined, sounds, rate)
     details, duration = answer.get("details") or {}, len(whole) / rate
     job["audio_b64"] = base64.b64encode(await asyncio.to_thread(_wav_bytes, whole, rate, False)).decode("ascii")
