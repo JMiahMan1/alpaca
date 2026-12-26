@@ -31,8 +31,27 @@ LISTENER = os.getenv("LISTENER_ADDRESS", "whisper:10300")
 HEARD_RATE, PIECE_S, LISTENER_TIMEOUT_S = 16000, 20.0, 90
 
 
+_ONES = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"]
+_TENS = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+
+
+def _said(number: int) -> list[str]:
+    """A number as it is spoken; the listener writes 72 where the text says seventy-two."""
+    if number < 20:
+        return [_ONES[number]]
+    if number < 100:
+        return [_TENS[number // 10 - 2], *(_said(number % 10) if number % 10 else [])]
+    for size, name in ((1_000_000, "million"), (1000, "thousand"), (100, "hundred")):
+        if number >= size:
+            return [*_said(number // size), name, *(_said(number % size) if number % size else [])]
+    raise AssertionError(number)
+
+
 def plain(text: str) -> list[str]:
-    """The words that are spoken or sung: no (laugh), no [Verse 1], no punctuation."""
+    """The words that are spoken or sung: no (laugh), no [Verse 1], no punctuation, and numbers as words."""
+    text = re.sub(r"(?<=\d),(?=\d{3})", "", text)
+    text = re.sub(r"(\d{1,2}):00\b", r"\1", text)
+    text = re.sub(r"\d{1,9}", lambda found: f" {' '.join(_said(int(found[0])))} ", text)
     text = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", text.lower().replace("\u2019", "'"))
     return [word for word in re.sub(r"[^\w']+", " ", text.replace("-", " ")).split() if word.strip("'")]
 

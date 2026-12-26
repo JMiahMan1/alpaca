@@ -96,3 +96,10 @@ def test_a_long_song_is_heard_in_pieces(monkeypatch):
     sound = audio_edit.flac_of(np.zeros(8000 * 45, dtype=np.float32), 8000)
     assert listening.hear(sound) == "piece 0 piece 1 piece 2"
     assert sizes == [640000, 640000, 160000]
+
+
+def test_a_number_is_the_same_word_whether_it_is_written_in_digits_or_letters():
+    said = "It is seventy two degrees. The dentist is at ten, piano at four thirty, and one hundred and five people paid two thousand dollars."
+    assert listening.compared(said, "It is 72 degrees. The dentist is at 10, piano at 4:30, and 100 and 5 people paid $2,000 dollars.")["missing"] == []
+    assert listening.plain("at 10:00") == ["at", "ten"] and listening.plain("1,234") == ["one", "thousand", "two", "hundred", "thirty", "four"]
+    assert listening.compared("seventy two", "73")["missing"] == ["two"]
