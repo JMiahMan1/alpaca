@@ -91,6 +91,7 @@ from .store import (
     utc_now_iso,
 )
 from .studio import add_studio_instructions
+from .unmeasured import unmeasured_steps
 
 log = logging.getLogger(__name__)
 
@@ -4364,6 +4365,7 @@ class Supervisor:
             brief = ""
         reasons.extend(lost_code(files, brief))
         reasons.extend(lost_breakpoints(files))
+        reasons.extend(unmeasured_steps(files))
         leaks = _task_brief_artifacts(
             worktree,
             job.get("brief_path") or "",
