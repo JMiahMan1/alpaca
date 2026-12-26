@@ -197,12 +197,31 @@ def test_changed_checks_wait_for_a_person(world):
 
 
 def test_no_checks_never_counts_as_green(world):
+    """GitHub sometimes overlooks a push: it is sent once more, as a new commit, before a person is asked."""
     world.runs = None
     world.landing.tick()
+    first = world.store.fetchone("SELECT merged_sha FROM landings")["merged_sha"]
     world.later()
     assert world.state == "checks"
-    world.later(NO_CHECKS_S)
-    assert world.state == "needs a person" and world.main() == "start"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("GIT_COMMITTER_DATE", "2030-01-01T00:00:00Z")
+        world.later(NO_CHECKS_S)
+        assert not world.stopped
+        world.later()
+    assert world.state == "checks"
+    assert world.store.fetchone("SELECT merged_sha FROM landings")["merged_sha"] != first
+    world.later(NO_CHECKS_S + 1)
+    assert world.state == "needs a person" and "twice" in world.stopped[0][1]
+
+
+def test_an_overlooked_push_lands_by_itself_the_second_time(world):
+    world.runs = None
+    world.landing.tick()
+    world.later(NO_CHECKS_S + 1)
+    world.runs = "success"
+    world.later()
+    world.later()
+    assert world.state == "merged" and not world.stopped
 
 
 @pytest.mark.parametrize("decision", ["rejected", "ai_issues_found", "accepted_with_fixes"])
