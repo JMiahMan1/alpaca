@@ -458,13 +458,14 @@ def health_of(probe_states: dict[str, RouteProbeState], route_id: str) -> RouteP
 
 
 def _costs_money(route: dict[str, Any], now: float) -> bool:
-    """The last short question was answered with "only for money".
+    """The last short question was answered with "only for money" or "add credit".
 
+    A free model never asks for credit, so this one is not free, whatever a list says.
     That does not pass by itself like a used-up quota, so no job is spent on finding out: the
     availability loop asks again every quarter of an hour, and the model is back with the first
     good answer. Without a recent answer (the loop stood still) the model is tried as before.
     """
-    if route.get("direct_probe_state") != "paid_only":
+    if route.get("direct_probe_state") not in {"paid_only", "credit_error"}:
         return False
     asked_at = iso_to_epoch(route.get("direct_probe_at"))
     return asked_at is not None and now - asked_at <= 3 * MAX_COOLDOWN_S

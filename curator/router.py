@@ -221,27 +221,16 @@ def rotate_after_throttle(
 ) -> tuple[list[PlanEntry], list[PlanEntry]]:
     """Reorder the rest of a plan after a provider throttle.
 
-    Failure scoping (narrowest proven scope):
-    - rate_limited, capacity_limited: only the specific route/model is cooled
-    - quota_exhausted: the quota_group is cooled (may be narrower than account)
-    - credit_error, auth_error: the account/provider is cooled
+    A refusal says something about the model that gave it and nothing about its neighbours: one model's
+    share can be used up while the next one on the same service still works, so every model is asked itself.
+    Only a rejected key (auth_error) is the same for all of its account.
     Returns ``(new_remaining, skipped)``.
     """
-    # Determine the scope of the throttle based on error class
-    if error_class in {"rate_limited", "capacity_limited"}:
-        # Narrowest scope: only the specific route/model
+    if error_class in {"rate_limited", "capacity_limited", "quota_exhausted", "credit_error"}:
         same = [entry for entry in remaining if entry.route_id == throttled.route_id]
         other = [entry for entry in remaining if entry.route_id != throttled.route_id]
         return other + same, []
-    elif error_class in {"quota_exhausted"}:
-        # Quota group scope: routes sharing the same quota_group
-        quota_group = throttled.route.get("quota_group") or throttled.concurrency_group
-        same = [entry for entry in remaining if (entry.route.get("quota_group") or entry.concurrency_group) == quota_group]
-        other = [entry for entry in remaining if (entry.route.get("quota_group") or entry.concurrency_group) != quota_group]
-        for entry in same:
-            entry.status = "skipped_group_spent"
-        return other, same
-    elif error_class in {"credit_error", "auth_error"}:
+    elif error_class == "auth_error":
         # Account/provider scope: all routes from the same provider/account
         scope = account_scope(throttled)
         same = [entry for entry in remaining if account_scope(entry) == scope]
@@ -579,12 +568,10 @@ class Router:
                             # Also record the 429 for capacity recovery tracking
                             if self.leases is not None:
                                 self.leases.record_429(entry.concurrency_group)
-                        elif classification == "quota_exhausted":
-                            # Quota group level
-                            quota_group = entry.route.get("quota_group") or entry.concurrency_group
-                            throttled_groups.add(quota_group)
-                        elif classification in {"credit_error", "auth_error"}:
-                            # Account/provider level
+                        elif classification in {"quota_exhausted", "credit_error"}:
+                            throttled_groups.add(entry.route_id)
+                        elif classification == "auth_error":
+                            # A rejected key: the same for the whole account
                             throttled_groups.add(entry.provider)
                         else:
                             # Default to concurrency group for backward compatibility

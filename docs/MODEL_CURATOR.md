@@ -1694,7 +1694,8 @@ recorded session ids. OpenCode session behavior is unchanged.
 - **Cooldowns** last until the reset the provider states, and never longer than 15 minutes, whatever the reason:
   after that the model is asked again, just in case. A job does not wait for one, it goes on to the next model.
   A model that refused is asked one short question every 15 minutes until it answers, also after its cooldown.
-  They cover every model on that account. `freepi`, `duckai` and `ollama-cloud` are separate
+  They cover only the model that refused: its neighbours on the same service are asked themselves. Only a
+  rejected key closes the whole account. `freepi`, `duckai` and `ollama-cloud` are separate
   accounts even though OpenCode reaches them.
   They are asked through the program: OpenCode's own address only knows them as paid models.
 - **A provider that keeps refusing** ends the run after its third refusal in a row (a few seconds), for workers and

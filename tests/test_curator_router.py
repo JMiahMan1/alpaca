@@ -114,17 +114,12 @@ def test_quota_and_capacity_failures_fall_through_with_evidence(store, routes):
         selection_for(store, routes, kind="frontend_ui"), attempt, on_event=lambda kind, payload: events.append((kind, payload))
     )
     assert result.status == "done"
-    # DS spent the opencode free quota, so FLINT (same account group) is not
-    # tried: it would hit the same "Free usage limit reached".
-    assert FLINT not in calls
-    assert calls[:2] == [DS, KIMI]
-    classifications = [item["classification"] for item in result.fallthroughs]
-    assert classifications[:3] == ["quota_exhausted", "quota_exhausted", "capacity_limited"]
+    # DS has used up its share. FLINT on the same service is asked itself: that must never be assumed.
+    assert calls[0] == DS and FLINT in calls
     assert result.fallthroughs[0]["detail"] == "usage limit reached"
-    assert result.fallthroughs[1]["native_id"] == FLINT
-    assert "quota spent" in result.fallthroughs[1]["detail"]
+    assert {item["native_id"] for item in result.fallthroughs} <= set(calls)
     kinds = [kind for kind, _payload in events]
-    assert kinds.count("ROUTE_FALLTHROUGH") == 2
+    assert kinds.count("ROUTE_FALLTHROUGH") == len(result.fallthroughs)
 
 
 def test_a_caller_error_stops_the_job_for_correction(store, routes):
@@ -284,16 +279,14 @@ def test_rotate_after_throttle_defers_or_drops_the_throttled_group():
     assert [item.native_id for item in deferred] == [ORCA_GLM, OR_NEM]
     assert skipped == []
 
-    # quota_exhausted affects the quota_group
-    rest = [entry(ORCA_GLM), entry(OR_NEM)]
-    kept, skipped = rotate_after_throttle(rest, throttled, "quota_exhausted")
-    assert [item.native_id for item in kept] == [OR_NEM]
-    assert [item.native_id for item in skipped] == [ORCA_GLM]
-    assert skipped[0].status == "skipped_group_spent"
+    # A used-up share or missing credit says nothing about the neighbours either.
+    for refusal in ("quota_exhausted", "credit_error"):
+        kept, skipped = rotate_after_throttle([entry(ORCA_GLM), entry(OR_NEM)], throttled, refusal)
+        assert [item.native_id for item in kept] == [ORCA_GLM, OR_NEM] and skipped == []
 
-    # credit_error affects the provider/account
+    # A rejected key is the same for the whole account.
     rest = [entry(ORCA_GLM), entry(OR_NEM)]
-    kept, skipped = rotate_after_throttle(rest, throttled, "credit_error")
+    kept, skipped = rotate_after_throttle(rest, throttled, "auth_error")
     assert [item.native_id for item in kept] == [OR_NEM]
     assert [item.native_id for item in skipped] == [ORCA_GLM]
     assert skipped[0].status == "skipped_account_wide"
@@ -535,9 +528,9 @@ def test_credit_error_and_auth_error_classified_for_cooldown():
     assert "auth_error" in ROUTE_COOLDOWN_STATES
 
 
-@pytest.mark.parametrize("error_class", ["credit_error", "auth_error"])
-def test_credit_and_auth_errors_skip_same_provider_routes_and_persist_health(store, error_class):
-    """A credit/auth failure cools the whole provider for this job: the
+@pytest.mark.parametrize("error_class", ["auth_error"])
+def test_a_rejected_key_skips_same_provider_routes_and_persists_health(store, error_class):
+    """A rejected key cools the whole provider for this job: the
     sibling on the same provider is skipped, another provider finishes the
     work, and the failure is persisted with a cooldown."""
     route_a = route_row("opencode/model-a-free", family="model-a")
@@ -938,7 +931,7 @@ def test_route_level_failure_keeps_sibling_free_model_available(store):
 
 
 def test_group_spent_evidence_keeps_the_real_classification(store):
-    """A credit/auth skip is not relabeled as a spent quota: the group-spent
+    """A skip after a rejected key is not relabeled as a spent quota: the group-spent
     evidence carries the classification the spending route actually recorded."""
     route_a = route_row("opencode/model-a-free", family="model-a")
     route_b = route_row("opencode/model-b-free", family="model-b")
@@ -957,7 +950,7 @@ def test_group_spent_evidence_keeps_the_real_classification(store):
     def attempt(entry):
         calls.append(entry.native_id)
         if entry.native_id == "opencode/model-a-free":
-            return failed_outcome("credit_error", detail="Add usage credits or subscribe")
+            return failed_outcome("auth_error", detail="invalid api key")
         return ok_outcome()
 
     router = Router(clock=lambda: 1000.0, sleep=lambda _s: None, store=store)
@@ -966,6 +959,6 @@ def test_group_spent_evidence_keeps_the_real_classification(store):
     assert calls[-1] == "nvidia/model-c-free"
     skips = [f for f in result.fallthroughs if f["native_id"] == "opencode/model-b-free"]
     assert len(skips) == 1
-    assert skips[0]["classification"] == "credit_error"
-    assert "credit_error" in skips[0]["detail"]
+    assert skips[0]["classification"] == "auth_error"
+    assert "auth_error" in skips[0]["detail"]
     assert "quota spent" not in skips[0]["detail"]
