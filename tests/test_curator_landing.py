@@ -243,3 +243,29 @@ def test_older_approvals_are_not_landed(tmp_path, monkeypatch):
     world.store.execute("UPDATE reviews SET created_at='2000-01-01'")
     world.landing.tick()
     assert world.store.fetchone("SELECT * FROM landings") is None
+
+
+def test_a_person_can_take_approved_work_back_until_it_is_merged(world):
+    world.landing.tick()
+    assert world.landing.on_the_way(world.job) == "checks"
+    assert world.landing.take_back(world.job)
+    world.later()
+    world.later()
+    assert world.state == "taken back" and world.main("log", "-1", "--format=%s", "main") == "start"
+    assert world.main("for-each-ref", "--format=%(refname:short)") == "main", "its branch is gone too"
+    assert not world.landing.take_back(world.job) and not world.sent_back
+
+
+def test_work_taken_back_in_the_middle_of_a_pass_is_not_pushed(world):
+    world.landing.tick()
+    row = dict(world.store.fetchone("SELECT * FROM landings"))
+    assert world.landing.take_back(world.job)
+    world.time += LOOK_S + 1
+    world.landing._guarded(row, world.landing._look)  # the pass read its list before
+    assert world.state == "taken back"
+
+
+def test_merged_work_can_not_be_taken_back(world):
+    world.landing.tick()
+    world.later()
+    assert world.state == "merged" and world.landing.on_the_way(world.job) == "" and not world.landing.take_back(world.job)

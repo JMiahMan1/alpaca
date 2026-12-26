@@ -391,6 +391,17 @@
             if (facts.note && ['rejected', 'done'].includes(facts.state)) {
                 wrap.appendChild(el('p', 'curator-verdict-decided-note', facts.note));
             }
+            if (facts.can_take_back) {
+                wrap.appendChild(el('p', 'curator-verdict-decided-note', 'It is not merged yet. You can still take it back.'));
+                const undo = el('div', 'curator-review-verdict-actions');
+                const back = el('button', 'btn btn-secondary', 'Send back to AI', { attributes: { type: 'button', 'data-verdict': 'send_back' } });
+                const no = el('button', 'btn btn-danger', 'Disapprove', { attributes: { type: 'button', 'data-verdict': 'disapprove' } });
+                [back, no].forEach(b => { b.disabled = state.busy; });
+                back.onclick = () => confirmVerdict('send_back');
+                no.onclick = () => confirmVerdict('disapprove');
+                undo.append(back, no);
+                wrap.appendChild(undo);
+            }
             nextJobLink().then(link => { if (link) wrap.appendChild(link); });
             bar.appendChild(wrap);
             return;
@@ -440,7 +451,7 @@
 
         if (verdict === 'approve') {
             title.textContent = 'Approve this change?';
-            msgEl.textContent = 'This tells the Curator you are happy with the change. It does not merge or deploy anything.';
+            msgEl.textContent = 'This tells the Curator you are happy with the change. Where merging is set up, it is merged once all checks pass. Nothing is deployed.';
         } else if (verdict === 'send_back') {
             title.textContent = 'Send back to the AI?';
             msgEl.textContent = 'Your open comments go with it, plus anything you add here.';

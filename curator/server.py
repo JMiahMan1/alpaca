@@ -3097,6 +3097,7 @@ def create_app(
         return {
             "state": state,
             "can_decide": can_decide,
+            "can_take_back": state == "done" and bool(lander.on_the_way(str(job["id"]))),
             "why": why,
             "question": question,
             "decision": last.get("decision"),
@@ -3694,7 +3695,8 @@ def create_app(
         state = job.get("state") or ""
         if state == "running":
             raise HTTPException(status_code=409, detail="job is running")
-        if state not in ("awaiting_review", "needs_human"):
+        on_the_way = state == "done" and body.verdict in ("send_back", "disapprove") and bool(lander.on_the_way(job_id))
+        if state not in ("awaiting_review", "needs_human") and not on_the_way:
             raise HTTPException(
                 status_code=409,
                 detail=f"job is {state}, not awaiting_review or needs_human",
@@ -3725,6 +3727,9 @@ def create_app(
                     status_code=422,
                     detail="send_back requires a body, a comment, or a suggestion",
                 )
+
+        if on_the_way and not lander.take_back(job_id):
+            raise HTTPException(status_code=409, detail="too late: the work was merged a moment ago")
 
         verdict_ref = f"verdict_{new_id('v')}"
         curator.store.finalize_review_comments(job_id, verdict_ref)
