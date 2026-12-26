@@ -272,3 +272,38 @@ def test_nothing_lies_over_the_winners_name(arcade_server, browser):
     page.wait_for_selector(".stRow.winner", timeout=8000)
     page.wait_for_timeout(700)
     assert page.locator(".tvHd").count() == 0
+
+
+@pytest.mark.parametrize(("lands_on", "rent", "shown"), [(1, 50, ["$1,650"]), (6, 50, ["$1,700", "$1,650"]), (0, 0, ["$1,700"])])
+def test_jubilee_pays_on_the_corner_and_the_rent_comes_after(arcade_server, browser, lands_on: int, rent: int, shown: list[str]):
+    """Both used to arrive together at the end of the walk: +$150, which nobody at the table could explain."""
+    _, base = arcade_server
+    code, _pid = _room()
+    with jubilee._lock:
+        jubilee._rooms[code]["players"][0]["position"] = 36
+    # A headless browser streams to a TV and gets no effects; this one is the TV itself.
+    page = browser.new_page(viewport={"width": 960, "height": 540}, user_agent="Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0.0.0 Safari/537.36")
+    page.goto(f"{base}/jubilee/tv/{code}")
+    page.wait_for_selector(".tvZoom > svg text", timeout=8000)
+    page.wait_for_timeout(600)
+    page.evaluate("""() => {
+        window.__cash = []; window.__words = [];
+        (function loop() {
+            const c = document.querySelector('.plr .amt'), last = window.__cash[window.__cash.length - 1];
+            if (c && c.textContent !== last) window.__cash.push(c.textContent);
+            for (const e of document.querySelectorAll('body *')) if (!e.children.length && /^[+-]\\$\\d+$/.test(e.textContent) && !window.__words.includes(e.textContent)) window.__words.push(e.textContent);
+            requestAnimationFrame(loop);
+        })();
+    }""")
+    with jubilee._lock:
+        room = jubilee._rooms[code]
+        me = room["players"][0]
+        steps = lands_on + 4
+        room["last_roll"] = {"d1": steps // 2, "d2": steps - steps // 2, "doubles": False, "n": 900}
+        jubilee._log(room, f"{me['name']} passes Jubilee! and collects $200")
+        me["position"], me["cash"], room["updated_at"] = lands_on, 1500 + 200 - rent, time.time()
+    page.wait_for_timeout(5500)
+    seen = page.evaluate("() => window.__cash")
+    assert seen == ["$1,500", *shown], seen
+    words = page.evaluate("() => window.__words")
+    assert words == ["+$200"] + ([f"-${rent}"] if rent else []), words
