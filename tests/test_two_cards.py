@@ -300,8 +300,8 @@ class _MusicServer:
             return httpx.Response(200 if self.there else 502, json={"status": "ok"})
         assert self.done == ["language models", "picture model"], "the cards are cleared before the song"
         assert proxy.active_sd_requests == 1, "language models wait while the song is made"
-        assert proxy.cards_busy_with() == "song"
-        self.sent, self.host = json.loads(request.content), request.url.host
+        assert proxy.cards_busy_with() == ("conversation" if request.url.path == "/talk" else "song")
+        self.sent, self.host, self.path = json.loads(request.content), request.url.host, request.url.path
         return httpx.Response(200, content=b"RIFFsong", headers={"X-Song": "e30=", "Content-Type": "audio/wav"})
 
 
@@ -317,6 +317,7 @@ def music(monkeypatch):
 
     server = _MusicServer(done)
     monkeypatch.setenv("MUSIC_SERVER_URL", "http://music")
+    monkeypatch.delenv("AUDIO_SERVER_URL", raising=False)
     monkeypatch.setattr(proxy, "PROXY_CO_RESIDENT_SD", False)
     monkeypatch.setattr(proxy, "active_sd_model", "picture")
     monkeypatch.setattr(proxy, "active_sd_requests", 0)
@@ -339,6 +340,17 @@ async def test_a_song_is_taken_apart_by_the_audio_server_with_both_cards_free(mu
         music.done.clear()
         assert (await _ask_for_a_song(**order)).status_code == 200
         assert music.host == host
+
+
+@pytest.mark.asyncio
+async def test_a_conversation_is_spoken_by_the_audio_server_with_both_cards_free(music, monkeypatch):
+    transport = httpx.ASGITransport(app=proxy.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://proxy") as client:
+        assert (await client.post("/v1/audio/talk", json={"lines": []})).status_code == 503, "no audio server is set up"
+        monkeypatch.setenv("AUDIO_SERVER_URL", "http://audio")
+        assert (await client.post("/v1/audio/talk", json={"lines": []})).status_code == 200
+    assert (music.host, music.path) == ("audio", "/talk")
+    assert proxy.active_sd_requests == 0
 
 
 @pytest.mark.asyncio

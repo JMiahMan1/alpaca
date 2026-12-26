@@ -65,7 +65,16 @@ RUN pip install --no-cache-dir --no-deps demucs==4.0.1 dora-search==0.1.13 juliu
     retrying==1.4.2 submitit==1.5.4 cloudpickle==3.1.3 \
     && python3 -c "from demucs.apply import apply_model; from demucs.pretrained import get_model"
 
-COPY audio_server.py audio_edit.py audio_loops.py music_parts.py music_song.py tts_helper.py tts_text.py voice_clone.py /app/
+# Breeze TTS 2 speaks conversations (talk_voices.py). It needs older packages than the rest, so they
+# live in a folder of their own that only its process looks into. The model (7 GB) comes on first use.
+ARG BREEZE_COMMIT=a43d19e718b322e1cb3b2aa66f6d37d7945f4b21
+RUN mkdir /opt/breeze-tts && curl -fsSL "https://github.com/breezeblue-ai/breeze-tts/archive/${BREEZE_COMMIT}.tar.gz" \
+    | tar -xz --strip-components=1 -C /opt/breeze-tts \
+    && pip install --no-cache-dir --no-deps --target /opt/breeze-packages transformers==4.57.3 huggingface_hub==0.36.2 \
+    tokenizers==0.22.1 accelerate==1.12.0 qwen-tts==0.1.1 sox==1.5.0 \
+    && PYTHONPATH=/opt/breeze-packages:/opt/breeze-tts python3 -c "import models.fast_streaming; from qwen_tts import Qwen3TTSTokenizer"
+
+COPY audio_server.py audio_edit.py audio_loops.py music_parts.py music_song.py talk_voices.py tts_helper.py tts_text.py voice_clone.py /app/
 COPY audio/ /app/audio/
 
 WORKDIR /app

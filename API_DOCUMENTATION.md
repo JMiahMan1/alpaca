@@ -772,3 +772,19 @@ Securely stream or preview a test attachment (image, reference document, dataset
   curl http://localhost:5000/api/tests/mm_image_light_switch/attachment/light_switch.png
   ```
 
+## Conversations in lifelike voices
+
+`POST /v1/audio/talk` on the proxy. Breeze TTS 2 speaks every line; both cards are cleared for it and it
+waits its turn like a picture or a song. Jarvis' own voice may interrupt it; the finished lines are kept.
+
+```json
+{"speakers": {"Ann": {"how": "A warm woman in her early thirties, relaxed and smiling."},
+              "Ben": {"ref_b64": "<WAV>", "ref_text": "The exact words of that recording."}},
+ "lines": [{"speaker": "Ann", "text": "(laugh) Good morning.", "how": "amused, quick"}]}
+```
+
+A described voice is made once and stays the same person in all lines; `seed` on a speaker gives another
+person for the same description. `(laugh)`, `(sigh)`, `(clears throat)` and `(cough)` may stand in the text, `how`
+on a line directs that line. At most 200 lines of 900 characters.
+Answer: `{"lines": [{"audio_b64": "<WAV>"}], "details": {"engine", "cards", "took_s"}}`, 400 with the reason for a wrong order.
+Use your own or invented voices, or those of people who agreed. The weights are for non-commercial use.

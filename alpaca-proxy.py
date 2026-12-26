@@ -4417,6 +4417,7 @@ _ENDS_WITH_CALLER = {
     "/v1/images/generations",
     "/v1/images/edits",
     "/v1/audio/music",
+    "/v1/audio/talk",
 }
 #: A page behind another server cannot hang up here itself. It names its request in this header and stops it by name.
 _CALLER_NAME_HEADER = b"x-stop-name"
@@ -8370,9 +8371,11 @@ async def edit_images(request: Request) -> Response:
                 )
 
 
+@app.post("/v1/audio/talk")
 @app.post("/v1/audio/music")
 async def make_music(request: Request) -> Response:
-    """A song from the music server. It gets both cards for that time, in the same turn order as pictures.
+    """A song from the music server, or a conversation from the audio server. It gets both cards for
+    that time, in the same turn order as pictures.
 
     Language model requests wait for it as they wait for a picture, instead of running out of memory.
     """
@@ -8381,8 +8384,13 @@ async def make_music(request: Request) -> Response:
     if not music_url:
         raise HTTPException(status_code=503, detail="No music server is set up (MUSIC_SERVER_URL).")
     body = await request.body()
+    order = "talk" if request.url.path.endswith("/talk") else "song"
+    if order == "talk":
+        music_url = os.getenv("AUDIO_SERVER_URL", "")
+        if not music_url:
+            raise HTTPException(status_code=503, detail="No audio server is set up (AUDIO_SERVER_URL).")
     with suppress(ValueError, AttributeError):
-        if json.loads(body).get("task_type") == "separate":
+        if order == "song" and json.loads(body).get("task_type") == "separate":
             # Taking a song apart is not the song model's work, but needs the cards and its turn as much.
             music_url = os.getenv("AUDIO_SERVER_URL") or music_url
     async with active_sd_requests_lock:
@@ -8411,9 +8419,9 @@ async def make_music(request: Request) -> Response:
             await clear()
             answer = await make_on_the_cards(
                 clear,
-                lambda: client.post(f"{music_url}/song", content=body, headers={"Content-Type": "application/json"}),
-                lambda: client.delete(f"{music_url}/song"),
-                "song",
+                lambda: client.post(f"{music_url}/{order}", content=body, headers={"Content-Type": "application/json"}),
+                lambda: client.delete(f"{music_url}/{order}"),
+                "conversation" if order == "talk" else order,
             )
     except httpx.HTTPError as exc:
         logger.error(f"music server: {exc!r}")
