@@ -466,6 +466,47 @@ def test_cleanup_cancelled_numbers_a_taken_keep_name_and_never_moves_older(tmp_p
     store.close()
 
 
+def test_cleanup_cancelled_reuses_existing_keep_ref_when_head_matches(tmp_path: Path):
+    # A keep ref that already points at the worktree's HEAD (e.g. left behind by
+    # a previous failed removal) must be reused, not renumbered, so retries do
+    # not allocate a new ref each sweep.
+    store = Store(tmp_path / "curator.db")
+    repo = init_repo(tmp_path / "repo")
+    wt = add_worktree(repo, tmp_path / "repo-wt-reuse", "curator/reuse")
+    commit_file(wt, "x.txt", "x\n", "initial")
+    head = git(wt, "rev-parse", "HEAD").stdout.strip()
+    job_id = make_job(store, worktree=str(wt), state="cancelled", updated_at="2000-01-01T00:00:00+00:00")
+    keep_ref = f"refs/keep/{wt.name}"
+    git(repo, "update-ref", keep_ref, head)
+
+    result = cleanup_cancelled_worktrees(store, [tmp_path], grace_s=0)
+
+    assert any(r["path"] in {str(wt), str(wt.resolve())} for r in result["removed"])
+    assert not wt.exists()
+    # The existing ref was reused (never moved) and no numbered ref was added.
+    assert git(repo, "rev-parse", keep_ref).stdout.strip() == head
+    numbered = f"refs/keep/{wt.name}-2"
+    ref_check = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", numbered],
+        capture_output=True,
+        text=True,
+    )
+    assert ref_check.returncode != 0
+    events = [e["type"] for e in store.events(job_id)]
+    assert "WORKTREE_PUT_AWAY" in events
+    payload = json.loads(
+        str(
+            store.fetchone(
+                "SELECT payload_json FROM job_events WHERE job_id=? AND type='WORKTREE_PUT_AWAY'",
+                (job_id,),
+            )["payload_json"]
+        )
+    )
+    assert payload["keep_ref"] == keep_ref
+    assert payload["commit_sha"] == head
+    store.close()
+
+
 def test_cleanup_cancelled_dry_run_changes_nothing(tmp_path: Path):
     store = Store(tmp_path / "curator.db")
     repo = init_repo(tmp_path / "repo")

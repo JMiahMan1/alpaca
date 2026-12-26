@@ -796,13 +796,26 @@ def cleanup_merged_worktrees(
     return {"removed": removed, "skipped": skipped, "dry_run": bool(dry_run)}
 
 
-def _free_keep_ref(base_repo: Path, folder_name: str) -> str | None:
+def _free_keep_ref(
+    base_repo: Path, folder_name: str, head: str | None = None
+) -> str | None:
     """A ``refs/keep/<folder name>`` ref that does not exist yet.
 
     A name already in use under refs/keep gets a number (``-2``, ``-3`` ...);
-    an older ref is never moved. Returns None when no free name is found.
+    an older ref is never moved. When ``head`` is given and ``refs/keep/<name>``
+    already points at it (a retry after a failed removal), that name is reused
+    instead of allocating a new numbered one. Returns None when no free name is
+    found.
     """
     name = f"keep/{folder_name}"
+    # Reuse an existing ref that already points at this HEAD so a retry after a
+    # failed removal keeps the same ref instead of allocating a new numbered one.
+    if head is not None:
+        res = _run_git(
+            ["-C", str(base_repo), "rev-parse", "--verify", "--quiet", f"refs/{name}"]
+        )
+        if res.returncode == 0 and res.stdout.strip() == head:
+            return name
     candidate = name
     for n in range(2, 102):
         res = _run_git(
@@ -937,10 +950,6 @@ def cleanup_cancelled_worktrees(
                 skipped.append({"path": wt_path, "reason": ref_reason})
                 continue
             folder_name = worktree.name
-            keep_ref = _free_keep_ref(base_repo, folder_name)
-            if keep_ref is None:
-                skipped.append({"path": wt_path, "reason": "no free refs/keep name"})
-                continue
             # Current HEAD (read-only): what refs/keep/<folder name> would point at.
             head = _head_sha(worktree)
             if not head:
@@ -952,7 +961,7 @@ def cleanup_cancelled_worktrees(
                     {
                         "path": wt_path,
                         "branch": _worktree_branch(worktree),
-                        "keep_ref": f"refs/{keep_ref}",
+                        "keep_ref": f"refs/keep/{folder_name}",
                         "commit_sha": head,
                         "reason": "cancelled and past grace",
                         "dry_run": True,
@@ -968,6 +977,13 @@ def cleanup_cancelled_worktrees(
             if not head:
                 skipped.append({"path": wt_path, "reason": "no HEAD after commit"})
                 continue
+            # Find (or reuse) the keep ref. On retry after a failed removal,
+            # refs/keep/<folder name> may already point at this same HEAD; reuse
+            # it instead of allocating a new numbered name.
+            keep_ref = _free_keep_ref(base_repo, folder_name, head=head)
+            if keep_ref is None:
+                skipped.append({"path": wt_path, "reason": "no free refs/keep name"})
+                continue
             # Point refs/keep/<folder name> at the last commit.
             res = _run_git(["-C", str(base_repo), "update-ref", f"refs/{keep_ref}", head])
             if res.returncode != 0:
@@ -981,8 +997,15 @@ def cleanup_cancelled_worktrees(
             if back.returncode != 0 or back.stdout.strip() != head:
                 skipped.append({"path": wt_path, "reason": "keep ref read-back did not match"})
                 continue
-            # Record the put-away on every job so the work can be recovered.
+            # Record the branch while the worktree still exists (needed to
+            # delete it after removal).
             branch = _worktree_branch(worktree)
+            # Only now remove the folder and its branch.
+            ok, msg = _remove_worktree(base_repo, worktree)
+            if not ok:
+                skipped.append({"path": wt_path, "reason": f"remove failed: {msg}"})
+                continue
+            # Removal succeeded: record the put-away event and delete the branch.
             ref_full = f"refs/{keep_ref}"
             for job in jobs:
                 store.append_event(
@@ -995,11 +1018,6 @@ def cleanup_cancelled_worktrees(
                         "branch": branch,
                     },
                 )
-            # Only now remove the folder and its branch.
-            ok, msg = _remove_worktree(base_repo, worktree)
-            if not ok:
-                skipped.append({"path": wt_path, "reason": f"remove failed: {msg}"})
-                continue
             branch_deleted, branch_msg = _delete_branch_if_safe(base_repo, branch)
             removed.append(
                 {
