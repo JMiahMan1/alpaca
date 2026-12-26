@@ -114,6 +114,25 @@ def test_a_part_that_leaves_for_the_other_card_leaves_the_shared_table_behind():
     assert leaving.depth is own
 
 
+def test_a_conversation_is_joined_equally_loud_without_dead_air():
+    import numpy as np
+
+    rate = 8000
+    tone = np.sin(np.arange(rate) / 3).astype(np.float32)
+    quiet = np.zeros(rate, dtype=np.float32)
+    whole, times = talk_voices.joined([("Ann", np.concatenate([quiet, tone * .02, quiet])), ("Ben", tone * .9), ("Ben", tone * .5)], rate)
+    assert [one["speaker"] for one in times] == ["Ann", "Ben", "Ben"]
+    assert times[1]["start_s"] - times[0]["end_s"] == pytest.approx(talk_voices.TURN_S, abs=.02)
+    assert times[2]["start_s"] - times[1]["end_s"] == pytest.approx(talk_voices.BREATH_S, abs=.02)
+    assert times[2]["end_s"] == pytest.approx(3.54, abs=.2), "the silent seconds around the first line are gone"
+    level = [float(np.sqrt(np.mean(whole[int((one["start_s"] + .2) * rate):int((one["end_s"] - .2) * rate)] ** 2))) for one in times]
+    assert max(level) / min(level) < 1.1
+    left, right = np.abs(whole).max(0)
+    assert left > 0 and right > 0 and np.abs(whole).max() < .9
+    with pytest.raises(RuntimeError, match="Eve stayed silent"):
+        talk_voices.joined([("Eve", quiet)], rate)
+
+
 @pytest.fixture
 def server(monkeypatch, tmp_path):
     from fastapi.testclient import TestClient

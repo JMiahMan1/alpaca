@@ -462,3 +462,43 @@ def test_a_song_without_chords_says_so(writer):
 def test_sheets_refuse_an_impossible_tempo(desk, wrong):
     with pytest.raises(ValueError, match="bpm must"):
         desk(change="sheets", **wrong)
+
+
+# --- a conversation as an order ---
+
+TALK = {"speakers": {"Ann": {"how": "a warm woman"}, "Ben": {"ref_b64": "UklGRg==", "ref_text": "I am Ben."}},
+        "lines": [{"speaker": "Ann", "text": "Hello."}, {"speaker": "Ben", "text": "(laugh) Hello."}]}
+
+
+def test_a_conversation_waits_in_the_same_queue_and_comes_as_one_sound(monkeypatch):
+    import asyncio
+    import base64
+    import io
+    import urllib.request
+
+    asked = []
+
+    def proxy(call, timeout):
+        import json as _json
+
+        asked.append((call.full_url, _json.loads(call.data)))
+        if len(asked) == 1:
+            raise OSError("the cards were needed")
+        sound = base64.b64encode(audio._wav_bytes(np.sin(np.arange(SR) / 9).astype(np.float32) * .3, SR, False)).decode()
+        return io.BytesIO(_json.dumps({"lines": [{"audio_b64": sound}] * 2, "details": {"engine": "breeze-tts-2", "cards": ["one", "two"]}}).encode())
+
+    monkeypatch.setattr(audio, "SONG_ENGINE_URL", "http://proxy")
+    monkeypatch.setattr(audio, "SONG_ENGINE_AGAIN_S", 0)
+    monkeypatch.setattr(urllib.request, "urlopen", proxy)
+    job = {"id": "t", "status": "running", "request": audio._parse_talk(TALK)}
+    asyncio.run(audio._run_music_job(job))
+    assert asked == [("http://proxy/v1/audio/talk", TALK)] * 2, "asked again, it goes on where it was"
+    assert job["meta"]["device"] == "one + two" and [one["speaker"] for one in job["meta"]["lines"]] == ["Ann", "Ben"]
+    assert base64.b64decode(job["audio_b64"])[:4] == b"RIFF" and job["meta"]["duration_s"] == pytest.approx(2.32, abs=.1)
+
+
+@pytest.mark.parametrize("wrong", ["hello", {"speakers": {"Ann": {}}, "lines": TALK["lines"]}, {**TALK, "lines": []}, {**TALK, "speakers": {"Ann": "warm"}}])
+def test_a_wrong_conversation_is_refused_before_it_waits(monkeypatch, wrong):
+    monkeypatch.setattr(audio, "SONG_ENGINE_URL", "http://proxy")
+    with pytest.raises(ValueError):
+        audio._parse_talk(wrong)

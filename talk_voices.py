@@ -118,6 +118,44 @@ def own_copies(leaving: list[Any], staying: list[Any]) -> int:
     return copied
 
 
+#: How loud speech is in the finished conversation, and the breath between two people and within one's own lines.
+SPEECH_DB, TURN_S, BREATH_S = -20.0, 0.32, 0.22
+
+
+def joined(lines: list[tuple[str, Any]], rate: int) -> tuple[Any, list[dict[str, Any]]]:
+    """One conversation as [frame, 2] out of [(speaker, samples)], and when each line is said.
+
+    Silence around a line goes, everybody is equally loud, and people sit a little apart.
+    """
+    import numpy as np
+
+    window, people = max(1, rate // 50), list(dict.fromkeys(speaker for speaker, _ in lines))
+    parts, times, at, before = [], [], 0, None
+    for speaker, samples in lines:
+        sound = np.asarray(samples, dtype=np.float32).reshape(-1)
+        level = np.sqrt(np.convolve(sound**2, np.ones(window) / window, "same"))
+        top = float(level.max(initial=0.0))
+        if top <= 0:
+            raise RuntimeError(f"{speaker} stayed silent")
+        said = np.nonzero(level > max(10 ** (-50 / 20), top * 10 ** (-45 / 20)))[0]
+        sound = sound[max(0, said[0] - window):said[-1] + 2 * window] if len(said) else sound
+        loud = float(np.sqrt(np.mean(np.square(level[level > top * .1]))))
+        sound = sound * min(10 ** (SPEECH_DB / 20) / loud, .89 / float(np.abs(sound).max()))
+        edge = min(rate // 100, len(sound) // 2)
+        sound[:edge] *= np.linspace(0, 1, edge, dtype=np.float32)
+        sound[len(sound) - edge:] *= np.linspace(1, 0, edge, dtype=np.float32)
+        if before is not None:
+            at += int(rate * (TURN_S if speaker != before else BREATH_S))
+        aside = 0.0 if len(people) < 2 else 2 * people.index(speaker) / (len(people) - 1) - 1
+        parts.append((at, np.stack([sound * (1 - .1 * max(0, aside)), sound * (1 - .1 * max(0, -aside))], 1)))
+        times.append({"speaker": speaker, "start_s": round(at / rate, 2), "end_s": round((at + len(sound)) / rate, 2)})
+        at, before = at + len(sound), speaker
+    out = np.zeros((at, 2), dtype=np.float32)
+    for start, sound in parts:
+        out[start:start + len(sound)] = sound
+    return out, times
+
+
 class Voices:
     """The loaded model. Only this class knows the engine."""
 
