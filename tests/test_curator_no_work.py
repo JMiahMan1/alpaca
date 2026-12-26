@@ -222,3 +222,14 @@ def test_one_success_moves_the_route_back_up(store):
     selection = _selection(store, routes)
     reasons = " | ".join(selection.reasons)
     assert "hands in no work" not in reasons
+
+
+def test_an_old_success_does_not_cover_later_empty_tries(store):
+    routes = _routes(store)
+    attempt(store, "j_old", "route_opencode_lazy-40b-free", "ok", days_ago=5.0)
+    _seed_nowork(store, "route_opencode_lazy-40b-free")
+
+    selection = _selection(store, routes)
+
+    assert [candidate.route["native_id"] for candidate in selection.ranked][-1] == LAZY
+    assert "hands in no work: 3 of 4 tries" in " | ".join(selection.reasons)

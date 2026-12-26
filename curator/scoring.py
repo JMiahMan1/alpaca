@@ -401,8 +401,7 @@ def no_work_record(store: Store, *, now_epoch: float | None = None,
         elif error_class == "verification_failed" and str(row["id"]) not in verified:
             # Exit zero or a failed check with no commit since the base: nothing handed in.
             record.no_work += 1
-        if error_class == "ok":
-            record.last_ok = True
+        record.last_ok = error_class == "ok"  # the newest try decides, not one good try days ago
     return records
 
 
