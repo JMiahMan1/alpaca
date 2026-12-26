@@ -347,6 +347,12 @@ def test_tizen_index_back_and_build_paths(tmp_path):
     assert "window.tizen.application.getCurrentApplication().exit()" in index
     assert '"http://10.0.0.5:5000"' in index
 
+    # Only {familyGames:'exit'} closes the app; {familyGames:'back'} returns
+    # to /tv-home instead, honouring the split in tv_stage.js end to end.
+    assert 'if (event.data.familyGames === "exit")' in index
+    assert 'event.data.familyGames === "back"' in index
+    assert "target = HOME" in index
+
     # Output folder argument works without any environment variable.
     env.pop("TIZEN_SERVER_ADDR", None)
     dest2 = tmp_path / "wgt2"
