@@ -86,6 +86,17 @@ def samples_of_bytes(sound: bytes, rate: int = 44100):
     return np.frombuffer(raw, dtype="<f4").reshape(-1, channels), rate
 
 
+def flac_of(samples: Any, rate: int) -> bytes:
+    """One channel of samples as FLAC: nothing is lost, at half the size of a WAV."""
+    import numpy as np
+
+    call = ["ffmpeg", "-nostdin", "-v", "error", "-f", "f32le", "-ar", str(rate), "-ac", "1", "-i", "{in}", "-c:a", "flac", "-sample_fmt", "s16", "-f", "flac", "-"]
+    with tempfile.NamedTemporaryFile(prefix="flac-") as file:
+        file.write(np.asarray(samples, dtype="<f4").reshape(-1).tobytes())
+        file.flush()
+        return _run([file.name if one == "{in}" else one for one in call]).stdout
+
+
 def read_track(raw: Any, number: int) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise EditError(f"track {number} must be an object")

@@ -91,7 +91,20 @@ This document covers Podcast Studio, Piper voices, OpenVoice cloning, speaker id
   written, and words can only be placed in English songs. Without `lyrics` the tune is written without words.
 - **A podcast or a scene** (`talk: {speakers, lines}` in the same place, the shape of `/v1/audio/talk`): every line in its
   person's voice, silence around lines cut, everybody equally loud and a little apart. `meta.lines` says when each line is
-  said, so that music can be mixed in.
+  said. More in the same `talk`:
+  - `takes` (1 to 5): every line is spoken so often. The best one is chosen by listening (`listening.py`): the most words
+    that can be made out, then the voice most like its sample. `words`, `heard`, `missing` and `likeness` stay with the line.
+  - Music: a line `{"music": "song.wav", "from_s": 65, "to_s": 92}` plays between two lines; `"under": true` at the beginning or
+    the end goes on softly under the words. The sounds come along in `sounds` (`{name: base64}`).
+  - Changing one line later: `files["voices.flac"]` of a finished job holds every single line and a sample of every voice,
+    and `kept: [from, to]` of a line or voice says where. Send that file as `source_b64` and give the lines and voices that
+    stay their `kept`; only the others are spoken, in the same voices.
+- **Which words can be heard in a song:** a sung song has `meta.words` with `words`, `heard` and `missing`, so that the best of
+  several versions can be chosen. `LISTENER_ADDRESS` (default `whisper:10300`) is the speech recognition it asks; it runs on
+  the processor. When it does not answer, the numbers are left out and nothing fails.
+- **Changing sheet music** (`POST /api/audio/music/sheets`, `{score, changes}`): `score` is the `song.json` of a finished
+  job, `changes` any of `title`, `bpm`, `bars` (`{"3": "Am G"}`), `sections`, `notes` (all of them, in sixteenths from the
+  beginning) and `transpose` in half steps. Answers at once with all files set again. It needs no card.
 - **Mixing desk** (`POST /api/audio/music/mix`, `audio_edit.py`): `tracks` with `audio_b64` and any of `start_s`, `from_s`,
   `to_s`, `gain_db`, `pan`, `fade_in_s`, `fade_out_s`, `tempo`, `semitones`, `bass_db`, `treble_db`, `room`; `format` wav, flac
   or mp3; `lufs` (default -14, `false` leaves the level alone). ffmpeg on the processor, it never waits for a card.

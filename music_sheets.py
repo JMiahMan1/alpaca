@@ -7,8 +7,11 @@ fit the recording, next to what chance alone would give, so a bad result shows.
 
 ``python3 music_sheets.py <folder>`` reads ``order.json`` (title, lyrics, bpm)
 with ``song.wav`` and ``voice.wav`` (that part of it, from music_parts.py) and writes
-``song.musicxml``, ``song.mid``, ``song.chordpro``, ``sheet.html``, ``chords.html``
-and ``report.json``. It needs only the processor.
+``song.musicxml``, ``song.mid``, ``song.chordpro``, ``sheet.html``, ``chords.html``,
+``song.json`` and ``report.json``. It needs only the processor.
+
+``song.json`` holds everything that stands on the pages. ``edited`` changes it (title, tempo,
+key, chords, notes, words) and ``write`` makes all files from it again, without the recording.
 """
 
 from __future__ import annotations
@@ -24,7 +27,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
 
-FILES = ("song.musicxml", "song.mid", "song.chordpro", "sheet.html", "chords.html")
+FILES = ("song.musicxml", "song.mid", "song.chordpro", "sheet.html", "chords.html", "song.json")
 RATE, HOP = 22050, 256
 STEP = HOP / RATE
 SHARPS = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
@@ -39,6 +42,12 @@ KINDS: dict[str, tuple[tuple[int, ...], tuple[float, ...], str]] = {
     "sus2": ((0, 2, 7), (1, .8, 1), "suspended-second"),
     "sus4": ((0, 5, 7), (1, .8, 1), "suspended-fourth"),
 }
+#: Chords that are never heard by themselves, only written by a person: tones over the root and the name in MusicXML.
+WRITTEN = {**{kind: (tones, name) for kind, (tones, _, name) in KINDS.items()},
+           "dim": ((0, 3, 6), "diminished"), "aug": ((0, 4, 8), "augmented"), "6": ((0, 4, 7, 9), "major-sixth"),
+           "m6": ((0, 3, 7, 9), "minor-sixth"), "9": ((0, 2, 4, 7, 10), "dominant-ninth"), "dim7": ((0, 3, 6, 9), "diminished-seventh")}
+#: Other ways people write the same chord.
+SAME = {"maj": "", "M": "", "min": "m", "-": "m", "M7": "maj7", "min7": "m7", "-7": "m7", "sus": "sus4", "2": "sus2", "4": "sus4", "+": "aug", "o": "dim", "o7": "dim7"}
 #: Krumhansl and Kessler's profiles: how strongly each step of the scale is felt in a key.
 MAJOR = (6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88)
 MINOR = (6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17)
@@ -49,7 +58,9 @@ SHAPES = {"C": "x32010", "D": "xx0232", "E": "022100", "F": "133211", "G": "3200
           "Fmaj7": "xx3210", "Gmaj7": "320002", "Amaj7": "x02120", "Am7": "x02010", "Dm7": "xx0211", "Em7": "022030",
           "Dsus2": "xx0230", "Dsus4": "xx0233", "Asus2": "x02200", "Asus4": "x02230", "Esus4": "022200", "Gsus4": "330013"}
 E_SHAPE = {"": (0, 2, 2, 1, 0, 0), "m": (0, 2, 2, 0, 0, 0), "7": (0, 2, 0, 1, 0, 0), "m7": (0, 2, 0, 0, 0, 0),
-           "maj7": (0, None, 1, 1, 0, None), "sus4": (0, 2, 2, 2, 0, 0), "sus2": (None, 0, 2, 2, 0, 0)}
+           "maj7": (0, None, 1, 1, 0, None), "sus4": (0, 2, 2, 2, 0, 0)}
+A_SHAPE = {"sus2": (None, 0, 2, 2, 0, 0), "dim": (None, 0, 1, 2, 1, None), "aug": (None, 0, 3, 2, 2, None), "6": (None, 0, 2, 2, 2, 2),
+           "m6": (None, 0, 2, 2, 1, 2), "9": (None, 0, -1, 0, 0, 0), "dim7": (None, 0, 1, 2, 1, 2)}
 
 
 # --- what is heard ------------------------------------------------------------
@@ -322,7 +333,7 @@ def on_the_grid(words: list[dict[str, Any]], place: Any, scale: set[int], end: i
         for at, (a, b, note) in enumerate(merged):
             text = texts[at] if at < len(texts) else None
             whole = "single" if len(texts) == 1 else "begin" if at == 0 else "end" if at == len(texts) - 1 else "middle"
-            notes.append({"a": a, "b": b, "pitch": note, "text": text, "syllable": whole, "line": word["line"], "at": word["notes"][min(at, len(word["notes"]) - 1)][0]})
+            notes.append({"a": a, "b": b, "pitch": note, "text": text, "syllable": whole, "line": word["line"], "at": word["notes"][min(at, len(word["notes"]) - 1)][0], "word": word.get("id")})
     same_octave(notes)
     before = -1
     for note in notes:  # eighths where they fit, sixteenths where the singer needs them
@@ -376,7 +387,7 @@ def musicxml(song: dict[str, Any], notes: list[dict[str, Any]]) -> str:
             step, alter = _spelled(root, names)
             offset = f"<offset>{beat * 4}</offset>" if beat else ""
             xml.append(f"<harmony><root><root-step>{step}</root-step>{f'<root-alter>{alter}</root-alter>' if alter else ''}</root>"
-                       f'<kind text="{kind}">{KINDS[kind][2]}</kind>{offset}</harmony>')
+                       f'<kind text="{kind}">{WRITTEN[kind][1]}</kind>{offset}</harmony>')
         xml.extend(_bar_notes(notes, first, last, names))
         if bar == len(starts) - 2:
             xml.append('<barline location="right"><bar-style>light-heavy</bar-style></barline>')
@@ -442,9 +453,9 @@ def shape_of(root: int, kind: str) -> str:
     for names in (SHARPS, FLATS):
         if names[root] + kind in SHAPES:
             return SHAPES[names[root] + kind]
-    if kind == "sus2":  # the A shape, whose root is on the fifth string
+    if kind in A_SHAPE:  # its root is on the fifth string
         fret = (root - 9) % 12 or 12
-        return "".join("x" if at is None else _fret(at + fret) for at in E_SHAPE[kind])
+        return "".join("x" if at is None else _fret(at + fret) for at in A_SHAPE[kind])
     fret = (root - 4) % 12 or 12
     return "".join("x" if at is None else _fret(at + fret) for at in E_SHAPE[kind])
 
@@ -557,6 +568,150 @@ def engraved(xml: str, song: dict[str, Any]) -> tuple[str, bytes]:
             ".p{width:8.5in;max-width:100vw;aspect-ratio:8.5/11;margin:0 auto;page-break-after:always;position:relative;overflow:hidden}.p:last-child{page-break-after:auto}.p>svg{position:absolute;inset:0;width:100%;height:100%}header+svg{top:7.5%!important}"
             "header{position:absolute;top:3%;width:100%;text-align:center}h1{font-size:26pt;font-weight:400;margin:0}header p{font-size:10.5pt;margin:4pt 0}footer{position:absolute;bottom:2.5%;width:100%;text-align:center;font-size:9pt}"
             f"@media screen and (max-width:700px){{h1{{font-size:5vw}}header p,footer{{font-size:2.4vw;margin:0}}}}</style>{pages}</html>", base64.b64decode(kit.renderToMIDI()))
+
+
+# --- what a person changes ------------------------------------------------------
+
+
+def chord_of(text: str) -> tuple[int, str]:
+    found = re.fullmatch(r"([A-Ga-g])([#b]?)(.*)", text.strip())
+    kind = SAME.get(found[3], found[3]) if found else ""
+    if not found or kind not in WRITTEN:
+        raise ValueError(f"'{text}' is not a chord that can be written here. A letter from A to G, # or b, and one of: {', '.join(one for one in WRITTEN if one)}")
+    return ((SHARPS.index(found[1].upper()) + {"#": 1, "b": -1, "": 0}[found[2]]) % 12, kind)
+
+
+def _bar(text: str, beats: int, before: list[list[Any]], names: tuple[str, ...]) -> list[list[Any]]:
+    """The chords of a bar as [beat, root, kind]. Those that only got another name stay on their beat."""
+    chords = [chord_of(one) for one in re.split(r"[\s|,]+", text.strip()) if one and one != "%"]
+    if [names[root] + kind for _, root, kind in before] == text.split():
+        return before
+    if len(chords) > beats:
+        raise ValueError(f"'{text}' has more chords than the bar has beats ({beats})")
+    places = [beat for beat, _, _ in before] if len(before) == len(chords) else [-(-at * beats // len(chords)) for at in range(len(chords))]
+    return [[place, root, kind] for place, (root, kind) in zip(places, chords, strict=True)]
+
+
+def _notes_of(wanted: Any, score: dict[str, Any]) -> list[dict[str, Any]]:
+    """The notes as a person left them: checked, in order, each syllable knowing its place in the word."""
+    if not isinstance(wanted, list) or len(wanted) > 4000:
+        raise ValueError("notes must be a list of {start, stop, pitch, text, word}")
+    starts, notes = score["starts"], []
+    for one in wanted:
+        try:
+            note = {"start": int(one["start"]), "stop": int(one["stop"]), "pitch": int(one["pitch"]), "text": str(one.get("text") or "").strip()[:60] or None,
+                    "word": int(one["word"]) if one.get("word") is not None else None}
+        except (TypeError, KeyError, ValueError, AttributeError) as error:
+            raise ValueError("a note needs start, stop (sixteenths from the beginning) and pitch (middle C is 60)") from error
+        if not 0 <= note["start"] < note["stop"] <= starts[-1]:
+            raise ValueError("a note must begin and end inside the song")
+        if not 24 <= note["pitch"] <= 108:
+            raise ValueError("a note is higher or lower than anybody sings")
+        notes.append(note)
+    notes.sort(key=lambda note: note["start"])
+    for note, after in itertools.pairwise(notes):
+        if note["stop"] > after["start"]:
+            bar = sum(start <= after["start"] for start in starts)
+            raise ValueError(f"two notes are sung at the same time in bar {bar}")
+    known = {word["id"]: word for word in score["words"]}
+    fresh, line = max(known, default=-1) + 1, 0
+    for note in notes:
+        if note["word"] not in known and note["text"]:  # a new word, in the line of the one before it
+            known[fresh] = {"id": fresh, "line": line, "word": "", "start": _second(score, note["start"]), "end": _second(score, note["stop"])}
+            note["word"], fresh = fresh, fresh + 1
+        line = note["line"] = known[note["word"]]["line"] if note["word"] in known else line
+    for word in known.values():
+        mine = [note for note in notes if note["word"] == word["id"]]
+        spoken = [note for note in mine if note["text"]]
+        if mine or any(note.get("word") == word["id"] for note in score["notes"]):
+            word["word"] = "".join(note["text"] for note in spoken)
+        if mine:
+            word["end"] = _second(score, mine[-1]["stop"])
+        for at, note in enumerate(spoken):
+            note["syllable"] = "single" if len(spoken) == 1 else "begin" if not at else "end" if at == len(spoken) - 1 else "middle"
+    for note in notes:
+        note.setdefault("syllable", "single")
+    score["words"] = sorted((word for word in known.values() if word["word"]), key=lambda word: (word["line"], word["start"]))
+    return notes
+
+
+def _second(score: dict[str, Any], place: float) -> float:
+    """When a sixteenth is sung, in seconds from the beginning."""
+    edges, beat = score["edges"], place / 4
+    at = min(max(int(beat), 0), len(edges) - 2)
+    return edges[at] + (min(beat, len(edges) - 1) - at) * (edges[at + 1] - edges[at])
+
+
+def edited(score: dict[str, Any], changes: dict[str, Any]) -> dict[str, Any]:
+    """The score with what a person changed: ``title``, ``bpm``, ``bars`` ({number: "Am G"}), ``sections`` ({number: name}),
+    ``notes`` (all of them) and, last, ``transpose`` in half steps."""
+    try:
+        score = json.loads(json.dumps(score))
+        bars, names = len(score["starts"]) - 1, tuple(score["names"])
+        score["edges"][1], score["words"], score["notes"]
+    except (KeyError, TypeError, IndexError) as error:
+        raise ValueError("this is not a song.json of the music studio") from error
+    if changes.get("title") is not None:
+        score["title"] = str(changes["title"]).strip()[:120] or score["title"]
+    if changes.get("bpm") is not None:
+        if not 30 <= int(changes["bpm"]) <= 260:
+            raise ValueError("bpm must be within 30..260")
+        score["bpm"] = int(changes["bpm"])
+    for kind in ("bars", "sections"):
+        for number, text in (changes.get(kind) or {}).items():
+            if not str(number).isdigit() or not 1 <= int(number) <= bars:
+                raise ValueError(f"there is no bar {number}, the song has {bars}")
+            at = int(number) - 1
+            if kind == "bars":
+                score["changes"][at] = _bar(str(text or ""), (score["starts"][at + 1] - score["starts"][at]) // 4, score["changes"][at], names)
+            elif str(text or "").strip():
+                score["sections"][str(at)] = str(text).strip()[:60]
+            else:
+                score["sections"].pop(str(at), None)
+    if not score["changes"][0]:
+        raise ValueError("the first bar needs a chord")
+    if changes.get("notes") is not None:
+        score["notes"] = _notes_of(changes["notes"], score)
+    shift = int(changes.get("transpose") or 0)
+    if not -12 <= shift <= 12:
+        raise ValueError("transpose must be within -12..12 half steps")
+    if shift:
+        minor = score["key"].endswith("m")
+        tonic = (names.index(score["key"].removesuffix("m")) + shift) % 12
+        score["fifths"] = fifths_of(tonic, minor)
+        score["names"] = FLATS if score["fifths"] < 0 else SHARPS
+        score["key"] = score["names"][tonic] + ("m" if minor else "")
+        score["changes"] = [[[beat, (root + shift) % 12, kind] for beat, root, kind in here] for here in score["changes"]]
+        for note in score["notes"]:
+            note["pitch"] += shift
+        if any(not 24 <= note["pitch"] <= 108 for note in score["notes"]):
+            raise ValueError("so far up or down nobody could sing it")
+    pitches = sorted(note["pitch"] for note in score["notes"])
+    score["low"] = bool(pitches) and pitches[len(pitches) // 2] < 58
+    score["report"] = {**(score.get("report") or {}), **_told(score), "edited": True}
+    return score
+
+
+def _told(score: dict[str, Any]) -> dict[str, Any]:
+    named = [[score["names"][root] + kind for _, root, kind in here] for here in score["changes"]]
+    return {"title": score["title"], "key": score["key"], "bpm": score["bpm"], "beats_in_a_bar": score["size"], "bars": len(score["starts"]) - 1,
+            "chords": list(dict.fromkeys(name for here in named for name in here)), "bars_as_written": " | ".join(" ".join(here) or "%" for here in named),
+            "notes": len(score["notes"]), "words": sum(bool(word["word"]) for word in score["words"])}
+
+
+def write(folder: Path, score: dict[str, Any]) -> None:
+    """Every page and file of the score."""
+    song = {**score, "names": tuple(score["names"]), "sections": {int(bar): name for bar, name in score["sections"].items()},
+            "changes": [[(beat, (root, kind)) for beat, root, kind in here] for here in score["changes"]],
+            "time": lambda bar, beat: _second(score, score["starts"][bar] + 4 * beat)}
+    xml = musicxml(song, score["notes"])
+    sheet, midi = engraved(xml, song)
+    words = [{**word, "notes": []} for word in score["words"]]
+    pro, page = chord_sheets(song, words if words and words[0]["word"] else [], [tuple(line) for line in score["lines"]] if words and words[0]["word"] else [])
+    for name, text in (("song.musicxml", xml), ("song.chordpro", pro), ("sheet.html", sheet), ("chords.html", page), ("song.json", json.dumps(score)),
+                       ("report.json", json.dumps(score["report"], indent=1))):
+        (folder / name).write_text(text, encoding="utf-8")
+    (folder / "song.mid").write_bytes(midi)
 
 
 # --- the whole ----------------------------------------------------------------
@@ -679,6 +834,7 @@ def make(folder: Path, order: dict[str, Any]) -> dict[str, Any]:
                     a, b = part[0] * STEP, (part[-1] + 1) * STEP
                     words.append({"line": 0, "word": "", "start": a, "end": b, "sure": 1.0, "notes": held(pitch, heard, a, b, b)})
         for number, word in enumerate(words):
+            word["id"] = number
             if not word["notes"]:  # breathed or spoken: on the note beside it
                 near = next((words[at]["notes"][0][2] for by in range(1, len(words)) for at in (number + by, number - by)
                              if 0 <= at < len(words) and words[at]["notes"]), None)
@@ -699,16 +855,16 @@ def make(folder: Path, order: dict[str, Any]) -> dict[str, Any]:
             bar = max(0, int(np.searchsorted(starts, first + 6, "right")) - 1)
             song["sections"].setdefault(min(bar, bars - 1), name)
             before = name
-    xml = musicxml(song, notes)
-    sheet, midi = engraved(xml, song)
-    pro, page = chord_sheets(song, words if words and words[0]["word"] else [], lines if words and words[0]["word"] else [])
-    report = {"title": song["title"], "key": song["key"], "bpm": song["bpm"], "beats_in_a_bar": size, "bars": bars,
-              "chords": [name_of(song, chord) for chord in dict.fromkeys(chord for here in changes for _, chord in here)],
-              "bars_as_written": " | ".join(" ".join(name_of(song, one) for _, one in here) or "%" for here in changes),
-              "notes": len(notes), "words": sum(bool(word["word"]) for word in words), **fit(song, notes, pitch, chroma), "warnings": warnings}
-    for name, text in (("song.musicxml", xml), ("song.chordpro", pro), ("sheet.html", sheet), ("chords.html", page), ("report.json", json.dumps(report, indent=1))):
-        (folder / name).write_text(text, encoding="utf-8")
-    (folder / "song.mid").write_bytes(midi)
+    score: dict[str, Any] = {
+        "title": song["title"], "names": list(names), "fifths": fifths, "key": song["key"], "bpm": song["bpm"], "size": size, "low": song["low"],
+        "starts": [int(one) for one in starts], "edges": [round(float(one), 3) for one in edges], "sections": {str(bar): name for bar, name in song["sections"].items()},
+        "changes": [[[int(beat), int(root), kind] for beat, (root, kind) in here] for here in changes], "lines": lines,
+        "words": [{"id": word["id"], "line": word["line"], "word": word["word"], "start": round(float(word["start"]), 3),
+                   "end": round(float(word["notes"][-1][1] if word["notes"] else word["end"]), 3)} for word in words],
+        "notes": [{"start": int(note["start"]), "stop": int(note["stop"]), "pitch": int(note["pitch"]), "text": note["text"], "syllable": note["syllable"],
+                   "line": note["line"], "word": note["word"]} for note in notes]}
+    report = score["report"] = {**_told(score), **fit(song, notes, pitch, chroma), "warnings": warnings}
+    write(folder, score)
     return report
 
 
