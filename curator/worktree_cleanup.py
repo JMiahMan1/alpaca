@@ -24,6 +24,11 @@ log = logging.getLogger("curator.worktree_cleanup")
 DEFAULT_GRACE_S = 300
 GRACE_ENV = "CURATOR_WORKTREE_CLEANUP_GRACE_S"
 
+# A cancelled job's folder is put away once every job on it is cancelled and
+# the newest one ended more than this long ago (three days by default).
+DEFAULT_CANCELLED_GRACE_S = 3 * 24 * 60 * 60
+CANCELLED_GRACE_ENV = "CURATOR_CANCELLED_WORKTREE_GRACE_S"
+
 # States that mean a job is still occupying or waiting on its worktree.
 ACTIVE_JOB_STATES = frozenset({"queued", "running", "cancelling", "awaiting_review", "needs_human"})
 
@@ -65,6 +70,24 @@ def cleanup_grace_s() -> int:
     except ValueError:
         log.warning("%s=%r is not an integer; using %s", GRACE_ENV, raw, DEFAULT_GRACE_S)
         return DEFAULT_GRACE_S
+    return max(0, value)
+
+
+def cancelled_grace_s() -> int:
+    """Grace in seconds before a fully-cancelled folder is put away.
+
+    Same style as :func:`cleanup_grace_s`: ``CURATOR_CANCELLED_WORKTREE_GRACE_S``
+    overrides the three-day default; anything that is not an integer falls back
+    to the default.
+    """
+    raw = os.environ.get(CANCELLED_GRACE_ENV, "").strip()
+    if not raw:
+        return DEFAULT_CANCELLED_GRACE_S
+    try:
+        value = int(raw)
+    except ValueError:
+        log.warning("%s=%r is not an integer; using %s", CANCELLED_GRACE_ENV, raw, DEFAULT_CANCELLED_GRACE_S)
+        return DEFAULT_CANCELLED_GRACE_S
     return max(0, value)
 
 
@@ -769,5 +792,227 @@ def cleanup_merged_worktrees(
             )
         except Exception as exc:
             log.warning("worktree cleanup skipped %s: %s", wt_path, exc)
+            skipped.append({"path": wt_path, "reason": f"error: {exc}"})
+    return {"removed": removed, "skipped": skipped, "dry_run": bool(dry_run)}
+
+
+def _free_keep_ref(base_repo: Path, folder_name: str) -> str | None:
+    """A ``refs/keep/<folder name>`` ref that does not exist yet.
+
+    A name already in use under refs/keep gets a number (``-2``, ``-3`` ...);
+    an older ref is never moved. Returns None when no free name is found.
+    """
+    name = f"keep/{folder_name}"
+    candidate = name
+    for n in range(2, 102):
+        res = _run_git(
+            ["-C", str(base_repo), "rev-parse", "--verify", "--quiet", f"refs/{candidate}"]
+        )
+        if res.returncode != 0:
+            return candidate
+        candidate = f"{name}-{n}"
+    return None
+
+
+def _commit_uncommitted(worktree: Path) -> tuple[bool, str]:
+    """Stage and commit the worktree's uncommitted (incl. untracked) changes.
+
+    Returns (ok, detail). When there is nothing to commit the tree is already
+    clean and that is fine: the caller proceeds with the current HEAD.
+    """
+    add = _run_git(["-C", str(worktree), "add", "-A"])
+    if add.returncode != 0:
+        return False, (add.stderr or add.stdout).strip() or "git add failed"
+    staged = _run_git(["-C", str(worktree), "diff", "--cached", "--quiet"])
+    if staged.returncode == 0:
+        return True, "nothing to commit"
+    name_part, _, email_part = KEEP_COMMIT_AUTHOR.partition("<")
+    res = _run_git(
+        [
+            "-C",
+            str(worktree),
+            "-c",
+            f"user.name={name_part.strip()}",
+            "-c",
+            f"user.email={email_part.rstrip('> ')}",
+            "commit",
+            "-m",
+            f"keep: uncommitted work of cancelled worktree {worktree.name}",
+        ]
+    )
+    if res.returncode != 0:
+        return False, (res.stderr or res.stdout).strip() or "git commit failed"
+    return True, "committed"
+
+
+def cleanup_cancelled_worktrees(
+    store: Store,
+    roots: list[Path],
+    *,
+    grace_s: int | None = None,
+    dry_run: bool = False,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Put away folders whose jobs are all cancelled and past grace.
+
+    For each candidate worktree under roots, when every job recorded for it is
+    ``cancelled`` and the newest one ended more than ``grace_s`` seconds ago,
+    commit what is uncommitted, point ``refs/keep/<folder name>`` at the last
+    commit, read the ref back and compare it, and only then remove the folder
+    and its branch.
+
+    Every step that can fail leaves the folder in place with the reason in
+    ``skipped``. A name already in use under refs/keep gets a number and an
+    older ref is never moved. All the present safety checks still apply:
+    locked folders, folders without a job record, folders other folders point
+    into, and protected branches. Rejected jobs keep their present path
+    (``_save_rejected_uncommitted``); a folder with any rejected job is not
+    treated as fully cancelled.
+
+    Returns {"removed": [...], "skipped": [{"path", "reason"}], "dry_run": bool}.
+    A dry run changes nothing.
+    """
+    grace = cancelled_grace_s() if grace_s is None else max(0, int(grace_s))
+    removed: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+
+    # If the store's database is NOT under /app/data, filter out the default
+    # roots (/app/data and /app/data/curator/worktrees) so that a temporary
+    # store (e.g. in tests) never cleans up production worktrees.
+    store_under_data = _store_under_data_dir(store)
+    if not store_under_data:
+        data_dir = Path("/app/data").resolve()
+        curator_worktrees_dir = Path("/app/data/curator/worktrees").resolve()
+        filtered_roots: list[Path] = []
+        for root in roots:
+            try:
+                resolved = root.resolve()
+            except OSError:
+                resolved = root
+            try:
+                resolved.relative_to(data_dir)
+                continue
+            except ValueError:
+                pass
+            try:
+                resolved.relative_to(curator_worktrees_dir)
+                continue
+            except ValueError:
+                pass
+            filtered_roots.append(root)
+        roots = filtered_roots
+
+    for worktree in discover_candidate_worktrees(roots):
+        wt_path = str(worktree)
+        try:
+            jobs = _jobs_for_worktree(store, worktree)
+            # 0. Worktree with no job record in THIS store is never removed.
+            if not jobs:
+                skipped.append({"path": wt_path, "reason": "no job record in this store"})
+                continue
+            # 0b. Locked worktree (git worktree lock) is skipped.
+            if _is_locked_worktree(worktree):
+                skipped.append({"path": wt_path, "reason": "worktree is locked"})
+                continue
+            # 1. Every job must be cancelled; anything else keeps the folder.
+            states = [str(j.get("state") or "") for j in jobs]
+            if any(state != "cancelled" for state in states):
+                skipped.append(
+                    {"path": wt_path, "reason": f"not every job cancelled: {sorted(set(states))}"}
+                )
+                continue
+            # 2. Grace period elapsed since the newest job ended.
+            newest = _newest_job(jobs)
+            if not _grace_elapsed(newest, grace, now=now):
+                skipped.append({"path": wt_path, "reason": "grace period not elapsed"})
+                continue
+            # Resolve base repo (needed for checks and removal).
+            base_repo = _base_repo_for_worktree(worktree)
+            if base_repo is None or not base_repo.exists():
+                skipped.append({"path": wt_path, "reason": "base repo not found"})
+                continue
+            # 3. No other worktree's .git gitdir file points into this directory.
+            ref_reason = _other_worktree_references(worktree, base_repo)
+            if ref_reason:
+                skipped.append({"path": wt_path, "reason": ref_reason})
+                continue
+            folder_name = worktree.name
+            keep_ref = _free_keep_ref(base_repo, folder_name)
+            if keep_ref is None:
+                skipped.append({"path": wt_path, "reason": "no free refs/keep name"})
+                continue
+            # Current HEAD (read-only): what refs/keep/<folder name> would point at.
+            head = _head_sha(worktree)
+            if not head:
+                skipped.append({"path": wt_path, "reason": "no HEAD"})
+                continue
+            # A dry run changes nothing: report what would be put away and stop.
+            if dry_run:
+                removed.append(
+                    {
+                        "path": wt_path,
+                        "branch": _worktree_branch(worktree),
+                        "keep_ref": f"refs/{keep_ref}",
+                        "commit_sha": head,
+                        "reason": "cancelled and past grace",
+                        "dry_run": True,
+                    }
+                )
+                continue
+            # Commit what is uncommitted.
+            commit_ok, commit_msg = _commit_uncommitted(worktree)
+            if not commit_ok:
+                skipped.append({"path": wt_path, "reason": f"commit failed: {commit_msg}"})
+                continue
+            head = _head_sha(worktree)
+            if not head:
+                skipped.append({"path": wt_path, "reason": "no HEAD after commit"})
+                continue
+            # Point refs/keep/<folder name> at the last commit.
+            res = _run_git(["-C", str(base_repo), "update-ref", f"refs/{keep_ref}", head])
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout).strip() or "update-ref failed"
+                skipped.append({"path": wt_path, "reason": f"keep ref write failed: {detail}"})
+                continue
+            # Read the ref back and compare it to the commit we intended.
+            back = _run_git(
+                ["-C", str(base_repo), "rev-parse", "--verify", "--quiet", f"refs/{keep_ref}"]
+            )
+            if back.returncode != 0 or back.stdout.strip() != head:
+                skipped.append({"path": wt_path, "reason": "keep ref read-back did not match"})
+                continue
+            # Record the put-away on every job so the work can be recovered.
+            branch = _worktree_branch(worktree)
+            ref_full = f"refs/{keep_ref}"
+            for job in jobs:
+                store.append_event(
+                    str(job.get("id") or ""),
+                    "WORKTREE_PUT_AWAY",
+                    {
+                        "keep_ref": ref_full,
+                        "commit_sha": head,
+                        "folder": folder_name,
+                        "branch": branch,
+                    },
+                )
+            # Only now remove the folder and its branch.
+            ok, msg = _remove_worktree(base_repo, worktree)
+            if not ok:
+                skipped.append({"path": wt_path, "reason": f"remove failed: {msg}"})
+                continue
+            branch_deleted, branch_msg = _delete_branch_if_safe(base_repo, branch)
+            removed.append(
+                {
+                    "path": wt_path,
+                    "branch": branch,
+                    "keep_ref": ref_full,
+                    "commit_sha": head,
+                    "reason": "cancelled and past grace",
+                    "branch_deleted": branch_deleted,
+                    "branch_note": branch_msg,
+                }
+            )
+        except Exception as exc:
+            log.warning("cancelled worktree cleanup skipped %s: %s", wt_path, exc)
             skipped.append({"path": wt_path, "reason": f"error: {exc}"})
     return {"removed": removed, "skipped": skipped, "dry_run": bool(dry_run)}
