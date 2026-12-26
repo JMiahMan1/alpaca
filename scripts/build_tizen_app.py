@@ -26,6 +26,8 @@ from app_icon import draw_icon
 
 #: One source of truth for the app id.
 APP_ID = "com.alpaca.familygames"
+#: Samsung takes nothing but ten letters and digits here; the application is named after a dot.
+PACKAGE_ID = "AlpacaFam1"
 APP_TITLE = "Family Games"
 APP_VERSION = "1.1.1"
 APP_VENDOR = "Alpaca"
@@ -108,6 +110,7 @@ def main():
     </div>
     <iframe id="tvframe" title="Game on TV" hidden></iframe>
   </main>
+  <script src="$WEBAPIS/webapis/webapis.js"></script>
   <script>
     (function() {
       "use strict";
@@ -119,7 +122,7 @@ def main():
       var message = document.getElementById("message");
       var retryLink = document.getElementById("retry");
       var tryAgain = document.querySelector(".try-again");
-      var opened = false;
+      var opened = false, closing = false;
 
       // A TV app page has no web origin: an XHR to the server is refused by
       // CORS. Probe with an <img> of a small picture the server serves; the
@@ -199,7 +202,8 @@ def main():
       // Back on the page's first screen: the page itself cannot close the app.
       window.addEventListener("message", function (event) {
         if (event.origin !== new URL(SERVER).origin || !event.data) return;
-        if (event.data.familyGames === "exit") { exitApp(); return; }
+        if (event.data.familyGames === "exit") { closing = true; exitApp(); return; }
+        if (closing) return;  // the page says "back" as well, for apps from before "exit"
         if (event.data.familyGames === "back") {
           // Return to the TV home page instead of closing the app; only
           // familyGames:exit closes it.
@@ -208,34 +212,23 @@ def main():
           probeServer();
           return;
         }
-        if (event.data.familyGames === "playing") playedAt = Date.now();
+        if (event.data.familyGames === "playing") played();
       });
 
-      // The screensaver came up in the middle of a game: nobody presses the remote while a room plays on
-      // phones. The TV asks before it starts one; while a game says it is being played (every half
-      // minute) the answer is no. The menu alone still lets the screen rest.
-      // Under a new name each start: the TV keeps the name of a page that is gone, refuses it to the next
-      // one ("already registered") and then asks nobody.
-      var playedAt = 0, screenSaver = null, saverName = CLIENT + "." + Date.now();
-      function ask (method, params, answer) {
-        var Bridge = window.WebOSServiceBridge || window.PalmServiceBridge;
-        if (!Bridge) return null;
-        var call = new Bridge();
-        call.onservicecallback = function (text) {
-          var reply = {};
-          try { reply = JSON.parse(text); } catch (e) {}
-          if (answer) answer(reply);
-        };
-        call.call("luna://com.webos.service.tvpower/power/" + method, JSON.stringify(params));
-        return call;
+      // Nobody presses the remote while a room plays on phones, so the screensaver would come up. Only this
+      // page may ask the TV to wait, not the game in the frame, which says every half minute that it is played.
+      var resting = 0;
+      function screenSaver (on) {
+        try {
+          var state = window.webapis.appcommon.AppCommonScreenSaverState;
+          window.webapis.appcommon.setScreenSaver(on ? state.SCREEN_SAVER_ON : state.SCREEN_SAVER_OFF);
+        } catch (e) {}
       }
-      try {
-        screenSaver = ask("registerScreenSaverRequest", { subscribe: true, clientName: saverName }, function (reply) {
-          window.__screenSaver = reply;
-          if (reply.timestamp === undefined) return;
-          ask("responseScreenSaverRequest", { clientName: saverName, ack: Date.now() - playedAt > 120000, timestamp: reply.timestamp });
-        });
-      } catch (e) {}
+      function played () {
+        screenSaver(false);
+        clearTimeout(resting);
+        resting = setTimeout(function () { screenSaver(true); }, 120000);
+      }
 
       window.addEventListener("webOSRelaunch", function (event) {
         applyLaunchParams(event.detail);
@@ -291,7 +284,7 @@ def main():
         id="http://alpaca.local/familygames"
         version="{APP_VERSION}"
         viewmodes="maximized">
-  <tizen:application id="{APP_ID}.FamilyGames" package="{APP_ID}" required_version="2.3"/>
+  <tizen:application id="{PACKAGE_ID}.FamilyGames" package="{PACKAGE_ID}" required_version="2.3"/>
   <content src="index.html"/>
   <icon src="icon.png"/>
   <name>{APP_TITLE}</name>

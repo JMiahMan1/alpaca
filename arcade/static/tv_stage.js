@@ -263,7 +263,11 @@
         return;
       }
     } catch (e) { /* not a Tizen app */ }
-    try { window.top.postMessage({ familyGames: "exit" }, "*"); } catch (e) { /* not in an app */ }
+    /* An app installed before "exit" existed closes at "back"; the newer one is gone by then. */
+    try {
+      window.top.postMessage({ familyGames: "exit" }, "*");
+      window.top.postMessage({ familyGames: "back" }, "*");
+    } catch (e) { /* not in an app */ }
   };
   /* The nearest of ``items`` ({x, y}) from ``from`` in the direction of an arrow key. */
   S.nearest = function (items, from, key) {
