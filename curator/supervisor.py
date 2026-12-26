@@ -57,6 +57,7 @@ from .harness import (
 from .harness import session_id as raw_session_id
 from .lessons import job_lessons
 from .look import add_ui_job_instructions, household_chat_models
+from .lost_code import lost_code
 from .own_changes import comparison_point, own_commits, project_from_worktree
 from .pricing import calculate_cost_microusd, extract_session_tokens, resolve_commercial_rates
 from .probes import ProbeRunner, classify_output, parse_reset, provider_words, sanitize_error
@@ -4353,10 +4354,15 @@ class Supervisor:
         if not verify_no_writer(self.harness, worktree, now=self.clock(), exclude=exclude):
             reasons.append("a harness session is still active in the worktree")
 
-        findings = detect_weak_model_artifacts(git.diff_text(base_sha), report,
-                                               files=git.changed_file_texts(base_sha))
+        files = git.changed_file_texts(base_sha)
+        findings = detect_weak_model_artifacts(git.diff_text(base_sha), report, files=files)
         if findings:
             reasons.append(f"weak-model diff artifacts: {', '.join(findings)}")
+        try:
+            brief = Path(job.get("brief_path") or "").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            brief = ""
+        reasons.extend(lost_code(files, brief))
         leaks = _task_brief_artifacts(
             worktree,
             job.get("brief_path") or "",
