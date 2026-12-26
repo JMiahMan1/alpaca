@@ -16,7 +16,7 @@ sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
 pytestmark = pytest.mark.own_service  # opens a local socket (the arcade under test)
 
 import arcade.app as arcade_app  # noqa: E402
-from arcade import jubilee  # noqa: E402
+from arcade import jubilee, party  # noqa: E402
 
 # width, height, and the bars as top,right,bottom,left
 PHONES = [
@@ -55,7 +55,8 @@ def arcade_server():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_port}"
     server.shutdown()
-    jubilee._clear_rooms()
+    for table in (jubilee, party):
+        table._rooms.clear()
 
 
 @pytest.fixture(scope="module")

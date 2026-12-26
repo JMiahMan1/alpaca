@@ -15,7 +15,7 @@ sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
 pytestmark = pytest.mark.own_service  # opens a local socket (the arcade under test)
 
 import arcade.app as arcade_app  # noqa: E402
-from arcade import jubilee, party  # noqa: E402
+from arcade import checkers, jubilee, party  # noqa: E402
 
 TABLET, COMPUTER, UPRIGHT = (1180, 820, True), (1440, 900, False), (820, 1180, True)
 NAMES = ["Annabelle", "Christopher", "Grandpa Joe", "Maximilian", "Ben", "Wilhelmina", "Dora", "Alexandria"]
@@ -84,7 +84,8 @@ def sit_down(browser, tmp_path, monkeypatch):
     for context in opened:
         context.close()
     server.shutdown()
-    jubilee._clear_rooms()
+    for table in (jubilee, party, checkers):
+        table._rooms.clear()
 
 
 def _box(frame, selector):
