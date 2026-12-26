@@ -1763,6 +1763,14 @@ interrupted jobs are queued again too. A job that finished before it could be
 stopped stays finished, and one job that cannot be read is marked failed without
 keeping the service from starting.
 
+Cancelled work whose folder is never merged is put away rather than left on disk
+for ever: when every job of a folder is `cancelled` and the newest ended more than
+`CURATOR_CANCELLED_WORKTREE_GRACE_S` seconds ago (default three days), the
+cleanup commits what is uncommitted, points `refs/keep/<folder name>` at the last
+commit, reads the ref back and compares it, and only then removes the folder and
+its branch. A `WORKTREE_PUT_AWAY` event on each job records the ref, so the work
+can be recovered with `git worktree add <folder> refs/keep/<name>`.
+
 ## 22. One session per job, whatever model works in it
 
 A job keeps its session for its whole life. When a model runs out of free quota,

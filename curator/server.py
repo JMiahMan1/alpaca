@@ -1753,6 +1753,21 @@ def create_app(
             removed = cleanup.get("removed") or []
             if removed:
                 log.info("curator sweep cleaned %d worktrees: %s", len(removed), [r.get("path") for r in removed])
+            # 3b) Put away folders whose jobs are all cancelled and past grace.
+            try:
+                from .worktree_cleanup import cleanup_cancelled_worktrees
+
+                cancelled = cleanup_cancelled_worktrees(curator.store, roots)
+                cancelled_removed = cancelled.get("removed") or []
+                if cancelled_removed:
+                    log.info(
+                        "curator sweep put away %d cancelled worktrees: %s",
+                        len(cancelled_removed),
+                        [r.get("path") for r in cancelled_removed],
+                    )
+            except Exception:
+                log.exception("curator sweep cancelled worktree put-away failed")
+
         except Exception:
             log.exception("curator sweep worktree cleanup failed")
 
