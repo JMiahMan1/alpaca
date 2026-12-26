@@ -23,7 +23,7 @@ from tests.curator_fakes import (
     seed_route,
 )
 
-NOW = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+NOW = datetime.now(UTC)  # choosing a model looks at the real clock
 
 JOB_KIND = "backend_agentic"
 

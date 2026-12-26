@@ -84,6 +84,9 @@ class GitError(RuntimeError):
     pass
 
 
+#: GitHub now and then overlooks a push; that needs no person.
+_SENT_AGAIN = "no checks started for it, sent once more"
+
 #: Approved, and not on the base branch yet.
 _ON_THE_WAY = ("waiting", "checks", "needs a person", "reviewed again")
 
@@ -240,7 +243,9 @@ class Landing:
                 return self._set(row, "waiting", "the checks failed once and run again")
             return self._back(row, "the checks failed twice", [self._why(repo, run) for run in red[:3]])
         if not runs and age > NO_CHECKS_S:
-            return self._stop(row, "no checks started for it")
+            if any(event.get("sha") == row["sha"] and event.get("detail") == _SENT_AGAIN for event in self._events(row["job_id"])):
+                return self._stop(row, "no checks started for it, twice")
+            return self._set(row, "waiting", _SENT_AGAIN)  # merged anew: a new commit, so GitHub hears of it again
         if not runs or any(run.get("status") != "completed" for run in runs):
             return self._stop(row, "its checks do not finish") if age > TOO_LONG_S else None
         if age < SETTLE_S:
