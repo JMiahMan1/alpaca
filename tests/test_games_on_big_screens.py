@@ -89,7 +89,14 @@ def sit_down(browser, tmp_path, monkeypatch):
 
 
 def _box(frame, selector):
-    return frame.locator(selector).first.bounding_box()
+    """Where it is on the screen. A redraw can replace it between finding and measuring, so look again."""
+    found = frame.locator(selector).first
+    for _ in range(20):
+        found.wait_for()
+        box = found.bounding_box()
+        if box:
+            return box
+    raise AssertionError(f"{selector} never stays on the screen")
 
 
 def test_parable_party_uses_the_whole_of_a_large_screen(sit_down):
