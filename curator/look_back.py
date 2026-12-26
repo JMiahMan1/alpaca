@@ -34,6 +34,13 @@ REQUESTED_BY = "look back"
 
 _FORM = '{"verdict": "approved" | "needs_fixes", "summary": "<1-2 sentences>", "issues": [{"severity": "high"|"medium", "file": "<path>", "detail": "<what happens to whom, why, and the repair>"}]}'
 
+#: Two models can believe the same wrong thing about a TV or a service; the files cannot correct that.
+_PROOF = (
+    "How a device, a browser, a library or an outside service behaves is not in these files, and what you remember of it"
+    " may be wrong. A fault that rests on it counts only with proof: the words of the library's own source or"
+    " documentation in this folder, or a command you ran and what it printed. Quote it in the detail. Without proof it is not a fault.\n"
+)
+
 
 def _first_question(job: dict[str, Any], brief: str, diff: str, lessons: str) -> str:
     return (
@@ -43,6 +50,7 @@ def _first_question(job: dict[str, Any], brief: str, diff: str, lessons: str) ->
         "Name only the ONE worst real fault: something a person using the program would run into, lost data, or a hole in the"
         " security. Not style, not a missing test, not something you could not see in the files. If there is none,"
         " say \"approved\" with no issues; that is a good answer.\n"
+        f"{_PROOF}"
         f"Change nothing. Reply with STRICT JSON only:\n{_FORM}\n{lessons}\n\n"
         f"## What was asked for\n{job.get('title') or ''}\n{brief[:8000]}\n\n## The merged change\n{diff}\n"
     )
@@ -54,6 +62,7 @@ def _second_question(fault: dict[str, Any]) -> str:
         " the code from where it is called, and decide by what you see there.\n"
         "Say \"needs_fixes\" only when the fault really happens today, with the steps that lead to it in the detail."
         " Say \"approved\" when it does not happen, cannot be reached or was repaired already.\n"
+        f"{_PROOF}"
         f"Change nothing. Reply with STRICT JSON only:\n{_FORM}\n\n## The fault\nFile: {fault['file']}\n{fault['detail']}\n"
     )
 

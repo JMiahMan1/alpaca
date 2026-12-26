@@ -141,6 +141,33 @@ def test_red_runs_once_more_and_then_goes_back_to_the_job(world):
     assert world.main() == "start" and world.main("for-each-ref", "--format=%(refname:short)") == "main"
 
 
+def test_the_second_try_gets_checks_from_a_github_that_looks_at_paths(world):
+    """With `paths:` in a workflow, a push over a branch starts checks only for files that differ from what was there."""
+    hook, heard = world.remote / "hooks" / "post-receive", world.remote / "heard"
+    hook.write_text(
+        "#!/bin/sh\nwhile read old new ref; do case $ref in refs/heads/land/*) ;; *) continue;; esac\n"
+        "case $new in *[!0]*) ;; *) continue;; esac\n"
+        "case $old in *[!0]*) git diff --quiet $old $new && continue;; esac\necho $new >> heard\ndone\n", encoding="utf-8")
+    hook.chmod(0o755)
+    ask = world.github
+
+    def github(path):
+        sha = path.split("/commits/")[-1].split("/")[0]
+        mine = sha == (world.store.fetchone("SELECT merged_sha FROM landings") or {}).get("merged_sha")
+        return {"check_runs": []} if mine and sha not in heard.read_text().split() else ask(path)
+
+    world.landing.fetch, world.runs = github, "failure"
+    world.landing.tick()
+    world.later()  # red once
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("GIT_COMMITTER_DATE", "2030-01-01T00:00:00Z")  # a new commit with the same files
+        world.later()
+    assert len(heard.read_text().split()) == 2, "the second push was heard as well"
+    world.runs = "success"
+    world.later()
+    assert world.state == "merged" and not world.stopped
+
+
 def test_finishing_without_a_change_is_not_finished(world):
     """A model that got the work back changed nothing, said it was done, and the same commit was approved again."""
     world.runs = "failure"
