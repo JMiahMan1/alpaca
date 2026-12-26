@@ -135,6 +135,35 @@ def test_parable_party_uses_the_whole_of_a_large_screen(sit_down):
     assert app.evaluate("e => e.scrollHeight <= e.clientHeight + 2")
 
 
+@pytest.mark.parametrize("kind", ["in_order", "pair_up"])
+def test_the_lock_button_is_in_reach_in_the_sorting_and_matching_rounds(sit_down, kind):
+    sizes = (TABLET, COMPUTER, UPRIGHT, (360, 640, True))
+    screens = [sit_down("family-good-word", d) for d in sizes]
+    host = screens[0]
+    for frame, name in zip(screens, NAMES, strict=False):
+        frame.locator("#gw-name").fill(name)
+    host.locator("#gw-host").click()
+    host.locator("#gw-start").wait_for()
+    code = host.locator(".gw-roomcode .v").inner_text()
+    for frame in screens[1:]:
+        frame.locator("#gw-code").fill(code)
+        frame.locator("#gw-join").click()
+        frame.locator(".gw-roomcode").wait_for()
+    party._rooms[code]["prepared_schedule"] = [kind] * party.TOTAL_ROUNDS
+    host.locator("#gw-start").click()
+    for frame, (_, height, _) in zip(screens, sizes, strict=True):
+        frame.locator(".gw-cell:enabled").first.wait_for(timeout=15000)
+        cells = frame.locator("[data-ord]:enabled") if kind == "in_order" else frame.locator("[data-left]:enabled")
+        for _ in range(cells.count() if kind == "in_order" else 1):
+            cells.first.click()
+        lock = _box(frame, "#gw-race-lock")
+        assert lock["y"] >= 0 and lock["y"] + lock["height"] <= height, f"below the screen at {height}: {lock}"
+        assert frame.evaluate(FAULTS, "#gw-screen .gw-lockrow") == []
+    if kind == "in_order":
+        host.locator("#gw-race-lock:enabled").click()
+        host.get_by_text("Locked in!").wait_for()
+
+
 def test_parable_party_on_a_phone_keeps_its_own_layout(sit_down):
     frame = sit_down("family-good-word", (360, 780, True))
     frame.locator("#gw-name").fill("Anna")
