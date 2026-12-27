@@ -112,6 +112,10 @@ from .work import (
 
 log = logging.getLogger("curator.api")
 
+#: How old the costs page may be before it is renewed in the background.
+COSTS_MAX_AGE_S = 60.0
+_COSTS_BASE_GUARD = threading.Lock()
+
 API_VERSION = 1
 DEFAULT_KIND = "backend_agentic"
 DEFAULT_LANE = 3
@@ -1595,34 +1599,41 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             })
         return {"count": len(models), "models": models}
 
-    def costs(
-        self,
-        *,
-        group: str | None = None,
-        from_date: str | None = None,
-        to_date: str | None = None,
-        model: str | None = None,
-        provider: str | None = None,
-        project: str | None = None,
-    ) -> dict[str, Any]:
-        """Aggregate cost data from attempts, grouped by the specified dimension.
+    def _costs_base(
+        self, max_age_s: float = 0.0
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, str]]:
+        """Every attempt, what each one cost, and the project of each folder.
 
-        Args:
-            group: Grouping dimension - day, week, month, model, provider, project, job, kind, or None for overall
-            from_date: Filter attempts from this date (inclusive, ISO date)
-            to_date: Filter attempts to this date (inclusive, ISO date)
-            model: Filter by model native_id
-            provider: Filter by provider_id
-            project: Filter by project (worktree repo name)
-
-        Returns:
-            Dict with overall totals, rows (per group), series (daily split by top 6 models), and coverage info.
+        Working this out asks git about every job folder and prices every session,
+        which takes seconds. With ``max_age_s`` the last answer is given at once and
+        an older one is renewed in the background; only the very first caller waits,
+        and callers who come meanwhile share that one calculation.
         """
-        # Validate group parameter
-        valid_groups = {None, "day", "week", "month", "model", "provider", "project", "job", "kind"}
-        if group not in valid_groups:
-            raise ValueError(f"group must be one of: {', '.join(sorted(g for g in valid_groups if g))}")
+        if max_age_s <= 0:
+            return self._work_out_costs_base()
+        with _COSTS_BASE_GUARD:
+            lock = self.__dict__.setdefault("_costs_base_lock", threading.Lock())
+        kept = self.__dict__.get("_costs_base_kept")
+        if kept is None:
+            with lock:
+                kept = self.__dict__.get("_costs_base_kept")
+                if kept is None:
+                    kept = (time.monotonic(), self._work_out_costs_base())
+                    self._costs_base_kept = kept
+        elif time.monotonic() - kept[0] >= max_age_s and lock.acquire(blocking=False):
 
+            def renew() -> None:
+                try:
+                    self._costs_base_kept = (time.monotonic(), self._work_out_costs_base())
+                except Exception:
+                    log.exception("renewing the costs failed; the last ones stay")
+                finally:
+                    lock.release()
+
+            threading.Thread(target=renew, name="curator-costs", daemon=True).start()
+        return kept[1]
+
+    def _work_out_costs_base(self) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, str]]:
         # Fetch all attempts with route and job info needed for grouping and filtering.
         # We fetch ALL attempts (no filters in SQL) so that incremental token/cost
         # computation is done over complete sessions. Filters are applied afterwards.
@@ -1654,12 +1665,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         all_attempts = self.store.fetchall(base_sql)
 
         if not all_attempts:
-            return {
-                "overall": self._empty_overall(),
-                "rows": [],
-                "series": [],
-                "coverage": self._empty_coverage(),
-            }
+            return [], {}, {}
 
         # Calculate incremental costs for ALL attempts (complete sessions)
         pricing_routes = self._route_rows_for_pricing()
@@ -1674,6 +1680,46 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
 
         # Build a map from attempt id to incremental cost result
         cost_by_attempt_id = {str(c["attempt_id"]): c for c in incremental_costs}
+        return all_attempts, cost_by_attempt_id, projects
+
+    def costs(
+        self,
+        *,
+        group: str | None = None,
+        from_date: str | None = None,
+        to_date: str | None = None,
+        model: str | None = None,
+        provider: str | None = None,
+        project: str | None = None,
+        max_age_s: float = 0.0,
+    ) -> dict[str, Any]:
+        """Aggregate cost data from attempts, grouped by the specified dimension.
+
+        Args:
+            group: Grouping dimension - day, week, month, model, provider, project, job, kind, or None for overall
+            from_date: Filter attempts from this date (inclusive, ISO date)
+            to_date: Filter attempts to this date (inclusive, ISO date)
+            model: Filter by model native_id
+            provider: Filter by provider_id
+            project: Filter by project (worktree repo name)
+            max_age_s: How old the worked-out costs may be (0: work them out now)
+
+        Returns:
+            Dict with overall totals, rows (per group), series (daily split by top 6 models), and coverage info.
+        """
+        # Validate group parameter
+        valid_groups = {None, "day", "week", "month", "model", "provider", "project", "job", "kind"}
+        if group not in valid_groups:
+            raise ValueError(f"group must be one of: {', '.join(sorted(g for g in valid_groups if g))}")
+
+        all_attempts, cost_by_attempt_id, projects = self._costs_base(max_age_s)
+        if not all_attempts:
+            return {
+                "overall": self._empty_overall(),
+                "rows": [],
+                "series": [],
+                "coverage": self._empty_coverage(),
+            }
 
         # Now apply filters to the computed attempts
         svc_tz = _service_tz()
@@ -2009,7 +2055,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
 
         def run() -> None:
             try:
-                overall = self.costs()["overall"]
+                overall = self.costs(max_age_s=COSTS_MAX_AGE_S)["overall"]
                 value = {
                     "total_tokens": dict(overall.get("tokens") or {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0}),
                     "total_actual_cost_usd": float(overall.get("paid_usd") or 0.0),

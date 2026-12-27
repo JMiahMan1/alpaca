@@ -89,6 +89,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__, landing, leftovers, look_back, self_recovery
 from .api import (
+    COSTS_MAX_AGE_S,
     HARNESS_NAMES,
     HARNESS_REGISTRY,
     LOG_TAIL_DEFAULT,
@@ -1048,6 +1049,7 @@ def create_app(
         resume_interrupted()
         stop_sweep = threading.Event()
         threading.Thread(target=end_leftover_sessions, name="curator-leftover-sessions", daemon=True).start()
+        curator.costs_overall()  # worked out in the background now, so the costs page never waits for it
 
         interval = int(os.environ.get("CURATOR_SWEEP_S") or 0)
         if interval > 0:
@@ -4878,6 +4880,7 @@ def create_app(
                 model=model,
                 provider=provider,
                 project=project,
+                max_age_s=COSTS_MAX_AGE_S,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

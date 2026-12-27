@@ -6,6 +6,7 @@ once per canonical model per batch, not once per attempt.
 
 from __future__ import annotations
 
+import threading
 import time
 
 from curator.api import CuratorAPI
@@ -77,3 +78,46 @@ def test_jobs_stays_fast(tmp_path, monkeypatch):
     elapsed_ms = (time.perf_counter() - started) * 1000
     assert len(rows) == 489
     assert elapsed_ms < BUDGET_MS, f"jobs() took {elapsed_ms:.0f} ms with 3,000 attempts and 1,200 routes"
+
+
+def test_the_costs_page_never_waits_for_a_renewal(tmp_path, monkeypatch):
+    """The first caller waits once; an old answer is given at once and renewed behind it."""
+    store = Store(tmp_path / "curator.db")
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path)))
+    _seed_perf_dataset(store, jobs=2, attempts_per_job=1, canonical_models=2, routes=2)
+    asked = []
+    slow = threading.Event()
+    renewed = threading.Event()
+    real = api._work_out_costs_base
+
+    def work_out():
+        asked.append(1)
+        if len(asked) > 1:
+            assert slow.wait(10)
+        try:
+            return real()
+        finally:
+            if len(asked) > 1:
+                renewed.set()
+
+    monkeypatch.setattr(api, "_work_out_costs_base", work_out)
+    assert api.costs(max_age_s=60)["overall"]["attempts"] == 2
+    assert api.costs(group="day", max_age_s=60)["overall"]["attempts"] == 2
+    assert len(asked) == 1
+    at, value = api._costs_base_kept
+    api._costs_base_kept = (at - 120, value)
+    _seed_more = "INSERT INTO attempts (id, job_id, route_id, attempt_number, session_id, started_at, tokens_in, tokens_out)"
+    store.execute(_seed_more + " VALUES ('att_x','job_0','route_0',2,'ses_x','2025-06-01T11:00:00+00:00',10,5)")
+    # The renewal is held up, yet both callers get the last answer, and only one renewal runs.
+    assert api.costs(max_age_s=60)["overall"]["attempts"] == 2
+    assert api.costs(max_age_s=60)["overall"]["attempts"] == 2
+    slow.set()
+    assert renewed.wait(10)
+    deadline = time.monotonic() + 10
+    while api.costs(max_age_s=60)["overall"]["attempts"] != 3 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert api.costs(max_age_s=60)["overall"]["attempts"] == 3
+    assert len(asked) == 2
+    # Asked for without an age, the costs are worked out on the spot.
+    assert api.costs()["overall"]["attempts"] == 3
+    assert len(asked) == 3
