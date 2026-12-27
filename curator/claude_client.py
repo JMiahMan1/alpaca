@@ -247,11 +247,7 @@ def _text_parts(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if item.get("type") == "message":
             content = item.get("content")
         # Real rollout format: type == user or assistant with message.content
-        elif item.get("type") == "assistant":
-            msg = item.get("message")
-            if isinstance(msg, dict):
-                content = msg.get("content")
-        elif item.get("type") == "user":
+        elif item.get("type") in ("assistant", "user"):
             msg = item.get("message")
             if isinstance(msg, dict):
                 content = msg.get("content")
