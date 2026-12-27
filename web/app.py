@@ -4384,7 +4384,6 @@ _ONLINE_KEY_PREFIXES = {
     "GROQ_API_KEY": {"groq"},
     "ORCAROUTER_API_KEY": {"orcarouter"},
     "GEMINI_API_KEY": {"gemini"},
-    "CLINE_API_KEY": {"cline_pass"},
 }
 
 
@@ -4442,8 +4441,6 @@ def save_online_providers_credentials_api():
             keys["ORCAROUTER_API_KEY"] = data["orcarouter_api_key"].strip()
         if "gemini_api_key" in data:
             keys["GEMINI_API_KEY"] = data["gemini_api_key"].strip()
-        if "cline_api_key" in data:
-            keys["CLINE_API_KEY"] = data["cline_api_key"].strip()
 
         result = online_model_provider.save_credentials(keys)
         cleared = set()

@@ -19,7 +19,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Online model prefix tester
     function isOnlineModelName(model) {
-        return /^(openrouter|huggingface|hf|cloudflare|opencode_zen|opencode|groq|orcarouter|gemini|cline_pass|cline|claude|codex|deepseek|pi):/i.test(String(model || '').trim());
+        return /^(openrouter|huggingface|hf|cloudflare|opencode_zen|opencode|groq|orcarouter|gemini|claude|codex|deepseek|pi):/i.test(String(model || '').trim());
     }
 
     // The provider a model id belongs to, and the /api/online/providers key that answers for
@@ -35,8 +35,6 @@ document.addEventListener('DOMContentLoaded', () => {
         groq: 'groq',
         orcarouter: 'orcarouter',
         gemini: 'gemini',
-        cline_pass: 'cline_pass',
-        cline: 'cline',
         claude: 'claude',
         codex: 'codex',
         deepseek: 'deepseek',
@@ -238,8 +236,6 @@ document.addEventListener('DOMContentLoaded', () => {
         groq: 'Groq',
         orcarouter: 'OrcaRouter',
         gemini: 'Gemini',
-        cline_pass: 'ClinePass',
-        cline: 'Cline',
         claude: 'Claude',
         codex: 'Codex',
         deepseek: 'DeepSeek',
@@ -251,7 +247,7 @@ document.addEventListener('DOMContentLoaded', () => {
         let cleanName = String(name).trim().replace(/\.gguf$/i, '');
         cleanName = cleanName.replace(/--/g, ':').replace(/:latest$/, '');
 
-        const match = cleanName.match(/^(openrouter|huggingface|hf|cloudflare|opencode_zen|opencode|groq|orcarouter|gemini|cline_pass|cline|claude|codex|deepseek|pi):(.*)$/i);
+        const match = cleanName.match(/^(openrouter|huggingface|hf|cloudflare|opencode_zen|opencode|groq|orcarouter|gemini|claude|codex|deepseek|pi):(.*)$/i);
         if (match) {
             const provider = match[1].toLowerCase();
             let shortName = match[2].trim();
@@ -12417,14 +12413,6 @@ document.addEventListener('DOMContentLoaded', () => {
     const testResultGemini = document.getElementById('test-result-gemini');
     const badgeStatusGemini = document.getElementById('badge-status-gemini');
 
-    const inputClineKey = document.getElementById('input-cline-key');
-    const btnTestCline = document.getElementById('btn-test-cline');
-    const testResultCline = document.getElementById('test-result-cline');
-    const badgeStatusCline = document.getElementById('badge-status-cline');
-    const btnTestClineHarness = document.getElementById('btn-test-cline-harness');
-    const testResultClineHarness = document.getElementById('test-result-cline-harness');
-    const badgeStatusClineHarness = document.getElementById('badge-status-cline-harness');
-
     // Agent harness badges: fetch from API and render
     const harnessBadgesContainer = document.getElementById('harness-badges');
 
@@ -12436,7 +12424,6 @@ document.addEventListener('DOMContentLoaded', () => {
         pi: 'Pi',
         claude_code: 'Claude Code',
         codex: 'Codex',
-        cline: 'Cline',
         antigravity: 'Antigravity',
     };
 
@@ -12600,23 +12587,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (badgeStatusGemini) {
                     badgeStatusGemini.className = providers.gemini.configured ? 'badge badge-success' : 'badge badge-secondary';
                     badgeStatusGemini.textContent = providers.gemini.configured ? 'Configured' : 'Not Configured';
-                }
-            }
-
-            if (providers.cline_pass) {
-                if (inputClineKey && providers.cline_pass.masked_key) {
-                    inputClineKey.placeholder = providers.cline_pass.masked_key;
-                }
-                if (badgeStatusCline) {
-                    badgeStatusCline.className = providers.cline_pass.configured ? 'badge badge-success' : 'badge badge-secondary';
-                    badgeStatusCline.textContent = providers.cline_pass.configured ? 'Configured' : 'Not Configured';
-                }
-            }
-
-            if (providers.cline) {
-                if (badgeStatusClineHarness) {
-                    badgeStatusClineHarness.className = providers.cline.configured ? 'badge badge-success' : 'badge badge-secondary';
-                    badgeStatusClineHarness.textContent = providers.cline.configured ? 'Available' : 'Not Installed';
                 }
             }
 
@@ -13192,19 +13162,6 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    if (btnTestCline) {
-        btnTestCline.addEventListener('click', () => {
-            const key = inputClineKey?.value.trim();
-            runProviderTest('cline_pass', key ? { cline_api_key: key } : {}, testResultCline, badgeStatusCline);
-        });
-    }
-
-    if (btnTestClineHarness) {
-        btnTestClineHarness.addEventListener('click', () => {
-            runProviderTest('cline', {}, testResultClineHarness, badgeStatusClineHarness);
-        });
-    }
-
     if (btnSaveApiKeys) {
         btnSaveApiKeys.addEventListener('click', async () => {
             const payload = {};
@@ -13218,7 +13175,6 @@ document.addEventListener('DOMContentLoaded', () => {
             if (inputGroqKey?.value.trim()) payload.groq_api_key = inputGroqKey.value.trim();
             if (inputOrcarouterKey?.value.trim()) payload.orcarouter_api_key = inputOrcarouterKey.value.trim();
             if (inputGeminiKey?.value.trim()) payload.gemini_api_key = inputGeminiKey.value.trim();
-            if (inputClineKey?.value.trim()) payload.cline_api_key = inputClineKey.value.trim();
 
             try {
                 btnSaveApiKeys.disabled = true;
@@ -13403,14 +13359,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 provBadge.style.background = 'rgba(163, 230, 53, 0.2)';
                 provBadge.style.color = '#bef264';
                 provBadge.textContent = 'OpenCode CLI';
-            } else if (m.provider === 'cline_pass') {
-                provBadge.style.background = 'rgba(236, 72, 153, 0.2)';
-                provBadge.style.color = '#f9a8d4';
-                provBadge.textContent = 'ClinePass';
-            } else if (m.provider === 'cline') {
-                provBadge.style.background = 'rgba(244, 114, 182, 0.2)';
-                provBadge.style.color = '#fbcfe8';
-                provBadge.textContent = 'Cline CLI';
             } else if (m.provider === 'opencode_zen') {
                 provBadge.style.background = 'rgba(168, 85, 247, 0.2)';
                 provBadge.style.color = '#c084fc';

@@ -1595,7 +1595,6 @@ _LOW_PRIORITY_SOURCES = (
     "cron",
     "indexer",
     "opencode",
-    "cline",
     "eval",
     "curator",
 )
@@ -12442,8 +12441,6 @@ _ONLINE_MODEL_PREFIXES = (
     "groq:",
     "orcarouter:",
     "gemini:",
-    "cline_pass:",
-    "cline:",
     "claude:",
     "codex:",
     "deepseek:",
