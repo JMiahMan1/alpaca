@@ -367,6 +367,8 @@ class Landing:
         """Which failures are this work's own: those that the base branch does not have.
 
         Tests are compared, not checks: the parts of a split suite hold other tests as soon as one is added.
+        On which screen size a test fails is written down but not compared: a test that fails now and then on
+        the base does so on another size each time. Nothing goes live before the base itself is clean.
         Returns the red checks with their own failures, the failures left out because the base has them,
         whether the base's checks still run, and whether the base could not be asked about all of them.
         """
@@ -382,7 +384,7 @@ class Landing:
                 for run in mine:
                     if run.get("conclusion") in _RED - {"cancelled"}:
                         tests = self._failing(repo, run)
-                        there.update(tests or ())
+                        there.update(_any_size(name) for name in tests or ())
                         if tests is None:
                             nameless.add(str(run.get("name") or ""))
                 if number == 0 and any(run.get("status") != "completed" for run in mine):
@@ -401,8 +403,8 @@ class Landing:
                 else:
                     blamed.append((run, []))
                 continue
-            left_out += [name for name in tests if name in there]
-            if own := [name for name in tests if name not in there]:
+            left_out += [name for name in tests if _any_size(name) in there]
+            if own := [name for name in tests if _any_size(name) not in there]:
                 blamed.append((run, own))
         return blamed, sorted(set(left_out)), pending, bool(open_families)
 
@@ -604,6 +606,11 @@ def _family(run: dict[str, Any]) -> str:
 def _test_name(line: str) -> str:
     """Playwright's line for a test, without the place in the file: that moves with every edit above it."""
     return re.sub(r"(?<=\.[jt]s):\d+:\d+(?= )", "", line.strip()).rstrip(" ─")
+
+
+def _any_size(name: str) -> str:
+    """The test without the screen size it ran on: "[hermetic-mobile] > file > title"."""
+    return re.sub(r"^\[[^\]]*\] \u203a ", "", name)
 
 
 def _playwright_failures(summary: str) -> list[str] | None:

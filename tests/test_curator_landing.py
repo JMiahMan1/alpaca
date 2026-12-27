@@ -395,11 +395,14 @@ def test_only_the_works_own_failure_goes_back_and_it_has_a_name(suites):
     assert "sign-in" not in point and "exit code" not in point
 
 
-def test_a_failure_on_another_screen_size_is_the_works_own(suites):
-    suites.here = [("hermetic (mobile, 1)", "failure", browser(("mobile", "mail", 12)))]
-    suites.there[suites.base] = [("hermetic (desktop, 1)", "failure", browser(("desktop", "mail", 12)))]
-    finish(suites)
-    assert suites.state == "sent back" and suites.main() == "start"
+def test_a_fault_of_the_base_that_moves_between_screen_sizes_is_left_out_and_written_down(suites):
+    """2026-12-26: sign-in-reset failed on tablets on the base and on phones with a change to six Python files."""
+    suites.here = [("hermetic (mobile, 1)", "failure", browser(("mobile", "sign-in", 88)))]
+    suites.there[suites.base] = [("hermetic (tablet, 1)", "failure", browser(("tablet", "sign-in", 88)))]
+    suites.landing.tick()
+    suites.later()
+    left_out, = [e["already_red_on_base"] for e in suites.landing._events(suites.job) if e["state"] == "merged"]
+    assert left_out == ["[mobile] \u203a e2e/settings/sign-in.spec.ts \u203a sign-in opens"]
 
 
 def test_a_flaky_test_on_the_base_excuses_nothing(suites):
