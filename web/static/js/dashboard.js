@@ -414,6 +414,7 @@ document.addEventListener('DOMContentLoaded', () => {
     tabBtnSd.addEventListener('click', () => switchTab('sd'));
     tabBtnAudio.addEventListener('click', () => switchTab('audio'));
     tabBtnPodcast.addEventListener('click', () => switchTab('podcast'));
+    if (tabBtnVideo) tabBtnVideo.addEventListener('click', () => switchTab('video'));
     if (tabBtnWhatsNew) tabBtnWhatsNew.addEventListener('click', () => switchTab('whats-new'));
     if (tabBtnCurator) tabBtnCurator.addEventListener('click', () => switchTab('curator'));
 
