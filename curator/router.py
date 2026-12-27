@@ -233,7 +233,6 @@ ACCOUNT_EXHAUSTION_MARKERS: tuple[str, ...] = (
     "free-models-per-day",
     "daily free allocation",
     "10,000 neurons",
-    "free usage limit reached",
     "credit balance is too low",
     "insufficient balance",
     "insufficient credit",
