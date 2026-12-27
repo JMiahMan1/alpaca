@@ -1,8 +1,10 @@
 """CodexClient: command construction, run/probe, session files.
 
-Hermetic by construction: a fake ``codex`` executable records its argv and
-prints recorded NDJSON event lines, writing JSONL session files into an
-isolated CODEX_SESSIONS_DIR. No real Codex, no real provider, no network.
+Hermetic by construction: a fake ``codex`` executable refuses unknown
+options with exit 2 (like the real CLI), records its argv, prints recorded
+NDJSON event lines, and writes session files into an isolated
+CODEX_SESSIONS_DIR under <year>/<month>/<day>/rollout-*.jsonl. No real
+Codex, no real provider, no network.
 """
 
 from __future__ import annotations
@@ -21,16 +23,9 @@ from curator.codex_client import (
 )
 
 GOOD_EVENTS = [
-    {"type": "session", "id": "sess_test_1", "thread_id": "sess_test_1", "cwd": "/tmp/x", "model": "gpt-5", "created": 1766700000000},
-    {"type": "message", "id": "u1", "role": "user", "content": "do the thing"},
-    {
-        "type": "message",
-        "id": "a1",
-        "role": "assistant",
-        "content": [{"type": "text", "text": "OK - task complete"}],
-    },
-    {"type": "usage", "usage": {"inputTokens": 100, "outputTokens": 20}},
-    {"type": "result", "text": "OK - task complete", "finish_reason": "completed"},
+    {"type": "thread.started", "thread_id": "sess_test_1", "cwd": "/tmp/x", "model": "gpt-5"},
+    {"type": "message.delta", "id": "item_0", "delta": {"type": "text", "text": "OK - task complete"}},
+    {"type": "token_count", "usage": {"input_tokens": 100, "output_tokens": 20}},
 ]
 
 PROVIDER_LIMIT_EVENT = {
@@ -38,55 +33,87 @@ PROVIDER_LIMIT_EVENT = {
     "message": "Rate limit exceeded: free-models-per-day-high-balance.",
 }
 
-FAKE_CODEX = """#!/usr/bin/env python3
+FAKE_CODEX = r'''#!/usr/bin/env python3
 import json, os, sys, time
 argv = sys.argv[1:]
 argv_file = os.environ.get('CODEX_TEST_ARGV_FILE')
 if argv_file:
     with open(argv_file, 'w', encoding='utf-8') as fh:
         json.dump(argv, fh)
+
+# Refuse unknown options with exit 2, like the real CLI.
+# codex exec [OPTIONS] [PROMPT]; codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]
+# Shared options go before the word resume.
+FLAGS = {'--json'}
+VALUE_OPTIONS = {'--sandbox', '-C', '--model'}
+SUBCOMMANDS = {'exec', 'resume'}
+i = 0
+while i < len(argv):
+    a = argv[i]
+    if a in SUBCOMMANDS:
+        i += 1
+        continue
+    if a == '-':
+        i += 1
+        continue
+    if a.startswith('--') and a not in FLAGS and a not in VALUE_OPTIONS:
+        print('error: unexpected argument: ' + a, file=sys.stderr)
+        raise SystemExit(2)
+    if a.startswith('-') and not a.startswith('--') and a not in VALUE_OPTIONS:
+        print('error: unexpected argument: ' + a, file=sys.stderr)
+        raise SystemExit(2)
+    if a in VALUE_OPTIONS:
+        if i + 1 >= len(argv):
+            print('error: option ' + a + ' requires a value', file=sys.stderr)
+            raise SystemExit(2)
+        i += 2
+        continue
+    i += 1
+
 # consume stdin so the caller can close it
 try:
     sys.stdin.read()
 except Exception:
     pass
-behavior = os.environ.get('CODEX_TEST_BEHAVIOR', 'good')
-sessions_dir = os.environ.get('CODEX_SESSIONS_DIR', '')
+
+# session id: positional after 'resume', else env default
 session_id = os.environ.get('CODEX_TEST_SESSION_ID', 'sess_test_1')
 resume = False
 for i, a in enumerate(argv):
     if a == 'resume':
         resume = True
-    if resume and a == '--json' and i + 1 < len(argv):
-        # resume form: codex exec resume --json SESSION_ID -> session id is next
-        pass
-# find session id: for resume it's the positional after --json; fall back to env
-for i, a in enumerate(argv):
-    if a == '--json' and i + 1 < len(argv) and not argv[i + 1].startswith('-'):
-        session_id = argv[i + 1]
+    elif resume and not a.startswith('-') and a != '--json':
+        session_id = a
         break
+
+behavior = os.environ.get('CODEX_TEST_BEHAVIOR', 'good')
+
 def emit(obj):
     print(json.dumps(obj), flush=True)
-def write_session(text='OK - task complete', exit_code=0):
-    if not sessions_dir:
+
+def write_session(text):
+    sessions_root = os.environ.get('CODEX_SESSIONS_DIR', '')
+    if not sessions_root:
         return
-    os.makedirs(sessions_dir, exist_ok=True)
+    day_dir = os.path.join(sessions_root, '2026', '12', '26')
+    os.makedirs(day_dir, exist_ok=True)
     lines = [
-        {'type': 'session', 'id': session_id, 'thread_id': session_id, 'cwd': os.getcwd(), 'model': 'gpt-5', 'created': 1766700000000},
-        {'type': 'message', 'id': 'u1', 'role': 'user', 'content': 'do the thing'},
-        {'type': 'message', 'id': 'a1', 'role': 'assistant', 'content': [ {'type': 'text', 'text': text} ], 'model': 'gpt-5'},
-        {'type': 'usage', 'usage': {'inputTokens': 100, 'outputTokens': 20}},
+        {'type': 'thread.started', 'thread_id': session_id, 'cwd': os.getcwd(), 'model': 'gpt-5'},
+        {'type': 'message.delta', 'id': 'item_0', 'delta': {'type': 'text', 'text': text}},
+        {'type': 'token_count', 'usage': {'input_tokens': 100, 'output_tokens': 20}},
     ]
-    with open(os.path.join(sessions_dir, session_id + '.jsonl'), 'w', encoding='utf-8') as fh:
+    path = os.path.join(day_dir, 'rollout-' + session_id + '.jsonl')
+    with open(path, 'w', encoding='utf-8') as fh:
         for line in lines:
-            fh.write(json.dumps(line) + '\\n')
+            fh.write(json.dumps(line) + '\n')
+
 if behavior == 'good':
-    write_session()
+    write_session('OK - task complete')
     for line in json.loads(os.environ.get('CODEX_TEST_EVENTS', '[]')):
         emit(line)
     raise SystemExit(0)
 if behavior == 'resume':
-    write_session(text='continued OK', exit_code=0)
+    write_session('continued OK')
     for line in json.loads(os.environ.get('CODEX_TEST_EVENTS', '[]')):
         emit(line)
     raise SystemExit(0)
@@ -94,16 +121,16 @@ if behavior == 'provider_limit':
     emit(json.loads(os.environ.get('CODEX_TEST_ERROR_EVENT', '{}')))
     raise SystemExit(1)
 if behavior == 'crash':
-    emit({'type': 'session', 'id': 'sess_crash_1', 'thread_id': 'sess_crash_1', 'cwd': '/tmp/x', 'model': 'gpt-5', 'created': 1766700000000})
+    emit({'type': 'thread.started', 'thread_id': 'sess_crash_1', 'cwd': '/tmp/x', 'model': 'gpt-5'})
     sys.stdout.flush()
     raise SystemExit(2)
 if behavior == 'hang':
-    emit({'type': 'session', 'id': 'sess_hang_1', 'thread_id': 'sess_hang_1', 'cwd': '/tmp/x', 'model': 'gpt-5', 'created': 1766700000000})
+    emit({'type': 'thread.started', 'thread_id': 'sess_hang_1', 'cwd': '/tmp/x', 'model': 'gpt-5'})
     sys.stdout.flush()
     while True:
         time.sleep(1)
 raise SystemExit(3)
-"""
+'''
 
 
 def _write_fake_codex(path: Path) -> Path:
@@ -132,26 +159,43 @@ def test_codex_command_is_exec_json():
     argv = codex_command()
     assert argv[0] == "codex"
     assert argv[1:3] == ["exec", "--json"]
+    assert "--sandbox" in argv
+    assert "workspace-write" in argv
+    assert "-C" in argv
+    assert argv[-1] == "-"
     assert "resume" not in argv
     assert "--model" not in argv
+    assert "--timeout" not in argv
 
 
 def test_codex_command_resume_uses_exec_resume_json():
     argv = codex_command(session_id="sess_resume_1", resume=True)
+    assert argv[0] == "codex"
+    assert argv[1] == "exec"
     assert "resume" in argv
+    ridx = argv.index("resume")
+    assert argv[ridx + 1] == "sess_resume_1"
     assert "--json" in argv
-    idx = argv.index("--json")
-    assert argv[idx + 1] == "sess_resume_1"
+    assert argv[-1] == "-"
+    assert "--timeout" not in argv
 
 
-def test_codex_command_model_and_timeout():
-    argv = codex_command(model="gpt-5", timeout_s=60, resume=True, session_id="sess_x")
+def test_codex_command_model_and_no_timeout():
+    argv = codex_command(model="gpt-5")
     assert "--model" in argv
     midx = argv.index("--model")
     assert argv[midx + 1] == "gpt-5"
-    assert "--timeout" in argv
-    tidx = argv.index("--timeout")
-    assert argv[tidx + 1] == "60"
+    assert "--timeout" not in argv
+
+
+def test_codex_command_resume_model_before_resume():
+    # Shared options go before the word resume (codex exec resume --help rule).
+    argv = codex_command(model="gpt-5", session_id="sess_x", resume=True)
+    assert "--model" in argv
+    midx = argv.index("--model")
+    ridx = argv.index("resume")
+    assert midx < ridx
+    assert argv[ridx + 1] == "sess_x"
 
 
 def test_good_run_writes_log_and_records_events(monkeypatch, tmp_path):
@@ -170,13 +214,13 @@ def test_good_run_writes_log_and_records_events(monkeypatch, tmp_path):
         time.sleep(0.05)
     assert handle.proc.wait(timeout=5) == 0
     text = log.read_text(encoding="utf-8")
-    assert '"type": "session"' in text
-    assert '"type": "message"' in text
-    assert '"type": "usage"' in text
-    assert '"finish_reason": "completed"' in text
+    assert '"type": "thread.started"' in text
+    assert '"type": "message.delta"' in text
+    assert '"type": "token_count"' in text
     argv = json.loads(argv_file.read_text(encoding="utf-8"))
     assert argv[0:2] == ["exec", "--json"]
-    assert "resume" not in argv
+    assert "--sandbox" in argv
+    assert "--timeout" not in argv
 
 
 def test_resume_passes_session_id(monkeypatch, tmp_path):
@@ -193,7 +237,8 @@ def test_resume_passes_session_id(monkeypatch, tmp_path):
     handle.proc.wait(timeout=5)
     argv = json.loads(argv_file.read_text(encoding="utf-8"))
     assert "resume" in argv
-    assert "--json" in argv
+    ridx = argv.index("resume")
+    assert argv[ridx + 1] == "sess_resume_1"
 
 
 def test_run_without_log_path_returns_usable_handle(monkeypatch, tmp_path):
@@ -240,7 +285,7 @@ def test_crash_exits_nonzero_and_keeps_partial_output(monkeypatch, tmp_path):
     code = handle.proc.wait(timeout=5)
     assert code == 2
     text = log.read_text(encoding="utf-8")
-    assert '"type": "session"' in text
+    assert '"type": "thread.started"' in text
 
 
 def test_stop_terminates_hanging_run(monkeypatch, tmp_path):
@@ -286,9 +331,10 @@ def test_probe_returns_recorded_output(monkeypatch, tmp_path):
         timeout=20.0,
     )
     assert result.returncode == 0
-    assert '"type": "session"' in result.stdout
+    assert '"type": "thread.started"' in result.stdout
     argv = json.loads(argv_file.read_text(encoding="utf-8"))
     assert argv[0:2] == ["exec", "--json"]
+    assert "--timeout" not in argv
 
 
 def test_probe_resume_uses_exec_resume_json(monkeypatch, tmp_path):
@@ -357,7 +403,7 @@ def test_delete_session_removes_file(monkeypatch, tmp_path):
     handle = client.run("gpt-5", "hello", cwd=str(tmp_path))
     handle.proc.wait(timeout=5)
     sessions_dir = Path(os.environ.get("CODEX_SESSIONS_DIR") or str(tmp_path / "codex-sessions"))
-    session_file = sessions_dir / "sess_test_1.jsonl"
+    session_file = next(sessions_dir.rglob("rollout-sess_test_1.jsonl"))
     assert session_file.exists()
     assert client.delete_session("sess_test_1", cwd=str(tmp_path)) is True
     assert not session_file.exists()
@@ -377,6 +423,6 @@ def test_sessions_in_worktree_filters_by_directory(monkeypatch, tmp_path):
     assert isinstance(matches, list)
 
 
-def test_auth_file_constant_points_at_codex_credentials():
-    assert str(DEFAULT_AUTH_FILE).endswith("/.codex/credentials.json")
+def test_auth_file_constant_points_at_codex_auth_json():
+    assert str(DEFAULT_AUTH_FILE).endswith("/.codex/auth.json")
     assert str(DEFAULT_SESSIONS_DIR).endswith("/.codex/sessions")

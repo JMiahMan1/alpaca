@@ -117,6 +117,13 @@ def _session_header(items: list[dict[str, Any]]) -> dict[str, Any]:
     for item in items:
         if item.get("type") in ("session", "thread", "system_message"):
             return item
+        if item.get("type") == "thread.started":
+            # Stream-json thread start event carries thread_id/cwd.
+            return {
+                "id": item.get("thread_id") or item.get("id") or "",
+                "cwd": item.get("cwd") or "",
+                "model": item.get("model") or "",
+            }
     return {}
 
 
@@ -168,6 +175,13 @@ def _session_id_from_event(item: dict[str, Any]) -> str | None:
 def _text_parts(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     parts: list[dict[str, Any]] = []
     for item in items:
+        if item.get("type") == "message.delta":
+            delta = item.get("delta")
+            if isinstance(delta, dict):
+                text = delta.get("text") or delta.get("message") or ""
+                if isinstance(text, str) and text.strip():
+                    parts.append({"type": "text", "text": text.strip()})
+            continue
         if item.get("type") not in ("message", "system_message"):
             continue
         content = item.get("content")
@@ -301,6 +315,13 @@ class CodexClient:
         """Return the last assistant message in the harness message shape."""
         items = _read_session_file(session_id)
         for item in reversed(items):
+            if item.get("type") == "message.delta":
+                delta = item.get("delta")
+                if isinstance(delta, dict):
+                    t = delta.get("text") or delta.get("message") or ""
+                    if isinstance(t, str) and t.strip():
+                        return {"id": item.get("id"), "role": "assistant", "parts": [{"type": "text", "text": t.strip()}]}
+                continue
             if item.get("type") not in ("message", "system_message") or item.get("role") != "assistant":
                 continue
             content = item.get("content")
