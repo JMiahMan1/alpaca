@@ -267,11 +267,11 @@ class Facts:
     worktree: str = ""
 
     def has_line(self, quote: str) -> bool:
-        """Is this exact line one of the facts (surrounding whitespace aside)?"""
+        """Do these exact words stand in one line of the facts? A part of a line is as true as the whole."""
         wanted = " ".join(str(quote or "").split())
         if len(wanted) < 12:
             return False
-        return any(" ".join(line.split()) == wanted for line in self.lines)
+        return any(wanted in " ".join(line.split()) for line in self.lines)
 
 
 def _brief_points(brief_path: str) -> list[str]:
@@ -420,7 +420,7 @@ def _mentioned_files(text: str) -> list[str]:
 def check_answer(raw: str, facts: Facts, worktree: str) -> Verdict | Refused:
     """The answer, or why it is refused: an invented quote, file or action.
 
-    A quote has to be a whole line of the facts; a file has to exist in the
+    A quote has to stand word for word in one line of the facts; a file has to exist in the
     folder; the action has to be one of the three; a hint has to be at most
     three points, each one line.
     """
