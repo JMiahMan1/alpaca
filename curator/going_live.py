@@ -101,6 +101,7 @@ class GoingLive:
                  head: Callable[[str, str], str] = newest_commit, now: Callable[[], float] = time.time) -> None:
         self.store, self.repair, self.tell = store, repair, tell
         self.fetch, self.run, self.head, self.now = fetch, run, head, now
+        self._parts: dict[Any, bool] = dict()
 
     def tick(self) -> None:
         for repo, base in repositories().items():
@@ -125,12 +126,22 @@ class GoingLive:
         if self.now() - float(seen["since"]) < SETTLE_S:
             return
         runs = list(self.fetch(f"/repos/{repo}/actions/runs?per_page=100").get("workflow_runs") or [])
-        verdict, red = judge(runs, base, head)
+        verdict, red = judge([one for one in runs if not self._left_out_a_part(repo, one, head)], base, head)
         if verdict == "red":
             return self._repair_once(repo, base, head, seen, f"Make the checks of {base} green again", self._red_points(repo, red))
         if verdict == "pending" or int(seen["tries"]) >= TRIES:
             return
         self._deploy(repo, base, head, command, seen)
+
+    def _left_out_a_part(self, repo: str, run: dict[str, Any], head: str) -> bool:
+        """Work that leaves the pages alone lands without the browser tests. Such a run is green but says nothing
+        about them, so it must not hide that they are red on the base."""
+        if run.get("head_sha") != head or run.get("conclusion") != "success" or not str(run.get("head_branch")).startswith("land/"):
+            return False
+        if run["id"] not in self._parts:
+            jobs = self.fetch(f"/repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100").get("jobs") or []
+            self._parts[run["id"]] = any(job.get("conclusion") == "skipped" for job in jobs)
+        return self._parts[run["id"]]
 
     def _deploy(self, repo: str, base: str, head: str, command: list[str], seen: dict[str, Any]) -> None:
         jobs = [str(row["job_id"]) for row in self.store.fetchall(

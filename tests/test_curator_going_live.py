@@ -103,6 +103,19 @@ def test_red_checks_become_one_job_that_names_the_test(place):
     assert head == B and "main" in title and "e2e/a.spec.ts:5 opens not there" in brief and "exit code" not in brief
 
 
+def test_a_run_without_the_browser_tests_does_not_hide_that_they_are_red(place):
+    # place.fetch answers with a failed and a passed job; here the browser tests were skipped.
+    whole = place.fetch
+    place.fetch = lambda path: dict(jobs=[dict(id=1, conclusion="success"), dict(id=2, conclusion="skipped")]) if "/runs/7/jobs" in path else whole(path)
+    place.runs = [_run("browser", B, "success", branch="land/abc", at="2"), _run("unit", B, "success", at="3"),
+                  _run("browser", A, "failure") | dict(id=8)]
+    place.look(4)
+    assert not place.deploys and len(place.repairs) == 1
+    place.head, place.runs = A, [one if one["head_sha"] == B else one | dict(conclusion="success") for one in place.runs] + [_run("unit", A, "success", at="4")]
+    place.look(3)
+    assert [one[-1] for one in place.deploys] == [A]
+
+
 def test_no_second_repair_while_one_is_open(place):
     place.runs = [_run("browser", B, "failure")]
     place.look(2)
