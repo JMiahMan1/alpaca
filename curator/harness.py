@@ -332,6 +332,56 @@ def _direct_api_result(method: str, path: str, *, body: dict[str, Any] | None = 
             raise RuntimeError("try again in a moment: opencode server is not answering") from None
 
 
+def _connection() -> tuple[list[str], dict[str, str]] | None:
+    """Arguments and environment that connect an ``opencode`` command to the running service.
+
+    Without them every command looks after the service itself: after three questions without an answer in
+    time it kills the service and starts a new one. On a busy machine one slow answer ended all jobs at once
+    (Dec 2026: 12 times in six days, up to 19 jobs). With them a command can only fail on its own.
+    """
+    service = _read_service_json()
+    address = _service_address(service) if service else ""
+    if not service or not address or not _process_alive(_service_pid(service)):
+        return None
+    return ["--server", address], {"OPENCODE_SERVER_PASSWORD": _service_password(service)}
+
+
+#: The service is replaced only after this long without a single answer, and only by Curator.
+SERVICE_SILENT_S = 180.0
+_service_silence = {"since": 0.0}
+
+
+def _service_answered() -> None:
+    _service_silence["since"] = 0.0
+
+
+def _service_kept_silent(now: Callable[[], float] = time.monotonic) -> None:
+    """Note a question without an answer; end a service that has given none for ``SERVICE_SILENT_S``."""
+    if not _service_silence["since"]:
+        _service_silence["since"] = now()
+    if now() - _service_silence["since"] < SERVICE_SILENT_S or not _DIRECT_API_LOCK.acquire(blocking=False):
+        return
+    try:
+        pid = _service_pid(_read_service_json() or {})
+        with contextlib.suppress(Exception):
+            _direct_api_result("GET", "/api/info")
+            _service_answered()  # it does answer: only the other question was slow
+            return
+        if pid is None or not _process_alive(pid):
+            return
+        log.error("the opencode service gave no answer for %d s and is replaced", SERVICE_SILENT_S)
+        for number, wait_s in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 5.0)):
+            with contextlib.suppress(OSError):
+                os.kill(pid, number)
+            until = time.monotonic() + wait_s
+            while _process_alive(pid) and time.monotonic() < until:
+                time.sleep(0.1)
+        _service_answered()
+    finally:
+        _DIRECT_API_LOCK.release()
+    ensure_opencode_server()
+
+
 def _renice_pid(pid: int | None, nice: int) -> None:
     if pid is None or pid <= 0:
         return
@@ -934,11 +984,13 @@ class OpenCodeClient:
     def _direct_or_cli(self, method: str, path: str, *, cwd: str, body: dict[str, Any] | None) -> CommandResult:
         try:
             direct = _direct_api_result(method, path, body=body)
+            _service_answered()
         except _ServiceGone:
             # The process from service.json does not exist any more: use the program once, guarded by a lock.
             return self._cli_api_once(method, path, cwd=cwd, body=body)
         except RuntimeError:
-            # Slow answer / temporary refusal: try again in a moment, never start or replace the server.
+            # Slow answer / temporary refusal: try again in a moment.
+            _service_kept_silent()
             raise
         if direct is not None:
             return direct
@@ -1168,12 +1220,21 @@ class OpenCodeClient:
         return ""
 
     def interrupt_session(self, session_id: str, *, cwd: str) -> bool:
-        result = self.runner(
-            [self.binary, "api", "POST", f"/api/session/{session_id}/interrupt"], cwd=cwd, timeout=60.0
-        )
-        return result.returncode == 0
+        path = f"/api/session/{session_id}/interrupt"
+        if _connection():
+            try:
+                return self._direct_or_cli("POST", path, cwd=cwd, body=None).returncode == 0
+            except RuntimeError:
+                return False
+        return self.runner([self.binary, "api", "POST", path], cwd=cwd, timeout=60.0).returncode == 0
 
     def delete_session(self, session_id: str, *, cwd: str) -> bool:
+        if _connection():
+            try:
+                path = f"/api/session/{quote(session_id, safe='')}"
+                return self._direct_or_cli("DELETE", path, cwd=cwd, body=None).returncode == 0
+            except RuntimeError:
+                return False
         result = self.runner([self.binary, "session", "delete", session_id], cwd=cwd, timeout=60.0)
         return result.returncode == 0
 
@@ -1184,11 +1245,13 @@ class OpenCodeClient:
         over = threading.Event()
         silent = self._end_when_silent(model, session_id, cwd, begun, over)
         try:
+            to, secret = _connection() or ([], {})
             result = self.runner(
-                [self.binary, "run", "--auto", "-m", model, *(["-s", session_id] if session_id else [])],
+                [self.binary, "run", *to, "--auto", "-m", model, *(["-s", session_id] if session_id else [])],
                 cwd=cwd,
                 stdin_text=prompt,
                 timeout=timeout,
+                **({"env": {**os.environ, **secret}} if secret else {}),
             )
             if silent.is_set():
                 return CommandResult(result.command, result.returncode or 1, result.stdout, SILENT_MODEL)
@@ -1248,11 +1311,16 @@ class OpenCodeClient:
     def run(
         self, model: str, prompt: str, *, cwd: str, log_path: str | None = None, session_id: str | None = None
     ) -> RunHandle:
-        argv = [self.binary, "run", "--auto", "-m", model]
+        from .opencode_setup import keep_confine_shell
+
+        with contextlib.suppress(OSError):
+            keep_confine_shell()
+        to, secret = _connection() or ([], {})
+        argv = [self.binary, "run", *to, "--auto", "-m", model]
         if session_id:
             # Continue an existing session on this model (throttle rotation).
             argv += ["-s", session_id]
-        job_env = _job_env()
+        job_env = {**_job_env(), **secret}
         begun = time.time()
         # Readable too: the watch for refusals reads what the run says.
         with open(log_path, "a+b") if log_path else contextlib.nullcontext(subprocess.DEVNULL) as handle:

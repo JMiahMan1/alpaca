@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -86,6 +87,21 @@ exec nice -n 15 {python} -I "{program}" "$@"
     staging.chmod(0o755)
     os.replace(staging, target)
     return target
+
+
+def keep_confine_shell() -> None:
+    """Put the shell of the jobs back when something else took its place."""
+    target = confine_shell_path()
+    if not os.environ.get("CURATOR_CONFINE_SHELL", "").strip() or not target.parent.is_dir():
+        return
+    program = str(Path(__file__).resolve().with_name("confine.py"))
+    try:
+        if f'"{program}"' in target.read_text():
+            return
+    except OSError:
+        pass
+    logging.getLogger("curator.opencode_setup").error("the shell that confines the jobs was replaced or missing; it is put back")
+    install_confine_shell(target)
 
 
 def prepare(home: Path, *, host_config: Path = HOST_CONFIG, host_auth: Path = HOST_AUTH, zen_key: str = "") -> Path:

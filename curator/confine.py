@@ -351,6 +351,27 @@ def confinement_status() -> dict[str, object]:
 # ---------------------------------------------------------------------------
 
 
+def _note_program(job_folder: Path) -> str:
+    """Write down that this process (soon the shell) belongs to the job; return the folder of these notes.
+
+    A confined command may not look into the folder or environment of other programs, so whose a program is
+    has to be known by its number: what a noted shell started belongs to the job.
+    """
+    import hashlib
+    import time
+
+    notes = Path("/tmp/curator-programs") / hashlib.sha256(str(job_folder).encode()).hexdigest()[:20]
+    try:
+        notes.mkdir(parents=True, exist_ok=True)
+        (notes / str(os.getpid())).touch()
+        for note in notes.iterdir():
+            if time.time() - note.stat().st_mtime > 86400:
+                note.unlink()
+    except OSError:
+        pass
+    return str(notes)
+
+
 def main() -> int:
     """Entry point: confine then exec bash, or --check to report."""
     args = sys.argv[1:]
@@ -384,6 +405,11 @@ def main() -> int:
         # A job on Curator runs Curator's tests, and those must never steer the service that runs the jobs:
         # they interrupted every review at work (Dec 2026). Here for the folders whose tests do not know yet.
         os.environ["OPENCODE_BIN"] = "/nonexistent/opencode"
+        os.environ["CURATOR_CONFINE_SHELL"] = "/tmp/curator-confine-of-a-job"
+        # pgrep and pkill see this job's programs only, see own_programs/pgrep.
+        os.environ["CURATOR_JOB_PROGRAMS"] = _note_program(job_folder)
+        own = str(Path(__file__).resolve().with_name("own_programs"))
+        os.environ["PATH"] = own + os.pathsep + os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
 
     # The real bash with all arguments unchanged ("-c", "<command>"); never joined or split again.
     os.execv("/bin/bash", ["/bin/bash", *args])

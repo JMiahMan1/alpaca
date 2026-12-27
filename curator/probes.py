@@ -726,15 +726,17 @@ def _run_cli_probe(native_id: str, prompt: str, timeout: float, cwd: str) -> Com
     """The reference one-line probe: ``opencode run --auto -m <id> <prompt>``."""
     import subprocess
 
-    from .harness import OPENCODE_BIN
+    from .harness import OPENCODE_BIN, _connection
 
+    to, secret = _connection() or ([], {})
     proc = subprocess.run(
-        [OPENCODE_BIN, "run", "--auto", "-m", native_id, prompt],
+        [OPENCODE_BIN, "run", *to, "--auto", "-m", native_id, prompt],
         cwd=cwd or None,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True, errors="replace",
         timeout=timeout,
+        env={**os.environ, **secret},
     )
     return CommandResult([OPENCODE_BIN, "run"], proc.returncode, proc.stdout, proc.stderr)
 

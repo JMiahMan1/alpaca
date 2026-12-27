@@ -599,6 +599,9 @@ services:
     # times in a day.
     mem_limit: 24g
     memswap_limit: 24g
+    # Chrome keeps its shared memory in /tmp. On the disk, browser tests took 2 to 3 times as long (2026-12-26).
+    tmpfs:
+      - /tmp:size=8g,mode=1777,exec
     # All jobs together share this many processor cores (0 = no limit), and give way to the other services
     # when the machine is busy. It is not a limit on the number of jobs.
     cpus: "${CURATOR_CPUS:-0}"
