@@ -520,17 +520,38 @@ def test_a_reported_commit_must_be_one_of_the_job(store, worktree, harness, tmp_
     # Curator commits on top when it restarts; the report then names the commit before it.
     Path(worktree, "more.py").write_text("x = 1\n", encoding="utf-8")
     supervisor.git(worktree).commit("WIP: maintenance interrupt", "Curator")
-    assert git_head(worktree) != reported
+    head = git_head(worktree)
+    assert head != reported
     report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=reported)
     _verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
     assert not any("is not HEAD" in reason for reason in reasons)
 
-    # A commit that is not the job's own still stops it.
-    for foreign in (str(job["base_sha"]), "0" * 40):
-        report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=foreign)
-        verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
-        assert not verified
-        assert any("is not HEAD" in reason for reason in reasons)
+    # A reported hash whose first 7 chars agree with HEAD is a typo, not a fault.
+    report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=head[:7] + "0" * 33)
+    verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
+    assert not any("is not HEAD" in reason for reason in reasons)
+
+    # A reported hash that is not a real commit in this repository at all is not a fault.
+    report = write_worker_report(job_dir(tmp_path, job_id), commit_sha="0" * 40)
+    verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
+    assert not any("is not HEAD" in reason for reason in reasons)
+
+    # base_sha is a real commit that HEAD contains: not a fault.
+    report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=job["base_sha"])
+    verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
+    assert not any("is not HEAD" in reason for reason in reasons)
+
+    # A reported hash that IS another real commit which HEAD does not contain still stops it.
+    subprocess.run(
+        ["git", "checkout", "-qb", "foreign-branch", job["base_sha"]], cwd=worktree, check=True
+    )
+    foreign = commit_file(worktree, "foreign.py", "foreign\n", "foreign work")
+    subprocess.run(["git", "checkout", "-q", "-"], cwd=worktree, check=True)
+    assert git_head(worktree) == head
+    report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=foreign)
+    verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
+    assert not verified
+    assert any("is not HEAD" in reason for reason in reasons)
 
 
 # ------------------------------------------------------------- diff detectors

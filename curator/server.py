@@ -2646,10 +2646,10 @@ def create_app(
         old = curator.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
         if old is None:
             raise HTTPException(status_code=404, detail="no such job")
-        if str(old["state"]) != "rejected":
+        if str(old["state"]) not in ("rejected", "cancelled"):
             raise HTTPException(
                 status_code=409,
-                detail=f"only a rejected job can be continued; job {job_id} is {old['state']}",
+                detail=f"only a rejected or cancelled job can be continued; job {job_id} is {old['state']}",
             )
 
         def linked() -> dict[str, Any] | None:
