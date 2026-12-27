@@ -842,6 +842,20 @@ A stall is a diagnosis, not a guess. The supervisor-level watch runs over every 
 
 Log tails are diagnostic evidence only. `DONE` and `FAILED` come from the supervisor state machine, not from finding text in a log. The generic mission adapter uses an authenticated local HTTP API; it contains no host-specific address, user, secret, or SSH dependency.
 
+### 9.2a Orchestrator watch
+
+`curator/watching.py` is a small housekeeping pass called from the server watchdog loop. It does not replace the stall watchdog; it looks for jobs that are moving but going the wrong way and gives the assigned orchestrator model the facts so it can suggest one correction.
+
+The signals are computed without a model: no commit and no passed test for 10 minutes; the same test failing three times; more than 15 reads or searches in a row without an edit; the same command three times with the same result; a first word over 45 seconds.
+
+When a signal fires, the watcher collects a bounded fact block (under 12,000 tokens worth of text): the open points of the brief, the last failing test and its error, the newest `error-context.md` page state, the lines of the named test around the failure, the names (`data-testid` values and headings) that the named page file really has, and the last ten actions. It asks the assigned orchestrator for fixed JSON with `cause`, `evidence` (a quoted line from those facts), and one action: `tell_job` (at most 3 points), `other_model`, or `leave_alone`.
+
+The answer is refused when the quoted evidence line is not in the facts, or when it names a file that does not exist in the worktree. A `tell_job` verdict is delivered into the running session through the harness synthetic message channel. An `other_model` verdict marks the job for attention. A `leave_alone` verdict is recorded only.
+
+Rate limits: at most one hint every 10 minutes and at most three hints per job. Earlier hints that did not help are included in the next prompt so the model tries something else. Every hint is stored as a `WATCH_HINT` job event and is exposed on the job detail and job status API responses as `watch_hints` with its cause.
+
+The orchestrator route comes from `curator/orchestrator.py` (`assigned(store)`) when that module is present; otherwise the watcher falls back to the roster's orchestrator card or another usable model. A missing model means the watcher records a no-model skip and does nothing destructive.
+
 ### 9.3 Completion verification
 
 A worker report is required but is not authoritative. `DONE` requires all of the following:
