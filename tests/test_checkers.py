@@ -365,6 +365,7 @@ def test_an_idle_room_is_forgotten():
 # --------------------------------------------------------------------------- #
 @pytest.fixture
 def client():
+    pytest.importorskip("flask", reason="flask required for arcade.app HTTP tests")
     import arcade.app as arcade_app
 
     arcade_app.app.config["TESTING"] = True

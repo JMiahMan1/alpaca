@@ -261,6 +261,7 @@ def test_unknown_room_returns_none():
 # --------------------------------------------------------------------------- #
 @pytest.fixture
 def client():
+    pytest.importorskip("flask", reason="flask required for arcade.app HTTP tests")
     import arcade.app as arcade_app
 
     arcade_app.app.config["TESTING"] = True
@@ -619,6 +620,7 @@ def test_every_action_the_phone_sends_has_a_route():
     import re
     from pathlib import Path
 
+    pytest.importorskip("flask", reason="flask required for arcade.app route inspection")
     import arcade.app as arcade_app
 
     page = (Path(__file__).resolve().parents[1] / "arcade" / "family_games" / "jubilee" / "game.html").read_text()
