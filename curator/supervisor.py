@@ -266,8 +266,8 @@ MAX_NUDGES = 2
 #: Threshold for detecting a slow first word from a provider queue.
 #: When the last two steps each waited longer than this, the route is considered
 #: "queued" (slow first word) and the job is rotated to another free route.
-#: Configurable via CURATOR_SLOW_FIRST_WORD_S. Default 90 seconds.
-SLOW_FIRST_WORD_S = 90
+#: Configurable via CURATOR_SLOW_FIRST_WORD_S. Default 45 seconds (90 until 2026-12-27: two such waits cost three minutes).
+SLOW_FIRST_WORD_S = 45
 #: A model can also be slow at every step without ever being that slow: 60 seconds a step, for hours,
 #: while the same work starts within 3 seconds elsewhere (measured on 2026-12-26). When the usual (median) wait
 #: over this many of its steps is longer than this, the job moves on as well. CURATOR_STEADY_FIRST_WORD_S.
