@@ -2790,7 +2790,21 @@ def api_game_cast(game: str):
     denied = _tv_gate(game, code, body.get("player_id"), "cast", TV_CAST_PER_MINUTE)
     if denied:
         return denied
+    
+    # Mint a tv_key for the room if it doesn't have one (for "Show on a TV" flow).
+    # The key is added only to the TV address, never to snapshots, room lists, join links, QR codes or logs.
+    import secrets
+    room_module = {"party": party, "jubilee": jubilee, "checkers": checkers}[game]
+    with room_module._lock:
+        room = room_module._rooms.get(code)
+        if room and not room.get("tv_key"):
+            room["tv_key"] = secrets.token_hex(16)
+    
     url = tv.stage_url(_public_base_url(), code)
+    # Append tv_key to the URL so the TV can use it to end the game.
+    if room and room.get("tv_key"):
+        url += "?tv_key=" + room["tv_key"]
+    
     screen_id = str(body.get("screen_id") or body.get("entity_id") or "")
     stop = bool(body.get("stop"))
     res = party.show_stage_on_screen(screen_id, url, room_code=code, method=str(body.get("method") or ""), stop=stop,
