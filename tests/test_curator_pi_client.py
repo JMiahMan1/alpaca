@@ -714,3 +714,62 @@ def test_a_compacted_copy_leaves_the_original_alone(tmp_path: Path, monkeypatch:
     assert client.find_session_file("ses-1") is not None
     assert (client.find_session_file("ses-copy") is not None) is works
 
+
+def test_empty_error_retry_entries_do_not_mask_stalls(tmp_path: Path):
+    """Repeated empty timeout-error entries must not reset last_message or last_activity."""
+    sessions_dir = tmp_path / "sessions"
+    client = PiClient(agent_dir=tmp_path / "agent", sessions_dir=sessions_dir)
+    user_turn = message_entry("u1", "user", [{"type": "text", "text": "fix the bug"}], "2026-12-27T11:07:52.000Z")
+    err1 = {
+        "type": "message",
+        "id": "err-1",
+        "parentId": "u1",
+        "timestamp": "2026-12-27T11:12:52.000Z",
+        "message": {
+            "role": "assistant",
+            "content": [],
+            "stopReason": "error",
+            "errorMessage": "Request timed out.",
+        },
+    }
+    err2 = {
+        "type": "message",
+        "id": "err-2",
+        "parentId": "err-1",
+        "timestamp": "2026-12-27T11:17:54.000Z",
+        "message": {
+            "role": "assistant",
+            "content": [],
+            "stopReason": "error",
+            "errorMessage": "Request timed out.",
+        },
+    }
+    write_session(sessions_dir, "sess-err", "/some/worktree", [user_turn, err1])
+    msg1 = client.last_message("sess-err", cwd="/some/worktree")
+    act1 = client.last_activity("sess-err")
+    assert msg1 is not None and msg1["id"] == "u1"
+
+    write_session(sessions_dir, "sess-err", "/some/worktree", [user_turn, err1, err2])
+    msg2 = client.last_message("sess-err", cwd="/some/worktree")
+    act2 = client.last_activity("sess-err")
+    assert msg2 is not None and msg2["id"] == "u1"
+    assert act1 == act2
+    assert act2 is not None and act2 < 1798370000.0  # stays at 11:07:52Z, not current mtime
+
+
+def test_empty_error_after_real_assistant_keeps_real_assistant_message(tmp_path: Path):
+    sessions_dir = tmp_path / "sessions"
+    client = PiClient(agent_dir=tmp_path / "agent", sessions_dir=sessions_dir)
+    real_turn = message_entry("a1", "assistant", [{"type": "text", "text": "checking files"}], "2026-12-27T10:00:00.000Z")
+    err_turn = {
+        "type": "message",
+        "id": "err-timeout",
+        "parentId": "a1",
+        "timestamp": "2026-12-27T10:05:00.000Z",
+        "message": {"role": "assistant", "content": [], "stopReason": "error", "errorMessage": "Request timed out."},
+    }
+    write_session(sessions_dir, "sess-real", "/some/worktree", [real_turn, err_turn])
+    msg = client.last_message("sess-real", cwd="/some/worktree")
+    assert msg is not None and msg["id"] == "a1"
+    assert msg["parts"][0]["text"] == "checking files"
+
