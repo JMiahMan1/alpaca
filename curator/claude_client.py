@@ -25,6 +25,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 from datetime import datetime
@@ -38,6 +39,43 @@ DEFAULT_SESSIONS_DIR = Path.home() / ".claude" / "projects"
 
 #: Auth marker file: present when Claude Code is signed in.
 DEFAULT_AUTH_FILE = Path.home() / ".claude" / ".credentials.json"
+
+
+def _claude_binary_path() -> str:
+    """Resolve the claude binary path from CLAUDE_BIN env or default."""
+    raw = (os.environ.get("CLAUDE_BIN") or "").strip()
+    return raw or "claude"
+
+
+def _claude_auth_file() -> Path:
+    """The sign-in marker path, resolved now so a changed HOME is honoured."""
+    return Path.home() / ".claude" / ".credentials.json"
+
+
+def _check_claude_installed() -> bool:
+    """Check if the claude binary is installed and available in PATH."""
+    return shutil.which(_claude_binary_path()) is not None
+
+
+def _check_claude_signed_in() -> bool:
+    """Check if Claude Code is signed in (credentials file exists)."""
+    return _claude_auth_file().is_file()
+
+
+def claude_availability() -> tuple[bool, str]:
+    """Check installation and sign-in before anything is spawned.
+
+    Returns ``(available, message)``: ``message`` is ``"not installed"`` when
+    the CLI is absent, ``"not signed in"`` when the credentials marker is
+    missing, and ``""`` when the harness may run. Read from the exit status
+    of ``shutil.which`` (which reports through its return value), never from
+    a command's stdout.
+    """
+    if not _check_claude_installed():
+        return (False, "not installed")
+    if not _check_claude_signed_in():
+        return (False, "not signed in")
+    return (True, "")
 
 
 def claude_command(
@@ -433,7 +471,14 @@ class ClaudeCodeClient:
         """Run a one-shot Claude Code headless call and return a CommandResult.
 
         The ``prompt`` is passed on stdin so it never appears in argv.
+        Returns a plain CommandResult with exit code 1 and a plain message
+        ("not installed" or "not signed in") when the harness is unavailable,
+        so the supervisor can hand the job to another harness instead of
+        waiting for a crash or a hang.
         """
+        available, message = claude_availability()
+        if not available:
+            return CommandResult([], 1, "", message)
         argv = claude_command(model=model, session_id=session_id, cwd=cwd)
         return subprocess_runner(
             argv,
@@ -456,7 +501,11 @@ class ClaudeCodeClient:
 
         The prompt is passed on stdin so it is not exposed in argv. The process
         exits when its turn finishes; the supervisor is responsible for timeout.
+        Raises RuntimeError with plain message when not installed or not signed in.
         """
+        available, message = _claude_availability_check()
+        if not available:
+            raise RuntimeError(message)
         lhs = Path(log_path) if log_path else None
         lhs.parent.mkdir(parents=True, exist_ok=True) if lhs else None
         argv = claude_command(model=model, session_id=session_id, cwd=cwd)
