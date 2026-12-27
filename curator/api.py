@@ -4062,7 +4062,12 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         looked = sum(entry["error"] not in ROUTE_COOLDOWN_STATES for entry in tried)
         if looked >= MAX_REVIEWER_ATTEMPTS:
             return []
-        ranked = rank_reviewer_routes(self, job, limit=MAX_REVIEWER_ATTEMPTS + len(asked))
+        try:
+            ranked = rank_reviewer_routes(
+                self, job, limit=MAX_REVIEWER_ATTEMPTS + len(asked), exclude_route_ids=asked
+            )
+        except TypeError:
+            ranked = rank_reviewer_routes(self, job, limit=MAX_REVIEWER_ATTEMPTS + len(asked))
         return [route for route in ranked if str(route.get("id") or "") not in asked]
 
     def _next_reviewer(self, job: dict[str, Any], ranked: list[dict[str, Any]]) -> dict[str, Any]:
@@ -4361,6 +4366,20 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                         self._emit_ai_review_fallback(job_id, reviewer_model, exc.state, str(exc))
                         self._rest_the_route(candidate, exc.state, str(exc))
                         tried.append({"model": reviewer_model, "error": exc.state})
+                        from .router import is_account_wide_exhaustion
+
+                        if exc.state in {"quota_exhausted", "credit_error"} and is_account_wide_exhaustion(str(exc)):
+                            spent_group = str(candidate.get("concurrency_group") or "")
+                            if spent_group:
+                                kept: list[dict[str, Any]] = []
+                                for rem in open_to_ask:
+                                    if str(rem.get("concurrency_group") or "") == spent_group:
+                                        rid = str(rem.get("id") or "")
+                                        if rid:
+                                            asked.add(rid)
+                                    else:
+                                        kept.append(rem)
+                                open_to_ask = kept
                         continue
                     except (subprocess.TimeoutExpired, LocalProbeBusy, RuntimeError) as exc:
                         self._emit_ai_review_fallback(

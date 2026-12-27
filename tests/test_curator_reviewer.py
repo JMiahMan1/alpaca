@@ -1849,3 +1849,139 @@ def test_rest_the_route_cools_siblings_on_account_wide_exhaustion(tmp_path):
     assert h2 is not None and h2["cooldown_until"] is not None
     assert h3 is None
 
+
+def test_rank_reviewer_routes_reaches_warm_local_when_hosted_already_asked(tmp_path, monkeypatch):
+    """When all hosted reviewers were already tried in this review (even if their
+    short DB cooldown already expired), passing exclude_route_ids=asked lets the
+    warm local household model take over instead of returning empty."""
+    from curator import reviewer
+
+    store = make_store(tmp_path)
+    local = FakeRoute("qwen4--local", rating=9.0, privacy_class="local")
+    hosted = FakeRoute("google/gemma-4-31b-it", rating=8.0, privacy_class="hosted")
+    curator = FakeCurator(store, routes=[local, hosted])
+    job = {"id": add_job(store, privacy="dev"), "privacy": "dev"}
+
+    def fake_select(_store, _constraints, offered, *_rest, **_more):
+        return FakeSelection(list(offered))
+
+    monkeypatch.setattr(reviewer, "select", fake_select)
+    monkeypatch.setattr(reviewer, "household_chat_models", lambda: {"qwen4--local"})
+
+    # Initially hosted comes first and local is withheld.
+    first = reviewer.rank_reviewer_routes(curator, job)
+    assert [r.native_id for r in first] == [hosted.native_id]
+
+    # After hosted has been asked, exclude_route_ids=asked exposes the warm local model.
+    second = reviewer.rank_reviewer_routes(curator, job, exclude_route_ids={str(hosted["id"])})
+    assert [r.native_id for r in second] == [local.native_id]
+
+
+def test_cohere_trial_exhaustion_prunes_queued_siblings_in_ai_review(tmp_path, monkeypatch):
+    """Cohere Trial key monthly limit cools sibling routes and immediately skips
+    remaining queued Cohere siblings in the active review loop."""
+    import curator.api as api_mod
+    from curator.api import ReviewerRefused
+    from curator.router import is_account_wide_exhaustion
+
+    detail = (
+        "Error: You are using a Trial key, which is limited to 1000 API calls / month. "
+        "You can continue to use the Trial key for free or upgrade to a Production key."
+    )
+    assert is_account_wide_exhaustion(detail) is True
+
+    store = make_store(tmp_path)
+    wt = init_worktree(tmp_path / "wt")
+    base = git_head(wt)
+    commit_file(wt, "change.txt", "changed\n", "change it")
+    job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=str(wt))
+    store.append_event(job_id, "ATTEMPT_STARTED", {"route_id": "test-route"})
+
+    c1 = FakeRoute("cohere/tiny-aya-earth", rating=9.0, privacy_class="hosted", free=True, concurrency_group="account:cohere")
+    c2 = FakeRoute("cohere/tiny-aya-water", rating=8.9, privacy_class="hosted", free=True, concurrency_group="account:cohere")
+    nv = FakeRoute("nvidia/poolside/laguna-xs-2.1", rating=8.5, privacy_class="hosted", free=True, concurrency_group="account:nvidia")
+    all_routes = [c1, c2, nv]
+
+    def fake_rank(_curator, _job, *, limit=MAX_REVIEWER_ATTEMPTS, exclude_route_ids=None):
+        excluded = set(exclude_route_ids or ())
+        return [r for r in all_routes if str(r["id"]) not in excluded][:limit]
+
+    monkeypatch.setattr(api_mod, "rank_reviewer_routes", fake_rank)
+    called_models: list[str] = []
+
+    def fake_executor(route, worktree, brief_path):
+        model = str(route["native_id"])
+        called_models.append(model)
+        if model.startswith("cohere/"):
+            raise ReviewerRefused("quota_exhausted", detail)
+        return '{"verdict": "approved", "summary": "Looks good.", "issues": []}'
+
+    curator = CuratorAPI(store, harness=FakeHarness(worktree=str(wt)))
+    curator.review_executor = fake_executor
+
+    result = curator.ai_review_job(job_id, auto_fixup=True)
+
+    assert result["status"] == "approved"
+    assert result["reviewer_model"] == "nvidia/poolside/laguna-xs-2.1"
+    # Second Cohere sibling must be skipped immediately without wasting a call.
+    assert called_models == ["cohere/tiny-aya-earth", "nvidia/poolside/laguna-xs-2.1"]
+
+
+def test_silent_hang_reviewers_demoted_in_failing_reviewers(tmp_path):
+    """Reviewers that repeatedly hang silently ('no word from it for 180 seconds')
+    must be flagged by failing_reviewers() so they sort behind responsive routes,
+    while ordinary transient capacity_limited errors are not penalized."""
+    from curator.reviewer import REVIEWER_FAILS_MIN, failing_reviewers
+
+    store = make_store(tmp_path)
+    job_id = add_job(store, privacy="dev")
+    for _ in range(REVIEWER_FAILS_MIN):
+        store.append_event(
+            job_id,
+            "AI_REVIEW_FALLBACK",
+            {
+                "reviewer_model": "nvidia/stepfun-ai/step-5-preview",
+                "reason": "capacity_limited",
+                "detail": "Model capacity is limited: no word from it for 180 seconds",
+            },
+        )
+        store.append_event(
+            job_id,
+            "AI_REVIEW_FALLBACK",
+            {
+                "reviewer_model": "nvidia/poolside/laguna-xs-2.1",
+                "reason": "capacity_limited",
+                "detail": "429 temporarily busy",
+            },
+        )
+    failing = failing_reviewers(store)
+    assert "nvidia/stepfun-ai/step-5-preview" in failing
+    assert "nvidia/poolside/laguna-xs-2.1" not in failing
+
+
+def test_rank_reviewer_routes_relaxes_heartbeat_only_authors_when_independent_exhausted(tmp_path, monkeypatch):
+    """When all independent reviewers are exhausted (exclude_route_ids), a model
+    that only emitted a HEARTBEAT before falling through can break the deadlock,
+    while the model that actually reached DONE is still forbidden from reviewing itself."""
+    from curator import reviewer
+
+    store = make_store(tmp_path)
+    r_hb = FakeRoute("nvidia/poolside/laguna-xs-2.1", rating=9.0, privacy_class="hosted")
+    r_done = FakeRoute("nvidia/nemotron-3-nano", rating=8.5, privacy_class="hosted")
+    r_other = FakeRoute("cohere/tiny-aya-fire", rating=8.0, privacy_class="hosted")
+    job = {"id": add_job(store, privacy="dev"), "privacy": "dev"}
+    store.append_event(job["id"], "HEARTBEAT", {"native_id": r_hb.native_id})
+    store.append_event(job["id"], "DONE", {"native_id": r_done.native_id})
+
+    curator = FakeCurator(store, routes=[r_hb, r_done, r_other])
+    monkeypatch.setattr(reviewer, "select", lambda _s, _c, offered, *_a, **_k: FakeSelection(list(offered)))
+
+    # First pass strictly excludes both HEARTBEAT and DONE authors.
+    first = reviewer.rank_reviewer_routes(curator, job)
+    assert [r.native_id for r in first] == [r_other.native_id]
+
+    # Once the only non-author reviewer failed (exclude_route_ids), relax HEARTBEAT-only
+    # authors while still refusing to let r_done review its own commit.
+    second = reviewer.rank_reviewer_routes(curator, job, exclude_route_ids={str(r_other["id"])})
+    assert [r.native_id for r in second] == [r_hb.native_id]
+
