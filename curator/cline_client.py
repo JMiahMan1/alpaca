@@ -141,7 +141,7 @@ class ClineClient:
             for candidate in list(self._rpc_unbound):
                 if candidate.is_alive():
                     continue
-                self._rpc_unbound = [item for item in self._rpc_unbound if item is not candidate]
+            self._rpc_unbound = [item for item in self._rpc_unbound if item is not candidate]
         path = self.find_session_file(target)
         if path is not None:
             with self._rpc_lock:
@@ -184,13 +184,13 @@ class ClineClient:
             conn = sqlite3.connect(str(db_path))
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT session_id FROM hub_runs WHERE session_id = ?", (target,)
+                "SELECT session_id FROM hub_runs ORDER BY session_id"
             )
-            result = cursor.fetchone()
+            result = cursor.fetchall()
             conn.close()
             if result:
                 # Cline sessions are stored in ~/.cline/data/sessions/
-                return self.sessions_dir.parent / "sessions" / f"{target}.jsonl"
+                return self.sessions_dir.parent / "sessions" / f"{row[0]}.jsonl"
         except Exception:
             pass
         return None
@@ -220,7 +220,9 @@ class ClineClient:
         try:
             conn = sqlite3.connect(str(db_path))
             cursor = conn.cursor()
-            cursor.execute("SELECT session_id FROM hub_runs ORDER BY session_id")
+            cursor.execute(
+                "SELECT session_id FROM hub_runs ORDER BY session_id"
+            )
             for row in cursor.fetchall():
                 sid = row[0]
                 if sid:
@@ -322,8 +324,7 @@ class ClineClient:
         """Run a prompt as a live Cline RPC session.
 
         Starts `cline --mode rpc`, sends the initial prompt, and returns a
-        RunHandle. The process stays alive (steerable) while the prompt runs and
-        exits once the agent becomes idle after completion.
+        RunHandle. The process exits when its turn finishes; the supervisor is responsible for timeout.
         """
         argv = cline_rpc_command(self.binary, model, session_id=session_id)
         rpc = start_pi_rpc_process(argv, cwd=cwd, log_path=log_path)
@@ -357,7 +358,7 @@ class ClineClient:
 
         import threading
         threading.Thread(target=_bootstrap, name="cline-rpc-bootstrap", daemon=True).start()
-        return _ClineRpcRunHandle(rpc, log_path)
+        return _ClineRpcRunHandle(rpc, log_path=log_path)
 
     def _watch_run_completion(self, rpc: PiRpcSession) -> None:
         """Close the RPC process once the prompted work is idle/complete."""
@@ -383,6 +384,8 @@ class ClineClient:
 
                 if saw_streaming and not streaming and pending == 0:
                     time.sleep(0.2)
+                    break
+                if (not saw_streaming) and (not streaming) and pending == 0 and idle_polls >= 3:
                     break
                 if (not saw_streaming) and (not streaming) and pending == 0 and idle_polls >= 3:
                     break
@@ -419,8 +422,6 @@ class ClineClient:
             state = {}
         streaming = bool(state.get("isStreaming"))
         mode = str(delivery or "queue")
-        if mode == "follow_up":
-            mode = "queue"
         if mode == "steer":
             if streaming:
                 return rpc.steer(text, timeout=30.0)
@@ -433,11 +434,26 @@ class ClineClient:
         sessions = self.list_sessions(cwd=cwd or worktree)
         return [row for row in sessions if canonical(worktree) and row.get("directory") == canonical(worktree)]
 
+def cline_command(model: str, cwd: str, session_id: str | None = None, timeout_s: int | None = None, json_output: bool = True) -> list[str]:
+    """Build the command-line arguments for a Cline RPC session."""
+    argv = ["cline"]
+    if json_output:
+        argv.append("--json")
+    # Parse provider and model from the model string
+    if "/" in model:
+        provider_part, model_part = model.split("/", 1)
+        provider = provider_part.split(":")[0]
+        argv += ["--provider", provider]
+        argv += ["--model", model_part]
+    else:
+        argv += ["--model", model]
+    if session_id:
+        argv += ["--id", session_id]
+    if cwd:
+        argv += ["-c", cwd]
+    if timeout_s is not None:
+        argv += ["-t", str(timeout_s)]
+    return argv
 
-__all__ = [
-    "CLINE_BIN",
-    "ClineClient",
-    "cline_rpc_command",
-    "default_cline_data_dir",
-    "default_sessions_dir",
-]
+
+
