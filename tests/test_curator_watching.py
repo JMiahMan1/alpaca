@@ -13,6 +13,7 @@ from curator.harness import CommandResult
 from curator.store import Store, utc_now_iso
 from curator.watching import (
     MAX_HINTS,
+    Facts,
     build_prompt,
     check_answer,
     collect_facts,
@@ -450,3 +451,13 @@ def test_the_next_model_is_asked_when_the_first_says_nothing(tmp_path: Path) -> 
     record = watch_job(store, harness, job, now=1778198400.0 + 1400)
     assert record["cause"] == "no model answered"
     assert may_hint(store, "job-1", 1778198400.0 + 90000) == (True, "")
+
+
+def test_a_part_of_a_line_is_a_quote_and_invented_words_are_not() -> None:
+    """The first live answer quoted what Curator itself had said, without the words before it, and was refused."""
+    facts = Facts(lines=["The job job-1 shows: no commit and no passed test for 603 seconds", "short"])
+    assert facts.has_line("no commit and no passed test for 603 seconds")
+    assert facts.has_line("The job job-1 shows: no commit and  no passed test for 603 seconds")
+    assert not facts.has_line("no commit and no passed test for 900 seconds")
+    assert not facts.has_line("no commit and no passed test for 603 seconds short")
+    assert not facts.has_line("short")
