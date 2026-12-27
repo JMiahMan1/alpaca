@@ -503,7 +503,7 @@ class ClaudeCodeClient:
         exits when its turn finishes; the supervisor is responsible for timeout.
         Raises RuntimeError with plain message when not installed or not signed in.
         """
-        available, message = _claude_availability_check()
+        available, message = claude_availability()
         if not available:
             raise RuntimeError(message)
         lhs = Path(log_path) if log_path else None
