@@ -89,6 +89,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__, landing, leftovers, look_back, self_recovery
 from .api import (
+    COSTS_MAX_AGE_S,
     HARNESS_NAMES,
     HARNESS_REGISTRY,
     LOG_TAIL_DEFAULT,
@@ -118,7 +119,9 @@ from .chat import (
     resolve_chat_target,
     sanitize_messages,
 )
+from .claude_client import ClaudeCodeClient
 from .cline_client import ClineClient
+from .codex_client import CodexClient
 from .harness import OpenCodeClient
 from .history_reader import IMPORTED_HARNESSES, find_harness_session
 from .notifier import KNOWN_EVENT_NAMES, build_notifier
@@ -1015,7 +1018,13 @@ def create_app(
         curator = CuratorAPI(
             store or Store(),
             harness=harness,
-            harnesses={"opencode": harness, "pi": PiClient(), "cline": ClineClient()},
+            harnesses={
+                "opencode": harness,
+                "pi": PiClient(),
+                "cline": ClineClient(),
+                "claude_code": ClaudeCodeClient(),
+                "codex": CodexClient(),
+            },
             probe_executor=default_probe_executor(harness),
             opencode_config_dir=os.environ.get("CURATOR_OPENCODE_CONFIG_DIR")
             or (Path.home() / ".config" / "opencode"),
@@ -1040,6 +1049,7 @@ def create_app(
         resume_interrupted()
         stop_sweep = threading.Event()
         threading.Thread(target=end_leftover_sessions, name="curator-leftover-sessions", daemon=True).start()
+        curator.costs_overall()  # worked out in the background now, so the costs page never waits for it
 
         interval = int(os.environ.get("CURATOR_SWEEP_S") or 0)
         if interval > 0:
@@ -4870,6 +4880,7 @@ def create_app(
                 model=model,
                 provider=provider,
                 project=project,
+                max_age_s=COSTS_MAX_AGE_S,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

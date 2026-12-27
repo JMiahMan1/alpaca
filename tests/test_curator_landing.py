@@ -327,3 +327,65 @@ def test_finished_work_whose_folder_is_gone_does_not_hold_up_the_others(world):
     world.later()
     assert world.state == "reviewed again"
     assert world.main("for-each-ref", "--format=%(refname:short)") == "main"
+
+
+def test_a_red_check_log_names_the_failing_test_and_its_last_lines(world):
+    """A red check's log is read: the fix-up carries the failing test names and the last 60 lines."""
+    world.runs = "failure"
+    base_github = world.github
+
+    def github(path):
+        if path.endswith("/check-runs/1"):
+            return {"id": 1, "name": "tests",
+                    "output": {"text": "FAILED tests/test_widget.py::test_spinner\nTraceback (most recent call last): boom"}}
+        return base_github(path)
+
+    world.landing.fetch = github
+    world.landing.tick()
+    world.later()  # red once -> waiting (tries=1)
+    world.later()  # re-merged -> checks
+    world.later()  # red again -> sent back
+    assert world.state == "sent back"
+    (job_id, why, points), = world.sent_back
+    assert job_id == world.job and "twice" in why
+    assert "tests/test_widget.py::test_spinner" in points[0]
+    assert "Traceback (most recent call last): boom" in points[0]
+    assert "test_x.py:3 assert 1 == 2" in points[0]
+
+
+def test_a_check_that_is_red_on_the_base_too_goes_on_to_the_merge(world):
+    """Every red check red on the base is not this job's fault: the work goes on to its merge."""
+    world.runs = "failure"
+    world.base_runs = "failure"
+    world.landing.tick()
+    world.later()  # red once -> waiting (tries=1)
+    world.later()  # re-merged -> checks
+    world.later()  # red again -> all red checks red on base: go on
+    assert world.state == "merged"
+    row = world.store.fetchone("SELECT detail FROM landings")
+    assert "already red on the base: tests" in str(row["detail"])
+    assert not world.sent_back
+    assert "the work" in world.main() and world.main("show", "--format=%s", "main:b.txt") == "new"
+
+
+def test_a_check_red_on_the_base_runs_attempts_the_back_only_for_this_job(world):
+    """A red check this job owns goes back with only that check's points."""
+    world.runs = "failure"
+    world.base_runs = "success"
+    base_github = world.github
+
+    def github(path):
+        if path.endswith("/check-runs/1"):
+            return {"id": 1, "name": "tests",
+                    "output": {"text": "FAILED tests/test_widget.py::test_spinner\nTraceback (most recent call last): boom"}}
+        return base_github(path)
+
+    world.landing.fetch = github
+    world.landing.tick()
+    world.later()  # waiting (tries=1)
+    world.later()  # re-merged -> checks
+    world.later()  # sent back
+    assert world.state == "sent back"
+    (job_id, why, points), = world.sent_back
+    assert job_id == world.job and "twice" in why
+    assert "tests/test_widget.py::test_spinner" in points[0]

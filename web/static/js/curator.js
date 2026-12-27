@@ -2346,9 +2346,21 @@ if (typeof document !== 'undefined') {
                 const data = await getJson(`costs?${query}`);
                 // A slower answer to an earlier choice must not replace the newest one.
                 if (request !== costsRequest) return;
+                costsWaits = 0;
                 renderCostsPanel(container, data);
             } catch (err) {
                 if (request !== costsRequest) return;
+                // Curator starting again takes about a minute: wait for it instead of giving up.
+                if (/unreachable|timed out/.test(err.message) && costsWaits < 18) {
+                    costsWaits += 1;
+                    container.innerHTML = renderCostsWaiting();
+                    setTimeout(() => {
+                        if (request === costsRequest && container.isConnected) loadCosts(false);
+                    }, 5000);
+                    container.removeAttribute('aria-busy');
+                    return;
+                }
+                costsWaits = 0;
                 container.innerHTML = renderCostsError(err.message);
                 container.querySelector('[data-costs-retry]').addEventListener('click', () => loadCosts(true));
             }
@@ -2365,6 +2377,15 @@ if (typeof document !== 'undefined') {
                     </svg>
                     <span>Loading cost data...</span>
                 </div>
+            </div>`;
+        }
+
+        let costsWaits = 0;
+
+        function renderCostsWaiting() {
+            return `<div class="curator-card" data-costs-waiting role="status">
+                <div class="curator-card-title">Costs</div>
+                <p class="curator-muted">Curator is starting again. The costs appear here by themselves in a moment.</p>
             </div>`;
         }
 
