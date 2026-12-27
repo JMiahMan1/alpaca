@@ -318,6 +318,7 @@ def test_screens_are_discovered_by_the_execution_service(client, monkeypatch):
                          "state": "on", "display": "web", "methods": ["cast_web"], "method_labels": ["Google Cast"]}],
         }).encode())
 
+    monkeypatch.setattr(party, "JARVIS_GATEWAY_URL", "")
     monkeypatch.setattr(party, "EXECUTION_SVC_URL", "http://exec:8003")
     monkeypatch.setattr(party.urllib.request, "urlopen", _fake_urlopen)
     data = client.get("/api/party/tvs?refresh=1").get_json()
@@ -342,6 +343,7 @@ def test_execution_relay_sends_the_internal_secret_when_configured(monkeypatch):
 
 
 def test_screen_discovery_reports_when_unconfigured(client, monkeypatch):
+    monkeypatch.setattr(party, "JARVIS_GATEWAY_URL", "")
     monkeypatch.setattr(party, "EXECUTION_SVC_URL", "")
     data = client.get("/api/party/tvs").get_json()
     assert data["success"] is False and data["tvs"] == []
@@ -358,6 +360,8 @@ def test_cast_sends_only_the_arcades_own_stage_page(client, monkeypatch):
         sent.append((req.full_url, body))
         return _JsonResp(json.dumps({"success": True, "method": "cast_web", "display": "web", "verified": True}).encode())
 
+    monkeypatch.setattr(arcade_app, "_configured_public_url", lambda: "")
+    monkeypatch.setattr(party, "JARVIS_GATEWAY_URL", "")
     monkeypatch.setattr(party, "EXECUTION_SVC_URL", "http://exec:8003")
     monkeypatch.setattr(party.urllib.request, "urlopen", _fake_urlopen)
     resp = client.post(
@@ -384,6 +388,7 @@ def test_jubilee_cast_sends_the_jubilee_board_page(client, monkeypatch):
         sent.append((req.full_url, json.loads(req.data.decode())))
         return _JsonResp(json.dumps({"success": True, "display": "web", "verified": True}).encode())
 
+    monkeypatch.setattr(arcade_app, "_configured_public_url", lambda: "")
     monkeypatch.setattr(party, "JARVIS_GATEWAY_URL", "")
     monkeypatch.setattr(party, "EXECUTION_SVC_URL", "http://exec:8003")
     monkeypatch.setattr(party.urllib.request, "urlopen", _fake_urlopen)
