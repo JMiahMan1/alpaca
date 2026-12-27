@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <script src="/static/tv_stage.js"></script>
+<script src="/static/tv_end_menu.js"></script>
 <script src="/static/steps.js"></script>
 <script src="/static/dice.js"></script>
 <head>
@@ -1929,98 +1930,26 @@
   function schedule(ms) { if (pollTimer) clearTimeout(pollTimer); pollTimer = setTimeout(poll, ms); }
   function reconnecting(on) { var el = $("tv-reconnect"); if (el) el.className = on ? "on" : ""; }
 
-  /* ---------- end-game menu ---------- */
-  var jbTvKey = "", jbMenuOpen = false, jbMenuSel = 0, jbMenuConfirm = false;
-  (function readJbTvKey() {
-    var m = /[?&]tv_key=([^&]*)/.exec(location.search);
-    jbTvKey = m ? decodeURIComponent(m[1]) : "";
-  })();
-  var jbMenuOpts = [
-    { label: "Keep playing", act: "keep" },
-    { label: "Back to the games", act: "leave" },
-    { label: "End the game", act: "end" }
-  ];
-  function jbMenuCount() { return jbTvKey ? 3 : 2; }
-  function jbMenuRender() {
-    var list = $("tv-end-menu").querySelector(".tv-end-list"), html = "", i, n = jbMenuCount();
-    for (i = 0; i < n; i++) html += '<div class="tv-end-opt' + (i === jbMenuSel ? " selected" : "") + '" data-act="' + jbMenuOpts[i].act + '">' + jbMenuOpts[i].label + '</div>';
-    list.innerHTML = html;
-    var confirmList = $("tv-end-confirm").querySelector(".tv-end-list");
-    if (confirmList) {
-      var confirmOpts = [{ label: "No, keep playing", act: "no" }, { label: "Yes, end it", act: "yes" }];
-      var chtml = "";
-      for (i = 0; i < 2; i++) chtml += '<div class="tv-end-opt' + (i === jbMenuSel ? " selected" : "") + '" data-act="' + confirmOpts[i].act + '">' + confirmOpts[i].label + '</div>';
-      confirmList.innerHTML = chtml;
-    }
-    $("tv-end-menu").hidden = !jbMenuOpen;
-    $("tv-end-confirm").hidden = !jbMenuConfirm || !jbMenuOpen;
-    jbMenuWire();
-  }
-  function jbMenuOpenClose(open) {
-    jbMenuOpen = open; jbMenuSel = 0; jbMenuConfirm = false;
-    if (open) { TV.wake && TV.wake(); }
-    jbMenuRender();
-  }
-  function jbMenuWire() {
-    var opts = document.querySelectorAll("#tv-end-menu .tv-end-opt");
-    for (var i = 0; i < opts.length; i++) {
-      opts[i].onclick = function () {
-        var act = this.getAttribute("data-act");
-        if (!act) return;
-        if (act === "keep") { jbMenuOpenClose(false); }
-        else if (act === "leave") { jbMenuOpenClose(false); TV.leave && TV.leave(); }
-        else if (act === "end") { jbMenuConfirm = true; jbMenuSel = 0; jbMenuRender(); }
-        else if (act === "no") { jbMenuConfirm = false; jbMenuRender(); }
-        else if (act === "yes") {
-          xhr("POST", "/api/jubilee/rooms/" + encodeURIComponent(PINNED) + "/end", { tv_key: jbTvKey }, function (d, status) {
-            jbMenuOpenClose(false);
-            if (d && d.success) TV.leave && TV.leave();
-          });
-          jbMenuRender();
-        }
-      };
-    }
-  }
-  function jbMenuKey(key) {
-    if (!jbMenuOpen) return false;
-    if (jbMenuConfirm) {
-      if (key === "back") { jbMenuConfirm = false; jbMenuRender(); return true; }
-      if (key === "ok") {
-        if (jbMenuSel === 1) {
-          xhr("POST", "/api/jubilee/rooms/" + encodeURIComponent(PINNED) + "/end", { tv_key: jbTvKey }, function (d, status) {
-            jbMenuOpenClose(false);
-            if (d && d.success) TV.leave && TV.leave();
-          });
-        } else { jbMenuConfirm = false; }
-        jbMenuRender();
-        return true;
-      }
-      if (key === "left" || key === "right") { jbMenuSel = 1 - jbMenuSel; jbMenuRender(); return true; }
-      return true;
-    }
-    if (key === "back") { jbMenuOpenClose(false); return true; }
-    if (key === "ok") {
-      var act = jbMenuOpts[jbMenuSel].act;
-      if (act === "keep") { jbMenuOpenClose(false); return true; }
-      if (act === "leave") { jbMenuOpenClose(false); TV.leave && TV.leave(); return true; }
-      if (act === "end") { jbMenuConfirm = true; jbMenuSel = 0; jbMenuRender(); return true; }
-    }
-    if (key === "up" || key === "down") { jbMenuSel = (jbMenuSel + 1) % jbMenuCount(); jbMenuRender(); return true; }
-    return true;
-  }
+  /* ---------- end-game menu (shared: see /static/tv_end_menu.js) ---------- */
+  var menu = TVEndMenu.init({
+    stage: TV,
+    endPath: function () { return "/api/jubilee/rooms/" + encodeURIComponent(PINNED) + "/end"; }
+  });
 
   TV.onKey(function (key) {
-    if (jbMenuKey(key)) return true;
-    if (key === "back") { jbMenuOpenClose(true); return true; }
+    if (menu.handleKey(key)) return true;
+    if (key === "back") { menu.open(); return true; }
   });
 
   poll();
 })();
 </script>
 <div id="tv-end-menu" hidden>
-  <div class="tv-end-card">
-    <h2 class="tv-end-title">End the game?</h2>
-    <div class="tv-end-list"></div>
+  <div id="tv-end-main">
+    <div class="tv-end-card">
+      <h2 class="tv-end-title">End the game?</h2>
+      <div class="tv-end-list"></div>
+    </div>
   </div>
   <div id="tv-end-confirm" hidden>
     <div class="tv-end-card">

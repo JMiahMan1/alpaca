@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <script src="/static/tv_stage.js"></script>
+<script src="/static/tv_end_menu.js"></script>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1042,98 +1043,27 @@
     });
   }, 10000);
 
-  /* ---------- end-game menu ---------- */
-  var pwTvKey = "", pwMenuOpen = false, pwMenuSel = 0, pwMenuConfirm = false;
-  (function readPwTvKey() {
-    var m = /[?&]tv_key=([^&]*)/.exec(location.search);
-    pwTvKey = m ? decodeURIComponent(m[1]) : "";
-  })();
-  var pwMenuOpts = [
-    { label: "Keep playing", act: "keep" },
-    { label: "Back to the games", act: "leave" },
-    { label: "End the game", act: "end" }
-  ];
-  function pwMenuCount() { return pwTvKey ? 3 : 2; }
-  function pwMenuRender() {
-    var list = $("tv-end-menu").querySelector(".tv-end-list"), html = "", i, n = pwMenuCount();
-    for (i = 0; i < n; i++) html += '<div class="tv-end-opt' + (i === pwMenuSel ? " selected" : "") + '" data-act="' + pwMenuOpts[i].act + '">' + pwMenuOpts[i].label + '</div>';
-    list.innerHTML = html;
-    var confirmList = $("tv-end-confirm").querySelector(".tv-end-list");
-    if (confirmList) {
-      var confirmOpts = [{ label: "No, keep playing", act: "no" }, { label: "Yes, end it", act: "yes" }];
-      var chtml = "";
-      for (i = 0; i < 2; i++) chtml += '<div class="tv-end-opt' + (i === pwMenuSel ? " selected" : "") + '" data-act="' + confirmOpts[i].act + '">' + confirmOpts[i].label + '</div>';
-      confirmList.innerHTML = chtml;
-    }
-    $("tv-end-menu").hidden = !pwMenuOpen;
-    $("tv-end-confirm").hidden = !pwMenuConfirm || !pwMenuOpen;
-    pwMenuWire();
-  }
-  function pwMenuOpenClose(open) {
-    pwMenuOpen = open; pwMenuSel = 0; pwMenuConfirm = false;
-    if (open) { S.wake(); }
-    pwMenuRender();
-  }
-  function pwMenuWire() {
-    var opts = document.querySelectorAll("#tv-end-menu .tv-end-opt");
-    for (var i = 0; i < opts.length; i++) {
-      opts[i].onclick = function () {
-        var act = this.getAttribute("data-act");
-        if (!act) return;
-        if (act === "keep") { pwMenuOpenClose(false); }
-        else if (act === "leave") { pwMenuOpenClose(false); S.leave(); }
-        else if (act === "end") { pwMenuConfirm = true; pwMenuSel = 0; pwMenuRender(); }
-        else if (act === "no") { pwMenuConfirm = false; pwMenuRender(); }
-        else if (act === "yes") {
-          xhr("POST", "/api/party/rooms/" + encodeURIComponent(code) + "/end", { tv_key: pwTvKey }, function (d, status) {
-            pwMenuOpenClose(false);
-            if (d && d.success) S.leave();
-          });
-          pwMenuRender();
-        }
-      };
-    }
-  }
-  function pwMenuKey(key) {
-    if (!pwMenuOpen) return false;
-    if (pwMenuConfirm) {
-      if (key === "back") { pwMenuConfirm = false; pwMenuRender(); return true; }
-      if (key === "ok") {
-        if (pwMenuSel === 1) {
-          xhr("POST", "/api/party/rooms/" + encodeURIComponent(code) + "/end", { tv_key: pwTvKey }, function (d, status) {
-            pwMenuOpenClose(false);
-            if (d && d.success) S.leave();
-          });
-        } else { pwMenuConfirm = false; }
-        pwMenuRender();
-        return true;
-      }
-      if (key === "left" || key === "right") { pwMenuSel = 1 - pwMenuSel; pwMenuRender(); return true; }
-      return true;
-    }
-    if (key === "back") { pwMenuOpenClose(false); return true; }
-    if (key === "ok") {
-      var act = pwMenuOpts[pwMenuSel].act;
-      if (act === "keep") { pwMenuOpenClose(false); return true; }
-      if (act === "leave") { pwMenuOpenClose(false); S.leave(); return true; }
-      if (act === "end") { pwMenuConfirm = true; pwMenuSel = 0; pwMenuRender(); return true; }
-    }
-    if (key === "up" || key === "down") { pwMenuSel = (pwMenuSel + 1) % pwMenuCount(); pwMenuRender(); return true; }
-    return true;
-  }
+/* ---------- end-game menu (shared: see /static/tv_end_menu.js) ---------- */
+  var menu = TVEndMenu.init({
+    stage: S,
+    endPath: function () { return "/api/party/rooms/" + encodeURIComponent(code) + "/end"; }
+  });
+
 
   S.onKey(function (key) {
-    if (pwMenuKey(key)) return true;
-    if (key === "back") { pwMenuOpenClose(true); return true; }
+    if (menu.handleKey(key)) return true;
+    if (key === "back") { menu.open(); return true; }
   });
 
   poll();
 })();
 </script>
 <div id="tv-end-menu" hidden>
-  <div class="tv-end-card">
-    <h2 class="tv-end-title">End the game?</h2>
-    <div class="tv-end-list"></div>
+  <div id="tv-end-main">
+    <div class="tv-end-card">
+      <h2 class="tv-end-title">End the game?</h2>
+      <div class="tv-end-list"></div>
+    </div>
   </div>
   <div id="tv-end-confirm" hidden>
     <div class="tv-end-card">

@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Checkers: TV</title>
 <script src="/static/tv_stage.js"></script>
+<script src="/static/tv_end_menu.js"></script>
 <!--
   The Checkers board for a TV. Players sit at it with their phones; in the TV app somebody can also
   play with the remote, against a phone or the computer. ES5 and flexbox, see tv_stage.js.
@@ -93,9 +94,11 @@
   <div id="table"><div id="board"></div></div>
   <div id="cover" hidden><div id="card"></div></div>
   <div id="tv-end-menu" hidden>
-    <div class="tv-end-card">
-      <h2 class="tv-end-title">End the game?</h2>
-      <div class="tv-end-list"></div>
+    <div id="tv-end-main">
+      <div class="tv-end-card">
+        <h2 class="tv-end-title">End the game?</h2>
+        <div class="tv-end-list"></div>
+      </div>
     </div>
     <div id="tv-end-confirm" hidden>
       <div class="tv-end-card">
@@ -117,88 +120,11 @@
   S.volume = 0.8;
   S.silent = S.streamed;
 
-  /* ---------- end-game menu ---------- */
-  var tvKey = "", menuOpen = false, menuSel = 0, menuConfirm = false;
-  (function readTvKey() {
-    var m = /[?&]tv_key=([^&]*)/.exec(location.search);
-    tvKey = m ? decodeURIComponent(m[1]) : "";
-  })();
-  var menuOpts = [
-    { label: "Keep playing", act: "keep" },
-    { label: "Back to the games", act: "leave" },
-    { label: "End the game", act: "end" }
-  ];
-  function menuHasEnd() { return !!tvKey; }
-  function menuCount() { return menuHasEnd() ? 3 : 2; }
-  function menuRender() {
-    var list = $("tv-end-menu").querySelector(".tv-end-list"), html = "", i, n = menuCount();
-    for (i = 0; i < n; i++) html += '<div class="tv-end-opt' + (i === menuSel ? " selected" : "") + '" data-act="' + menuOpts[i].act + '">' + menuOpts[i].label + '</div>';
-    list.innerHTML = html;
-    var confirmList = $("tv-end-confirm").querySelector(".tv-end-list");
-    if (confirmList) {
-      var confirmOpts = [{ label: "No, keep playing", act: "no" }, { label: "Yes, end it", act: "yes" }];
-      var chtml = "";
-      for (i = 0; i < 2; i++) chtml += '<div class="tv-end-opt' + (i === menuSel ? " selected" : "") + '" data-act="' + confirmOpts[i].act + '">' + confirmOpts[i].label + '</div>';
-      confirmList.innerHTML = chtml;
-    }
-    $("tv-end-menu").hidden = !menuOpen;
-    $("tv-end-confirm").hidden = !menuConfirm || !menuOpen;
-    menuWire();
-  }
-  function menuWire() {
-    var opts = document.querySelectorAll("#tv-end-menu .tv-end-opt");
-    for (var i = 0; i < opts.length; i++) {
-      opts[i].onclick = function () {
-        var act = this.getAttribute("data-act");
-        if (!act) return;
-        if (act === "keep") { menuOpenClose(false); }
-        else if (act === "leave") { menuOpenClose(false); S.leave(); }
-        else if (act === "end") { menuConfirm = true; menuSel = 0; menuRender(); }
-        else if (act === "no") { menuConfirm = false; menuRender(); }
-        else if (act === "yes") {
-          S.xhr("POST", ROOM + "/end", { tv_key: tvKey }, function (d, status) {
-            menuOpenClose(false);
-            if (d && d.success) S.leave();
-          });
-          menuRender();
-        }
-      };
-    }
-  }
-  function menuOpenClose(open) {
-    menuOpen = open; menuSel = 0; menuConfirm = false;
-    if (open) { S.wake(); }
-    menuRender();
-  }
-  function menuKey(key) {
-    if (!menuOpen) return false;
-    if (menuConfirm) {
-      if (key === "back") { menuConfirm = false; menuRender(); return true; }
-      if (key === "ok") {
-        if (menuSel === 1) {  // Yes
-          S.xhr("POST", ROOM + "/end", { tv_key: tvKey }, function (d, status) {
-            menuOpenClose(false);
-            if (d && d.success) S.leave();
-          });
-        } else {  // No
-          menuConfirm = false;
-        }
-        menuRender();
-        return true;
-      }
-      if (key === "left" || key === "right") { menuSel = 1 - menuSel; menuRender(); return true; }
-      return true;
-    }
-    if (key === "back") { menuOpenClose(false); return true; }
-    if (key === "ok") {
-      var act = menuOpts[menuSel].act;
-      if (act === "keep") { menuOpenClose(false); return true; }
-      if (act === "leave") { menuOpenClose(false); S.leave(); return true; }
-      if (act === "end") { menuConfirm = true; menuSel = 0; menuRender(); return true; }
-    }
-    if (key === "up" || key === "down") { menuSel = (menuSel + 1) % menuCount(); menuRender(); return true; }
-    return true;
-  }
+  /* ---------- end-game menu (shared: see /static/tv_end_menu.js) ---------- */
+  var menu = TVEndMenu.init({
+    stage: S,
+    endPath: function () { return ROOM + "/end"; }
+  });
 
   /* ---------- the board ---------- */
   (function () {
@@ -384,7 +310,7 @@
     var next;
     S.wake();
     if (!room) return false;
-    if (menuKey(key)) return true;
+    if (menu.handleKey(key)) return true;
     if (leaving) {
       if (key === "back") out();
       if (key === "ok") { leaving = false; show(); }
@@ -392,7 +318,7 @@
     }
     if (key === "back") {
       if (picked >= 0) { cursor = picked; picked = -1; show(); return true; }
-      menuOpenClose(true); return true;
+      menu.open(); return true;
     }
     if (key === "ok" && room.status === "waiting" && !room.you) { sit(); return true; }
     if (key === "ok" && room.status === "finished" && room.you) {
