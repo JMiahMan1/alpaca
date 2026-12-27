@@ -1556,6 +1556,9 @@ class Supervisor:
         #: The client of the job this thread runs; other threads use the default one.
         self._job_client = threading.local()
         self._default_harness = harness
+        # Coalesce server-restart recovery across jobs (one event, one start).
+        self._server_restart_lock = threading.Lock()
+        self._server_restart_noted_at = 0.0
         self.harness_for = harness_for
         self.launcher = launcher
         # Per job: sessions its pre-flight interrupted. They belong to earlier
@@ -2853,6 +2856,21 @@ class Supervisor:
                             "fallthroughs": fallthroughs,
                         }
                     if directive is Directive.RETRY_SAME:
+                        if self._is_server_restart_transport(outcome):
+                            sid = str((outcome.terminal.evidence or {}).get("session_id") or "")
+                            if not sid:
+                                last = self._last_session.get(entry.route_id)
+                                sid = str(last[0]) if last else ""
+                            self._recover_server_restart_once(job_id)
+                            cut = self._cutoff_command_for(sid, job.get("worktree") or "")
+                            carry_why = "the opencode server restarted"
+                            if cut:
+                                carry_why = f"{carry_why}; this command was cut off, run it again: {cut}"
+                            else:
+                                carry_why = f"{carry_why}; this command was cut off, run it again: (unknown - run git status and continue)"
+                            carry_session = sid
+                            self.router.quiesce(entry)
+                            continue
                         # If this job was resumed after a restart and this is the first
                         # transport error, forgive it (don't count towards retry limit).
                         # The OpenCode server may still be starting up.
@@ -3345,6 +3363,53 @@ class Supervisor:
             (job_id,),
         )
         return row is not None
+
+    def _is_server_restart_transport(self, outcome: AttemptOutcome) -> bool:
+        """True when the opencode server process is gone (a restart incident)."""
+        detail = str(getattr(outcome.terminal, "detail", "") or "")
+        lowered = detail.lower()
+        if "background service is unresponsive" in lowered:
+            return True
+        try:
+            from .harness import _process_alive, _read_service_json, _service_pid
+
+            service = _read_service_json()
+            pid = _service_pid(service) if service else None
+            return service is not None and not _process_alive(pid)
+        except Exception:
+            return False
+
+    def _recover_server_restart_once(self, job_id: str) -> None:
+        """Bring the server back and emit one SERVER_RESTARTED event for the incident."""
+        from .harness import _process_alive, _read_service_json, _service_pid, ensure_opencode_server
+
+        with self._server_restart_lock:
+            service = _read_service_json()
+            pid = _service_pid(service) if service else None
+            if service and _process_alive(pid):
+                return
+            now = self.clock()
+            if now - self._server_restart_noted_at < 30.0:
+                ensure_opencode_server(timeout_s=15.0)
+                return
+            rows = self.store.fetchall(
+                "SELECT COUNT(*) AS n FROM jobs WHERE state IN ('running','dispatching','awaiting_review')"
+            )
+            affected = int((rows[0]["n"] if rows else 0) or 0)
+            ensure_opencode_server(timeout_s=15.0)
+            self._server_restart_noted_at = self.clock()
+            self.emit(job_id, "SERVER_RESTARTED", {"jobs": affected})
+
+    def _cutoff_command_for(self, session_id: str, worktree: str) -> str:
+        if not session_id:
+            return ""
+        getter = getattr(self.harness, "last_cutoff_command", None)
+        if getter is None:
+            return ""
+        try:
+            return str(getter(session_id, cwd=worktree) or "")
+        except Exception:
+            return ""
 
     def _supervise_attempt(
         self,
