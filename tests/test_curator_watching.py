@@ -108,15 +108,23 @@ def test_same_failure_after_edit_is_not_counted_as_same(tmp_path: Path) -> None:
     assert not any(s.kind == "same_test_failing" for s in signals)
 
 
-def test_same_command_different_result_is_not_counted(tmp_path: Path) -> None:
+def test_same_command_same_result_fires_but_different_results_do_not(tmp_path: Path) -> None:
     store = _store(tmp_path)
     job = _job(store, tmp_path)
-    messages = [
-        _msg(_tool("bash", {"command": "npm run build"}, output="error: missing import\n", status="error")),
-        _msg(_tool("bash", {"command": "npm run build"}, output="error: other thing\n", status="error")),
-        _msg(_tool("bash", {"command": "npm run build"}, output="error: third thing\n", status="error")),
+    same = [
+        _msg(_tool("bash", {"command": "npm run build"}, output="error: same\n", status="error")),
+        _msg(_tool("bash", {"command": "npm run build"}, output="error: same\n", status="error")),
+        _msg(_tool("bash", {"command": "npm run build"}, output="error: same\n", status="error")),
     ]
-    signals = signals_for(job, [], messages, now=1_800_000_000.0)
+    signals = signals_for(job, [], same, now=1_800_000_000.0)
+    assert any(s.kind == "same_command" for s in signals)
+
+    different = [
+        _msg(_tool("bash", {"command": "npm run build"}, output="error: one\n", status="error")),
+        _msg(_tool("bash", {"command": "npm run build"}, output="error: two\n", status="error")),
+        _msg(_tool("bash", {"command": "npm run build"}, output="error: three\n", status="error")),
+    ]
+    signals = signals_for(job, [], different, now=1_800_000_000.0)
     assert not any(s.kind == "same_command" for s in signals)
 
 

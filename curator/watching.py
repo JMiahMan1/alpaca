@@ -52,7 +52,7 @@ TEST_LINES_AROUND = 12
 #: The actions an answer may pick.
 ACTIONS = ("tell_job", "other_model", "leave_alone")
 #: Tool names that count as an edit (a real change, not just looking).
-_EDIT_TOOLS = {"edit", "write", "patch", "multiedit", "apply_patch"}
+_EDIT_TOOLS = {"edit", "write", "patch", "multiedit", "apply_patch", "applypatch", "notebookedit", "create"}
 
 
 # ---------------------------------------------------------------- the signals
@@ -76,7 +76,10 @@ def _looks_like_a_test_run(call: str) -> bool:
 
 
 def _looks_like_a_read(tool: str) -> bool:
-    return tool in ("read", "grep", "glob", "search", "fetch", "webfetch", "websearch", "list")
+    name = str(tool or "").lower()
+    if name in {"read", "grep", "glob", "search", "fetch", "webfetch", "websearch", "list", "ls", "codesearch"}:
+        return True
+    return name.endswith("_search") or name.startswith("read") or name.startswith("list")
 
 
 def _failing_result(part: dict[str, Any]) -> str | None:
@@ -172,7 +175,8 @@ def signals_for(job: dict[str, Any], events: list[dict[str, Any]], messages: lis
 
     # 2. The same test failing three times, and 4. the same command three times.
     failures: dict[str, int] = {}
-    commands: dict[tuple[str, str], int] = {}
+    # Count by call alone, then compare result digests to decide sameness.
+    commands: dict[str, dict[str, int]] = {}
     reads_in_a_row = 0
     worst_reads = 0
     first_word_at: float | None = None
@@ -198,11 +202,13 @@ def signals_for(job: dict[str, Any], events: list[dict[str, Any]], messages: lis
             if started and when_s is not None and when_s < started:
                 continue
             if signature is not None:
-                commands[signature] = commands.get(signature, 0) + 1
+                call, digest = signature
+                by_result = commands.setdefault(call, {})
+                by_result[digest] = by_result.get(digest, 0) + 1
             if _looks_like_a_read(tool):
                 reads_in_a_row += 1
                 worst_reads = max(worst_reads, reads_in_a_row)
-            elif tool in _EDIT_TOOLS:
+            elif tool.lower() in _EDIT_TOOLS:
                 reads_in_a_row = 0
                 # An edit means the next failure is a new attempt, not the same stuck one.
                 for key in list(failures.keys()):
@@ -217,20 +223,21 @@ def signals_for(job: dict[str, Any], events: list[dict[str, Any]], messages: lis
                         edits_since_failure[key] = 0
                     else:
                         failures[key] = failures.get(key, 0) + 1
-            elif tool in _EDIT_TOOLS:
-                # already handled above
-                pass
     repeated_failure = max(failures.items(), key=lambda item: item[1], default=None)
     if repeated_failure and repeated_failure[1] >= SAME_FAILURE_TIMES:
         found.append(Signal(
             "same_test_failing",
             f"the same test failed {repeated_failure[1]} times: {repeated_failure[0][:160]}",
         ))
-    repeated_command = max(commands.items(), key=lambda item: item[1], default=None)
-    if repeated_command and repeated_command[1] >= SAME_COMMAND_TIMES:
+    repeated_command: tuple[str, int] | None = None
+    for call, by_result in commands.items():
+        same_result = max(by_result.values(), default=0)
+        if same_result >= SAME_COMMAND_TIMES and (repeated_command is None or same_result > repeated_command[1]):
+            repeated_command = (call, same_result)
+    if repeated_command is not None:
         found.append(Signal(
             "same_command",
-            f"the same command with the same result {repeated_command[1]} times: {repeated_command[0][0][:160]}",
+            f"the same command with the same result {repeated_command[1]} times: {repeated_command[0][:160]}",
         ))
     if worst_reads >= READS_IN_A_ROW:
         found.append(Signal(
