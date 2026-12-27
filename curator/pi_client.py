@@ -258,6 +258,24 @@ def _content_blocks(message: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
+def _is_empty_error_entry(entry: dict[str, Any]) -> bool:
+    """True when a PI session entry is an empty failed/aborted assistant turn.
+
+    PI's built-in auto-retry appends a fresh empty assistant entry
+    (``stopReason: "error"`` or ``"aborted"``, no content blocks) on every
+    provider timeout. Treating those entries as progress resets the stall
+    watchdog on each 5-minute retry and traps a job on a hanging provider.
+    """
+    if entry.get("type") != "message":
+        return False
+    message = _message_of(entry)
+    return (
+        message.get("role") == "assistant"
+        and str(message.get("stopReason") or "") in {"error", "aborted"}
+        and not _content_blocks(message)
+    )
+
+
 def _rpc_message_to_entry(message: dict[str, Any], index: int) -> dict[str, Any]:
     """Normalize an RPC get_messages message into the session-entry shape."""
     if "message" in message and isinstance(message.get("message"), dict):
@@ -591,7 +609,7 @@ class PiClient:
         entries = read_entries(path)
         results: dict[str, tuple[str, bool]] = {}
         for entry in reversed(entries):
-            if entry.get("type") != "message":
+            if entry.get("type") != "message" or _is_empty_error_entry(entry):
                 continue
             message = _message_of(entry)
             role = message.get("role")
@@ -603,7 +621,7 @@ class PiClient:
             if role == "assistant":
                 return _assistant_message(entry, message, results)
         for entry in reversed(entries):
-            if entry.get("type") == "message":
+            if entry.get("type") == "message" and not _is_empty_error_entry(entry):
                 message = _message_of(entry)
                 role = str(message.get("role") or "")
                 text = ""
@@ -745,17 +763,33 @@ class PiClient:
         return []
 
     def last_activity(self, session_id: str) -> float | None:
-        """When the session file last changed: the header timestamp or the file
-        mtime, whichever is newer. PI appends an entry when a message
-        completes, so this is the honest disk-level activity signal; deltas
-        inside one long message are not persisted until it ends."""
+        """When the session file last showed real progress.
+
+        Usually the newer of the header timestamp and the file mtime. When the
+        newest entry on disk is an empty failed/aborted assistant turn (such as
+        PI's 5-minute provider timeout retries), the file mtime only reflects
+        the retry error, so we report the timestamp of the newest non-error
+        entry instead.
+        """
         path = self.find_session_file(session_id)
         if path is None:
             return None
-        best: float | None = None
-        header = _first_entry(path)
-        if header is not None:
-            best = iso_to_epoch(header.get("timestamp"))
+        entries = read_entries(path)
+        header = entries[0] if entries else _first_entry(path)
+        best: float | None = iso_to_epoch(header.get("timestamp")) if header is not None else None
+        if entries and _is_empty_error_entry(entries[-1]):
+            for entry in reversed(entries):
+                if _is_empty_error_entry(entry):
+                    continue
+                stamp = iso_to_epoch(entry.get("timestamp"))
+                if not stamp:
+                    ms = _entry_ms(entry)
+                    stamp = (ms / 1000.0) if ms else None
+                if stamp and (best is None or stamp > best):
+                    best = stamp
+                if entry.get("type") == "message":
+                    break
+            return best
         try:
             mtime = path.stat().st_mtime
         except OSError:

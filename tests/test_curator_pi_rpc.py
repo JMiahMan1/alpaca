@@ -390,3 +390,25 @@ def test_an_ended_session_never_waits_for_itself(tmp_path, monkeypatch):
     monkeypatch.setattr(PiRpcSession, "is_alive", lambda self: True)
     with pytest.raises(PiRpcProcessExited, match="exited"):
         rpc.send_command({"type": "get_state"}, timeout=1)
+
+
+def test_error_retry_events_do_not_bump_rpc_last_activity(tmp_path, monkeypatch):
+    binary, *_ = install_fake_pi_rpc(tmp_path, monkeypatch)
+    rpc = start_pi_rpc_process([str(binary), "--mode", "rpc"], cwd=str(tmp_path), env={**os.environ})
+    try:
+        rpc._last_activity = 1000.0
+        rpc._emit_event({"type": "auto_retry_start", "attempt": 1})
+        rpc._emit_event({
+            "type": "message_end",
+            "message": {"role": "assistant", "content": [], "stopReason": "error", "errorMessage": "Request timed out."},
+        })
+        rpc._emit_event({"type": "auto_retry_end", "success": False})
+        assert rpc.last_activity() == 1000.0
+
+        rpc._emit_event({
+            "type": "message_end",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "progress"}], "stopReason": "stop"},
+        })
+        assert rpc.last_activity() > 1000.0
+    finally:
+        rpc.close()
