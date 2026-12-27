@@ -113,5 +113,6 @@ def test_off_without_a_plan(place, monkeypatch):
 
 
 def test_the_brief_asks_for_the_real_state_first():
-    text = brief_for(items(PLAN)[0], "docs/PLAN.md")
+    text = brief_for(items(PLAN)[0], "docs/PLAN.md", ["Windows that open"])
+    assert "Being built by other jobs now\n\n- Windows that open" in text
     assert text.startswith("# Doors") and "real state first" in text and "at most three" in text and "- close them" in text

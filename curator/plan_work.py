@@ -62,7 +62,8 @@ def items(text: str) -> list[dict[str, Any]]:
     return sorted(found, key=lambda one: one["level"])
 
 
-def brief_for(item: dict[str, Any], path: str) -> str:
+def brief_for(item: dict[str, Any], path: str, underway: list[str]) -> str:
+    others = "".join(f"- {title}\n" for title in underway)
     return (
         f"# {item['key']}\n\n"
         f"This is the item \"{item['title']}\" of {path} (P{item['level']}). Its text is at the end.\n\n"
@@ -70,12 +71,14 @@ def brief_for(item: dict[str, Any], path: str) -> str:
         f" In {path}, take out of this item what is done, and note it under \"Recently closed\" with the file that proves it."
         " Change no other item.\n"
         "2. Build what is most important of the rest: at most three small points that belong together, complete, with their tests."
+        " Leave out what another job is building (listed below)."
         " Keep every existing feature and access check. Text on a page must fit narrow phones and enlarged letters.\n"
         f"3. Leave in {path} exactly what is still open. If all of that needs a person or a device that is not here, add a line"
-        " \"Waits for: \" with what is needed. If nothing is left, take the item out.\n\n"
+        " \"Waits for: \" with what is needed; the same if the rest belongs to another repository. If nothing is left, take the item out.\n\n"
         "Done means: the tests of what you changed pass, the plan says what is true, and it is committed on this branch."
         " No names, addresses, server details or secrets in code, documents or commit messages.\n\n"
-        f"## The item\n\n{item['body']}\n")
+        + (f"## Being built by other jobs now\n\n{others}\n" if others else "")
+        + f"## The item\n\n{item['body']}\n")
 
 
 class PlanWork:
@@ -107,7 +110,7 @@ class PlanWork:
                 self.tell(str(before["job"]), f"The plan item \"{item['key']}\" did not move in {TRIES} jobs; it is put aside until its text changes.")
                 continue
             name = "plan-" + re.sub(r"[^a-z0-9]+", "-", item["key"].lower())[:40].strip("-") + "-" + head[:7]
-            job = self.submit(repo, base, head, name + (f"-{int(self.now()) % 100000}" if before else ""), item["key"], brief_for(item, path))
+            job = self.submit(repo, base, head, name + (f"-{int(self.now()) % 100000}" if before else ""), item["key"], brief_for(item, path, self._underway()))
             known[item["key"]] = dict(job=job, mark=item["mark"], tries=tries, least=size if fresh else least)
             self._remember(known)
             log.info("from the plan: %s is %s", item["key"], job)
@@ -122,6 +125,13 @@ class PlanWork:
     def _unfinished(self) -> int:
         marks = ",".join("?" for _ in _OVER)
         return int(self.store.fetchone(f"SELECT COUNT(*) AS n FROM jobs WHERE state NOT IN ({marks})", _OVER)["n"])
+
+    def _underway(self) -> list[str]:
+        """Titles of the work that is not on the base branch yet."""
+        rows = self.store.fetchall(
+            "SELECT j.title FROM jobs j LEFT JOIN landings l ON l.job_id=j.id WHERE COALESCE(j.title,'')<>'' AND"
+            " (j.state NOT IN ('done','cancelled','failed','rejected') OR (j.state='done' AND l.state IN ('waiting','checks')))")
+        return [str(row["title"]) for row in rows][:40]
 
     @staticmethod
     def _room() -> int:
