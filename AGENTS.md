@@ -175,6 +175,7 @@ python alpaca-puller.py migrate model_name --to vision
 | [docs/benchmarks.md](docs/benchmarks.md) | Benchmark suite, Quick Benchmark, reasoning/thinking behavior, keyed grading, grader versioning, vision benchmarks, creative tests, benchmark gotchas |
 | [docs/audio_voice_studio.md](docs/audio_voice_studio.md) | Podcast Studio, Piper voices, OpenVoice base-voice pairing, latent-draw seeding, speaker identification, Raven/SharedLLM audio tools, seamless loops, audio gotchas |
 | [docs/image_studio.md](docs/image_studio.md) | Image Studio / stable-diffusion.cpp prompt block, capabilities, seed/reuse/refine behavior |
+| [docs/video_studio.md](docs/video_studio.md) | Video Studio: AI motion stitching, reference images, keyframe animations, GIF output, reference audio, GPU arbitration |
 | [docs/family_games.md](docs/family_games.md) | Family Games hub, Checkers, Jubilee!, Party games/TV stage, gate/sync rules, mobile contract, robustness details |
 | [docs/whats_new.md](docs/whats_new.md) | Optional "What's New" dashboard tab: sections, env kill switch, cache/refresh, removal hooks |
 | [docs/WAKE_WORD_TRAINING.md](docs/WAKE_WORD_TRAINING.md) | Household "Hey Jarvis" wake word pipeline: TTS positives, child shifts, family import, negatives, features, guarded MixedNet training, evaluation, HomeHub packaging |

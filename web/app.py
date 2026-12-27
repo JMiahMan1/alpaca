@@ -3618,7 +3618,123 @@ def text_compose_api():
         return jsonify({"error": str(e)}), 500
 
 
-# ═══════════════════════════════ IMAGE ANIMATION ═══════════════════════════════
+# --------------------------------------------------------------------------- video studio API routes
+@app.route("/api/video/models", methods=["GET"])
+def video_models_api():
+    """List available video generation models.
+
+    Proxies to the Alpaca proxy's /v1/videos/models endpoint.
+    """
+    import requests
+    try:
+        proxy_url = os.getenv("ALPACA_PROXY_URL", "http://127.0.0.1:11434")
+        resp = requests.get(f"{proxy_url}/v1/videos/models", timeout=5)
+        if resp.status_code == 200:
+            return jsonify(resp.json())
+        return jsonify({"error": "Failed to fetch video models"}), resp.status_code
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/video/capabilities", methods=["GET"])
+def video_capabilities_api():
+    """Report video generation capabilities.
+
+    Proxies to the Alpaca proxy's /v1/videos/capabilities endpoint.
+    """
+    import requests
+    try:
+        proxy_url = os.getenv("ALPACA_PROXY_URL", "http://127.0.0.1:11434")
+        resp = requests.get(f"{proxy_url}/v1/videos/capabilities", timeout=5)
+        if resp.status_code == 200:
+            return jsonify(resp.json())
+        return jsonify({"error": "Failed to fetch video capabilities"}), resp.status_code
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/video/generate", methods=["POST"])
+def video_generate_api():
+    """Generate video or GIF via the Alpaca proxy.
+
+    Supports text-to-video, reference-image motion, and AI motion stitching
+    from ordered keyframes. Output format can be video or GIF.
+    """
+    import requests
+    import base64
+    from io import BytesIO
+
+    try:
+        payload = request.form or request.get_json(force=True) or {}
+        output_format = payload.get("output_format", "video")
+        model = payload.get("model", "")
+
+        # Build multipart form data for the proxy
+        files = []
+        ref_images = payload.get("ref_images", [])
+        if ref_images:
+            for i, img in enumerate(ref_images):
+                if isinstance(img, str) and img.startswith("data:image"):
+                    # Decode base64 data URL
+                    header, data = img.split(",", 1)
+                    b = base64.b64decode(data)
+                    files.append(("ref_images", (f"ref_{i}.png", b, "image/png")))
+                elif isinstance(img, (str, bytes)):
+                    if isinstance(img, str):
+                        b = base64.b64decode(img) if img.startswith("<") or img[:2] == "data" else img.encode()
+                    else:
+                        b = img
+                    files.append(("ref_images", (f"ref_{i}.png", b, "image/png")))
+
+        init_image = payload.get("init_image")
+        end_image = payload.get("end_image")
+        keyframes = payload.get("keyframes", [])
+        prompt = payload.get("prompt", "")
+        ref_audios = payload.get("ref_audios", [])
+        frames = payload.get("frames", 30)
+        fps = payload.get("fps", 8)
+        resolution = payload.get("resolution", "512x512")
+        seed = payload.get("seed", "")
+        temporal_tiling = payload.get("temporal_tiling", 0)
+
+        form_data = {
+            "model": model,
+            "prompt": prompt,
+            "output_format": output_format,
+            "frames": str(frames),
+            "fps": str(fps),
+            "size": resolution,
+            "seed": str(seed) if seed else "",
+            "temporal_tiling": str(temporal_tiling),
+        }
+
+        if init_image:
+            if isinstance(init_image, str) and init_image.startswith("data:image"):
+                header, data = init_image.split(",", 1)
+                b = base64.b64decode(data)
+                form_data["init_image"] = (f"init.png", b, "image/png")
+            else:
+                form_data["init_image"] = init_image
+        if end_image:
+            if isinstance(end_image, str) and end_image.startswith("data:image"):
+                header, data = end_image.split(",", 1)
+                b = base64.b64decode(data)
+                form_data["end_image"] = (f"end.png", b, "image/png")
+            else:
+                form_data["end_image"] = end_image
+        if keyframes:
+            form_data["keyframes"] = keyframes
+        if ref_audios:
+            form_data["ref_audios"] = ref_audios
+
+        proxy_url = os.getenv("ALPACA_PROXY_URL", "http://127.0.0.1:11434")
+        resp = requests.post(f"{proxy_url}/v1/videos/generations", data=form_data, files=files, timeout=300)
+        return jsonify(resp.json()), resp.status_code
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+# ══════════════════════════════ IMAGE ANIMATION ═══════════════════════════════
 # Seeding does not animate. A still image model has no temporal state, so the
 # same prompt at two seeds gives two unrelated pictures - not two frames of one
 # moving thing. Motion therefore has to come from the program, not from the

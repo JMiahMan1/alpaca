@@ -8572,6 +8572,348 @@ async def generate_images(request: Request) -> JSONResponse:
                 )
 
 
+# --------------------------------------------------------------------------- video generations
+# OpenAI-compatible video generations endpoint. Supports text-to-video,
+# prompt-driven subject-motion video/GIF from reference images, and AI motion
+# stitching across ordered keyframes with optional reference audio and
+# output_format (video/gif).
+#
+# Request body (OpenAI-shaped):
+#   model                  - picture model name
+#   prompt                 - text prompt describing motion/subject
+#   ref_images             - array of reference image base64 data URLs or file paths
+#   init_image             - optional first frame / base frame for motion stitching
+#   end_image              - optional last frame / end frame for motion stitching
+#   keyframes              - ordered list of keyframe image references (for AI motion stitch)
+#   ref_audios             - optional array of reference audio base64 data
+#   output_format          - "video" or "gif" (default: "video")
+#   frames                 - number of frames
+#   fps                    - frames per second
+#   size                   - "WIDTHxHEIGHT"
+#   seed                   - random seed
+#   temporal_tiling        - temporal tiling factor
+#
+# Motion stitching flow (keyframes provided):
+#   1. For each adjacent pair (keyframes[i], keyframes[i+1]), generate a motion clip
+#      using init_image->end_image (or the keyframe pair themselves), with optional
+#      ref_images for identity consistency.
+#   2. Concatenate all clips into one continuous video, dropping duplicate boundary
+#      frames so there are no slideshow cuts or camera fades.
+#   3. If output_format is "gif", encode the concatenated frames as an animated GIF.
+#
+# Text-to-video flow (no keyframes, may have ref_images):
+#   1. Generate motion from the prompt with optional ref_images.
+#   2. If init_image/end_image are provided, use them as start/end frames.
+#   3. Optionally combine with ref_audios for synchronized audio.
+#   4. Encode per output_format.
+
+_SD_VIDEO_NATIVE_PARAM_PATHS: dict[str, tuple[str, ...]] = {
+    "negative_prompt": ("negative_prompt",),
+    "seed": ("seed",),
+    "clip_skip": ("clip_skip",),
+    "strength": ("strength",),
+    "batch_count": ("batch_count",),
+    "steps": ("sample_params", "sample_steps"),
+    "sample_steps": ("sample_params", "sample_steps"),
+    "sampler": ("sample_params", "sample_method"),
+    "sample_method": ("sample_params", "sample_method"),
+    "scheduler": ("sample_params", "scheduler"),
+    "eta": ("sample_params", "eta"),
+    "guidance": ("sample_params", "guidance", "txt_cfg"),
+    "cfg_scale": ("sample_params", "guidance", "txt_cfg"),
+    "img_cfg": ("sample_params", "guidance", "img_cfg"),
+    "distilled_guidance": ("sample_params", "guidance", "distilled_guidance"),
+    "cache_mode": ("cache_mode",),
+    "cache_option": ("cache_option",),
+    "hires_enabled": ("hires", "enabled"),
+    "hires_upscaler": ("hires", "upscaler"),
+    "hires_scale": ("hires", "scale"),
+    "hires_steps": ("hires", "steps"),
+    "hires_denoising_strength": ("hires", "denoising_strength"),
+    "output_format": ("output_format",),
+    "output_compression": ("output_compression",),
+    "frames": ("frames",),
+    "fps": ("fps",),
+    "temporal_tiling": ("temporal_tiling",),
+}
+
+_SD_VIDEO_NUMERIC_PARAMS = {
+    "seed": int,
+    "clip_skip": int,
+    "strength": float,
+    "batch_count": int,
+    "steps": int,
+    "sample_steps": int,
+    "eta": float,
+    "guidance": float,
+    "cfg_scale": float,
+    "img_cfg": float,
+    "distilled_guidance": float,
+    "hires_scale": float,
+    "hires_steps": int,
+    "hires_denoising_strength": float,
+    "frames": int,
+    "fps": int,
+    "temporal_tiling": int,
+}
+
+_SD_VIDEO_BOOL_PARAMS = {"hires_enabled"}
+
+
+def _coerce_sd_video_param(key: str, value: Any) -> Any:
+    """Coerce a request value to the type the native schema expects, or None to skip it."""
+    if value is None or value == "":
+        return None
+    if key in _SD_VIDEO_BOOL_PARAMS:
+        if isinstance(value, bool):
+            return value
+        return str(value).strip().lower() in ("1", "true", "yes", "on")
+    caster = _SD_VIDEO_NUMERIC_PARAMS.get(key)
+    if caster is None:
+        return value
+    try:
+        coerced = caster(float(value))
+    except (TypeError, ValueError):
+        return None
+    if key == "seed" and coerced < 0:
+        return None
+    return coerced
+
+
+def _nest(target: dict, path: tuple[str, ...], value: Any) -> None:
+    for segment in path[:-1]:
+        target = target.setdefault(segment, {})
+    target[path[-1]] = value
+
+
+def extract_sd_video_native_params(source: dict) -> dict:
+    """Pull native sd.cpp video parameters out of an OpenAI-shaped request body."""
+    native: dict[str, Any] = {}
+    for key, path in _SD_VIDEO_NATIVE_PARAM_PATHS.items():
+        if key not in source:
+            continue
+        value = _coerce_sd_video_param(key, source[key])
+        if value is None:
+            continue
+        _nest(native, path, value)
+    return native
+
+
+def apply_sd_video_native_params(prompt: str, native: dict) -> str:
+    """Return the prompt carrying `native` inside its <sd_cpp_extra_args> block.
+
+    A block the caller already embedded is preserved and wins on conflicts, so
+    an explicit native request is never overwritten by a translated field.
+    """
+    prompt = prompt or ""
+    match = _SD_EXTRA_ARGS_RE.search(prompt)
+    existing: dict = {}
+    if match:
+        try:
+            parsed = json.loads(match.group(1))
+            if isinstance(parsed, dict):
+                existing = parsed
+        except ValueError:
+            logger.warning("Ignoring malformed sd_cpp_extra_args block: %s", match.group(1)[:200])
+        prompt = _SD_EXTRA_ARGS_RE.sub("", prompt).strip()
+    merged = _deep_merge(native, existing)
+    if not merged:
+        return prompt
+    return f"{prompt}<sd_cpp_extra_args>{json.dumps(merged, separators=(',', ':'))}</sd_cpp_extra_args>"
+
+
+async def get_sd_video_capabilities() -> dict | None:
+    """Query sd-server for video generation capabilities."""
+    sd_url = os.getenv("SD_SERVER_URL", "http://localhost:8081")
+    if not client_sd_httpx:
+        return None
+    try:
+        resp = await client_sd_httpx.get(f"{sd_url}/v1/videos/capabilities", timeout=3.0)
+        if resp.status_code == 200:
+            return resp.json()
+    except Exception as e:
+        logger.debug(f"Failed to fetch sd-server video capabilities: {e!r}")
+    return None
+
+
+@app.post("/v1/videos/generations")
+async def generate_videos(request: Request) -> JSONResponse:
+    """OpenAI-compatible video generations endpoint.
+
+    Supports:
+    - Text-to-video: generate motion from a text prompt
+    - Reference-image motion video/GIF: animate a subject's body, pose, and facial
+      expression per the prompt using 1+ reference images
+    - AI motion stitching: generate consecutive motion clips from ordered keyframes
+      and concatenate them into one continuous video or animated GIF
+    - Optional reference audio (ref_audios) for synchronized audio
+    - output_format: "video" or "gif"
+    """
+    global active_sd_requests, _last_picture_at
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload.")
+
+    # 1. Validate parameters first
+    requested_model = payload.get("model") or default_image_model()
+    try:
+        loras = settle_loras(payload, requested_model)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    fill_image_defaults(payload, requested_model)
+
+    # 2. Validate and coerce video-native parameters
+    native = extract_sd_video_native_params(payload)
+
+    # 3. Claim the SD slot BEFORE ensure/load so unload_sd_model() cannot restart
+    #    sd-server under us while shared-llm auto-load races the same VRAM.
+    async with active_sd_requests_lock:
+        active_sd_requests += 1
+
+    result_data = None
+    request_id = ""
+    my_turn = False
+    try:
+        # The turn starts before the model is checked: a request for another model restarts
+        # the picture server, which killed the picture somebody else was waiting for.
+        my_turn = await sd_execution_lock.acquire()
+        await let_people_go_first()
+        await _to_the_end(ensure_sd_model_loaded(requested_model))
+
+        # Translate the OpenAI-shaped quality fields into the native block sd-server
+        # actually reads. Without this, steps, CFG, seed, sampler and the negative prompt
+        # are accepted and then ignored.
+        if native and await get_sd_video_capabilities() is not None:
+            payload = {k: v for k, v in payload.items() if k not in _SD_NATIVE_PARAM_PATHS}
+            payload["prompt"] = apply_sd_video_native_params(str(payload.get("prompt", "")), native)
+
+        # Track this request in the Active Requests UI (so SD generations are visible
+        # alongside LLM chat/completion requests).
+        request_id = str(uuid.uuid4())[:8]
+        register_active_request(
+            request_id,
+            requested_model or "stable-diffusion",
+            "video_generation",
+            payload,
+            request_source=getattr(request.state, "request_source", "unknown"),
+            client_ip=get_client_ip(request),
+        )
+
+        logger.info(f"Forwarding video generation request: {payload}")
+        sd_url = os.getenv("SD_SERVER_URL", "http://localhost:8081")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "alpaca-proxy/1.0",
+        }
+
+        if client_sd_httpx:
+            try:
+                resp = await make_on_the_cards(
+                    lambda: ensure_sd_model_loaded(requested_model),
+                    lambda: client_sd_httpx.post(
+                        f"{sd_url}/v1/videos/generations",
+                        json=payload,
+                        headers=headers,
+                        timeout=httpx.Timeout(1800.0, connect=30.0),
+                    ),
+                    _leave_picture_server,
+                )
+                if resp.status_code >= 400:
+                    logger.error(f"sd-server error {resp.status_code}: {resp.text}")
+                    raise HTTPException(status_code=502, detail=f"sd-server error: {resp.text}")
+                result_data = resp.json()
+                return JSONResponse(content=result_data)
+            except HTTPException:
+                raise
+            except Exception as e:
+                logger.error(f"Failed to forward request to sd-server: {e!r}")
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"sd-server video generation failed: {e.__class__.__name__}: {e}",
+                ) from e
+        else:
+            raise HTTPException(status_code=503, detail="SD HTTP client is not initialized.")
+    finally:
+        if my_turn:
+            sd_execution_lock.release()
+        _last_picture_at = time.monotonic()
+        async with active_sd_requests_lock:
+            active_sd_requests = max(0, active_sd_requests - 1)
+            active_sd_requests_lock.notify_all()
+
+        # Record the generated video/GIF into the request history for the UI.
+        media_items = []
+        if result_data:
+            for item in result_data.get("data", []) or []:
+                b64 = item.get("b64_json")
+                url = item.get("url")
+                if b64:
+                    media_items.append({"type": "b64_json", "data": b64})
+                elif url:
+                    media_items.append({"type": "url", "data": url})
+        if request_id:
+            with active_request_details_lock:
+                detail = active_request_details.get(request_id)
+                if detail is not None:
+                    detail["media"] = media_items
+            if result_data is not None:
+                complete_active_request(
+                    request_id,
+                    final_response=f"Generated {len(media_items)} media item(s).",
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                )
+            else:
+                complete_active_request(
+                    request_id,
+                    final_response="Video generation failed.",
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                )
+
+
+async def _leave_picture_server() -> None:
+    """Callback executed after a picture-generation request completes."""
+    pass
+
+
+# --------------------------------------------------------------------------- video models listing
+@app.get("/v1/videos/models")
+async def list_video_models() -> JSONResponse:
+    """List available video generation models.
+
+    Proxies to sd-server's /v1/videos/models endpoint, or builds a local list
+    from installed picture models that support video generation.
+    """
+    sd_url = os.getenv("SD_SERVER_URL", "http://localhost:8081")
+    if client_sd_httpx:
+        try:
+            resp = await client_sd_httpx.get(f"{sd_url}/v1/videos/models", timeout=3.0)
+            if resp.status_code == 200:
+                return JSONResponse(content=resp.json())
+        except Exception as e:
+            logger.debug(f"Failed to fetch video models from sd-server: {e!r}")
+    # Fallback: return available image models that can do video
+    names = [name for name, _blob, _meta in iter_all_sd_models()]
+    return JSONResponse(content={"data": [{"id": name, "object": "model", "owned_by": "alpaca"} for name in names]})
+
+
+# --------------------------------------------------------------------------- video capabilities
+@app.get("/v1/videos/capabilities")
+async def get_video_capabilities() -> JSONResponse:
+    """Report video generation capabilities supported by the running sd-server build.
+
+    Samplers, schedulers, output formats, and native parameter support reported
+    by the server, so the UI offers only the controls the build actually provides.
+    """
+    caps = await get_sd_video_capabilities()
+    if caps is None:
+        return JSONResponse(status_code=503, content={"error": "sd-server video capabilities unavailable", "native": False})
+    return JSONResponse(content={**caps, "native": True})
+
+
 async def _get_host_cpu_tctl_c() -> float | None:
     """Host CPU package temp (AMD Tctl) from sysfs hwmon.
 

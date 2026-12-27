@@ -63,6 +63,7 @@
                 <button id="tab-btn-sd" class="nav-tab" role="tab" aria-selected="false" data-tab="sd">🎨 Image Studio</button>
                 <button id="tab-btn-audio" class="nav-tab" role="tab" aria-selected="false" data-tab="audio">🎵 Audio Studio</button>
                 <button id="tab-btn-podcast" class="nav-tab" role="tab" aria-selected="false" data-tab="podcast">🎙️ Podcast Studio</button>
+                <button id="tab-btn-video" class="nav-tab" role="tab" aria-selected="false" data-tab="video">📹 Video Studio</button>
                 <button id="tab-btn-curator" class="nav-tab" role="tab" aria-selected="false" data-tab="curator">🧭 Curator</button>
                 <button id="tab-btn-docs" class="nav-tab" role="tab" aria-selected="false" data-tab="docs">📖 API Docs</button>
                 {% if whats_new_enabled %}
@@ -2765,6 +2766,117 @@
                                 <input type="text" id="podcast-topic" placeholder="Topic for the draft…" style="flex:1; min-width:150px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem; font-size:0.8rem;">
                                 <button id="btn-podcast-draft" class="btn btn-secondary btn-sm">✨ Draft with the model</button>
                             </div>
+
+                            <!-- VIDEO STUDIO PANEL (added) -->
+                            <div id="view-video" class="tab-view d-none">
+                                <div class="card" style="margin-bottom: 1.25rem; border-left: 4px solid #f97316; background: linear-gradient(135deg, rgba(15, 23, 42, 0.9) 0%, rgba(51, 30, 60, 0.7) 100%);">
+                                    <div class="flex-space" style="align-items:center; flex-wrap:wrap; gap:1rem;">
+                                        <div>
+                                            <h3 style="color: white; font-size: 1.2rem; margin-bottom:0.25rem; display:flex; align-items:center; gap:0.5rem;">
+                                                <span>📹 Video Studio</span>
+                                                <span style="font-size:0.7rem; padding:0.15rem 0.5rem; border-radius:12px; background:rgba(249, 115, 22, 0.2); color:#f97316; border:1px solid rgba(249, 115, 22, 0.3);">AI motion stitch · reference images</span>
+                                            </h3>
+                                            <p style="font-size: 0.78rem; color: #94a3b8; margin:0;">Generate AI motion from reference images, keyframes, or text prompts. Output as video or animated GIF. Sync optional reference audio.</p>
+                                        </div>
+                                        <div id="video-status-chip" style="font-size:0.72rem; padding:0.35rem 0.7rem; border-radius:10px; background:#090d16; border:1px solid rgba(255,255,255,0.08); color:#94a3b8;">
+                                            loading video services…
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div class="video-studio-grid">
+                                    <!-- Reference Images pane -->
+                                    <div class="card" style="border-left:4px solid #fb923c;">
+                                        <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">📤 Reference Images</h3>
+                                        <p style="font-size: 0.78rem; color: #94a3b8; margin:0; margin-bottom:0.5rem;">Upload images to animate or use as keyframes for motion stitching. Supports JPG, PNG, WebP.</p>
+                                        <div id="video-ref-dropzone" class="dropzone" style="border:2px dashed rgba(255,255,255,0.2); border-radius:8px; min-height:120px; background:#090d16; padding:1rem; margin-bottom:1rem;">
+                                            <div style="font-size:0.75rem; color:#6b7280;">Drag & drop reference images here<br>or <b>click to browse</b></div>
+                                            <input type="file" id="video-ref-files" multiple accept="image/*" style="display:none;">
+                                            <div id="video-ref-thumbnails" style="margin-top:0.5rem; display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center; justify-content:flex-start;"></div>
+                                        </div>
+                                        <div style="font-size:0.75rem; color:#6b7280; margin-top:0.3rem;">
+                                            <max 4 reference images supported</div>
+                                        <button id="video-clear-ref" class="btn btn-link text-sm" style="font-size:0.75rem; color:#f97316; margin-top:0.2rem;">Clear all</button>
+                                        </div>
+                                    </div>
+
+                                    <!-- Keyframes pane -->
+                                    <div class="card" style="border-left:4px solid #a855f7;">
+                                        <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">🔢 Keyframes</h3>
+                                        <p style="font-size: 0.78rem; color: #94a3b8; margin:0; margin-bottom:0.5rem;">Upload ordered keyframes for AI motion stitching. Adjacent keyframes generate consecutive motion clips that concatenate into one continuous video.</p>
+                                        <div id="video-keyframe-dropzone" class="dropzone" style="border:2px dashed rgba(255,255,255,0.2); border-radius:8px; min-height:120px; background:#090d16; padding:1rem; margin-bottom:1rem;">
+                                            <div style="font-size:0.75rem; color:#6b7280;">Drag & drop keyframes here in order<br>or <b>click to browse</b></div>
+                                            <input type="file" id="video-keyframe-files" multiple accept="image/*" style="display:none;">
+                                            <div id="video-keyframe-thumbnails" style="margin-top:0.5rem; display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center; justify-content:flex-start;"></div>
+                                        </div>
+                                        <div style="font-size:0.75rem; color:#6b7280; margin-top:0.3rem;">
+                                            <max 8 keyframes supported</div>
+                                        <button id="video-clear-keyframes" class="btn btn-link text-sm" style="font-size:0.75rem; color:#a855f7; margin-top:0.2rem;">Clear all</button>
+                                        </div>
+                                    </div>
+
+                                    <!-- Output options pane -->
+                                    <div class="card" style="border-left:4px solid #6366f1;">
+                                        <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">⚙️ Output Options</h3>
+                                        <div style="font-size: 0.78rem; color: #94a3b8; margin:0; margin-bottom:0.5rem;">Output format</div>
+                                        <div class="form-check form-check-inline">
+                                            <input class="form-check-input" type="radio" name="video-output-format" id="video-output-video" value="video" checked>
+                                            <label class="form-check-label" style="font-size:0.85rem; color:#e2e8f0;" for="video-output-video">Video</label>
+                                        </div>
+                                        <div class="form-check form-check-inline">
+                                            <input class="form-check-input" type="radio" name="video-output-format" id="video-output-gif" value="gif">
+                                            <label class="form-check-label" style="font-size:0.85rem; color:#e2e8f0;" for="video-output-gif">GIF</label>
+                                        </div>
+                                        <div style="font-size: 0.78rem; color: #94a3b8; margin:0.5rem 0 0.3rem;">Frames</div>
+                                        <input type="number" id="video-frames" min="1" max="240" value="30" style="width:120px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;">
+                                        <div style="font-size: 0.78rem; color: #94a3b8; margin:0.3rem 0 0.3rem;">FPS</div>
+                                        <input type="number" id="video-fps" min="1" max="30" value="8" style="width:80px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;">
+                                        <div style="font-size: 0.78rem; color: #94a3b8; margin:0.3rem 0 0.3rem;">Resolution</div>
+                                        <input type="text" id="video-resolution" placeholder="WIDTHxHEIGHT (e.g. 512x512)" style="width:200px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;">
+                                        <div style="font-size: 0.78rem; color: #94a3b8; margin:0.3rem 0 0.3rem;">Seed</div>
+                                        <input type="number" id="video-seed" min="0" max="2147483647" value="" style="width:140px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;">
+                                        <div style="font-size: 0.78rem; color: #94a3b8; margin:0.3rem 0 0.3rem;">Temporal Tiling</div>
+                                        <input type="number" id="video-temporal-tiling" min="0" max="10" value="0" style="width:100px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;">
+                                        <button id="video-generate-btn" class="btn btn-primary btn-sm w-100" style="font-size:0.85rem; margin-top:0.5rem;">Generate Video/GIF</button>
+                                        <div id="video-progress" style="width:100%; height:8px; background:#090d16; border-radius:4px; overflow:hidden; margin-top:0.5rem; display:none;">
+                                            <div style="height:100%; width:0%; background:#f97316; transition:width 0.1s linear;"></div>
+                                        </div>
+                                    </div>
+
+                                    <!-- Motion / expression prompt -->
+                                    <div class="card" style="border-left:4px solid #8b5cf6;">
+                                        <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">💬 Motion / Expression Prompt</h3>
+                                        <p style="font-size: 0.78rem; color: #94a3b8; margin:0; margin-bottom:0.5rem;">Describe the subject's body movement, pose, and facial expression changes.</p>
+                                        <textarea id="video-prompt" rows="3" style="width:100%; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem; font-size:0.8rem; resize:vertical;"></textarea>
+                                        <div style="font-size: 0.78rem; color: #94a3b8; margin-top:0.3rem;">
+                                            <button id="video-audio-toggle" class="btn btn-link text-sm ml-2" style="font-size:0.75rem; color:#8b5cf6;">Add reference audio</button>
+                                        </div>
+                                    </div>
+
+                                    <!-- Reference audio pane (initially hidden) -->
+                                    <div id="video-audio-pane" class="card" style="border-left:4px solid #ec4899; display:none;">
+                                        <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">🔊 Reference Audio</h3>
+                                        <p style="font-size: 0.78rem; color: #94a3b8; margin:0; margin-bottom:0.5rem;">Upload reference audio for synchronized sound.</p>
+                                        <div id="video-audio-dropzone" class="dropzone" style="border:2px dashed rgba(255,255,255,0.2); border-radius:8px; min-height:120px; background:#090d16; padding:1rem; margin-bottom:1rem;">
+                                            <div style="font-size:0.75rem; color:#6b7280;">Drag & drop audio file here<br>or <b>click to browse</b></div>
+                                            <input type="file" id="video-audio-files" accept="audio/*" style="display:none;">
+                                        </div>
+                                        <div style="font-size:0.75rem; color:#6b7280; margin-top:0.3rem;">Audio will be lip-synced and mixed into the generated video.</div>
+                                    </div>
+
+                                    <!-- Preview / results pane -->
+                                    <div class="card" style="border-left:4px solid #14b8a6; margin-top:1rem;">
+                                        <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">📊 Preview</h3>
+                                        <div id="video-preview" style="min-height:200px; background:#090d16; border-radius:8px; border:1px solid rgba(255,255,255,0.12); margin-top:0.5rem; display:none;">
+                                            <div style="font-size:0.75rem; color:#6b7280; padding:2rem; text-align:center;">Preview will appear here</div>
+                                        </div>
+                                        <div id="video-result" style="margin-top:0.5rem; display:none;">
+                                            <button id="video-download-btn" class="btn btn-primary btn-sm w-100" style="font-size:0.85rem;">Download</button>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                            </div>
                             <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.45rem; align-items:center;">
                                 <label style="font-size:0.75rem; color:#94a3b8;">Target words</label>
                                 <input type="number" id="podcast-words" min="50" max="4000" step="50" value="600" style="width:80px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.35rem; font-size:0.8rem;">
@@ -3982,6 +4094,7 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
             <button type="button" class="mobile-sheet-item" data-sheet-tab="sd"><span>🎨</span><span>Image Studio</span></button>
             <button type="button" class="mobile-sheet-item" data-sheet-tab="audio"><span>🎵</span><span>Audio Studio</span></button>
             <button type="button" class="mobile-sheet-item" data-sheet-tab="podcast"><span>🎙️</span><span>Podcast Studio</span></button>
+            <button type="button" class="mobile-sheet-item" data-sheet-tab="video"><span>📹</span><span>Video Studio</span></button>
             <button type="button" class="mobile-sheet-item" data-sheet-tab="curator"><span>🧭</span><span>Curator</span></button>
             <button type="button" class="mobile-sheet-item" data-sheet-tab="docs"><span>📖</span><span>API Docs</span></button>
             {% if whats_new_enabled %}

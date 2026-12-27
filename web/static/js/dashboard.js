@@ -90,6 +90,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const viewImageStudio = document.getElementById('view-image-studio');
     const viewAudio = document.getElementById('view-audio');
     const viewPodcast = document.getElementById('view-podcast');
+const viewVideo = document.getElementById('view-video');
     const viewWhatsNew = document.getElementById('view-whats-new');
     const viewCurator = document.getElementById('view-curator');
 
@@ -308,6 +309,7 @@ document.addEventListener('DOMContentLoaded', () => {
         tabBtnSd.classList.remove('active');
         tabBtnAudio.classList.remove('active');
         tabBtnPodcast.classList.remove('active');
+        tabBtnVideo.classList.remove('active');
         if (tabBtnWhatsNew) tabBtnWhatsNew.classList.remove('active');
         if (tabBtnCurator) tabBtnCurator.classList.remove('active');
         document.querySelectorAll('.main-tabs .nav-tab').forEach(btn => btn.setAttribute('aria-selected', 'false'));
@@ -323,6 +325,7 @@ document.addEventListener('DOMContentLoaded', () => {
         viewImageStudio.classList.add('d-none');
         viewAudio.classList.add('d-none');
         viewPodcast.classList.add('d-none');
+        viewVideo.classList.add('d-none');
         if (viewWhatsNew) viewWhatsNew.classList.add('d-none');
         if (viewCurator) viewCurator.classList.add('d-none');
         
@@ -374,6 +377,10 @@ document.addEventListener('DOMContentLoaded', () => {
             tabBtnPodcast.classList.add('active');
             viewPodcast.classList.remove('d-none');
             loadPodcastStatus();
+        } else if (tabName === 'video') {
+            tabBtnVideo.classList.add('active');
+            viewVideo.classList.remove('d-none');
+            initVideoStudio();
         } else if (tabName === 'whats-new') {
             if (tabBtnWhatsNew) tabBtnWhatsNew.classList.add('active');
             if (viewWhatsNew) viewWhatsNew.classList.remove('d-none');
