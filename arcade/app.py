@@ -1844,16 +1844,49 @@ def api_checkers_leave(code):
     return jsonify({"success": True, "room": _checkers_room(room)})
 
 
+# Rate limiting for wrong TV key attempts: track per-room, 10 per minute max.
+_tv_key_fails: dict[str, list[float]] = {}
+_tv_key_lock = threading.Lock()
+
+
+def _tv_key_rate_ok(code: str) -> bool:
+    """Check if room code has too many wrong TV key attempts in the last minute."""
+    clean = str(code).upper()
+    now = time.time()
+    with _tv_key_lock:
+        attempts = _tv_key_fails.get(clean, [])
+        # Remove attempts older than 60 seconds
+        attempts = [t for t in attempts if now - t < 60.0]
+        if len(attempts) >= 10:
+            _tv_key_fails[clean] = attempts
+            return False
+        _tv_key_fails[clean] = attempts
+        return True
+
+
+def _tv_key_record_fail(code: str) -> None:
+    """Record a wrong TV key attempt for rate limiting."""
+    clean = str(code).upper()
+    now = time.time()
+    with _tv_key_lock:
+        attempts = _tv_key_fails.get(clean, [])
+        attempts.append(now)
+        _tv_key_fails[clean] = attempts
+
+
 @app.route("/api/checkers/rooms/<code>/end", methods=["POST"])
 def api_checkers_room_end(code):
     """End a Checkers room for everyone: the host, an admin, or a TV holding the TV key."""
     body = request.get_json(silent=True) or {}
+    if not _tv_key_rate_ok(code):
+        return jsonify({"success": False, "error": "Too many wrong TV key attempts. Wait a minute."}), 429
     try:
         checkers.end_room(code, tv_key=body.get("tv_key"), player_id=body.get("player_id"),
                           admin=_admin_ok())
     except KeyError:
         return jsonify({"success": False, "error": "room not found"}), 404
     except PermissionError as exc:
+        _tv_key_record_fail(code)
         return jsonify({"success": False, "error": str(exc)}), 403
     return jsonify({"success": True, "ended": checkers._clean_code(code)})
 
@@ -1990,12 +2023,15 @@ def api_jubilee_end_turn(code):
 def api_jubilee_room_end(code):
     """End a Jubilee! room for everyone: the host, an admin, or a TV holding the TV key."""
     body = request.get_json(silent=True) or {}
+    if not _tv_key_rate_ok(code):
+        return jsonify({"success": False, "error": "Too many wrong TV key attempts. Wait a minute."}), 429
     try:
         jubilee.end_room(code, tv_key=body.get("tv_key"), player_id=body.get("player_id"),
                          admin=_admin_ok())
     except KeyError:
         return jsonify({"success": False, "error": "room not found"}), 404
     except PermissionError as exc:
+        _tv_key_record_fail(code)
         return jsonify({"success": False, "error": str(exc)}), 403
     return jsonify({"success": True, "ended": jubilee._clean_code(code)})
 
@@ -2589,12 +2625,15 @@ def api_party_room_end(code: str):
     """End a room for everyone: the host (``player_id``), an admin (``X-Arcade-Token``),
     or a TV holding the room's TV key (``tv_key``)."""
     body = request.get_json(silent=True) or {}
+    if not _tv_key_rate_ok(code):
+        return jsonify({"success": False, "error": "Too many wrong TV key attempts. Wait a minute."}), 429
     try:
         party.end_room(code, player_id=body.get("player_id"), admin=_admin_ok(),
                        tv_key=body.get("tv_key"))
     except LookupError as exc:
         return jsonify({"success": False, "error": str(exc)}), 404
     except PermissionError as exc:
+        _tv_key_record_fail(code)
         return jsonify({"success": False, "error": str(exc)}), 403
     return jsonify({"success": True, "ended": party._clean_code(code)})
 

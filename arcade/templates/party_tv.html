@@ -198,8 +198,8 @@
   /* Emoji as images on TV browsers with no emoji font (a 2020 LG drew empty boxes). */
   img.emo { width: 1.05em; height: 1.05em; vertical-align: -0.15em; margin: 0 .04em; }
   /* End-game menu: opened with Back during a game. */
+  [hidden] { display: none !important; }
   #tv-end-menu { position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: flex; align-items: center; justify-content: center;
-[hidden] { display: none !important; }
     background: rgba(13,7,32,.75); z-index: 40; }
   .tv-end-card { max-width: 11rem; padding: .5rem .8rem; border-radius: .4rem; text-align: center; background: #140a33; border: .07rem solid #fbbf24; }
   .tv-end-card h2 { font-size: .85rem; margin: 0 0 .35rem; line-height: 1.12; overflow-wrap: break-word; word-wrap: break-word; color: #fbbf24; }
@@ -1058,6 +1058,13 @@
     var list = $("tv-end-menu").querySelector(".tv-end-list"), html = "", i, n = pwMenuCount();
     for (i = 0; i < n; i++) html += '<div class="tv-end-opt' + (i === pwMenuSel ? " selected" : "") + '" data-act="' + pwMenuOpts[i].act + '">' + pwMenuOpts[i].label + '</div>';
     list.innerHTML = html;
+    var confirmList = $("tv-end-confirm").querySelector(".tv-end-list");
+    if (confirmList) {
+      var confirmOpts = [{ label: "No, keep playing", act: "no" }, { label: "Yes, end it", act: "yes" }];
+      var chtml = "";
+      for (i = 0; i < 2; i++) chtml += '<div class="tv-end-opt' + (i === pwMenuSel ? " selected" : "") + '" data-act="' + confirmOpts[i].act + '">' + confirmOpts[i].label + '</div>';
+      confirmList.innerHTML = chtml;
+    }
     $("tv-end-menu").hidden = !pwMenuOpen;
     $("tv-end-confirm").hidden = !pwMenuConfirm || !pwMenuOpen;
   }

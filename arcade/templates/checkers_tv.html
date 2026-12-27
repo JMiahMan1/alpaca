@@ -134,6 +134,13 @@
     var list = $("tv-end-menu").querySelector(".tv-end-list"), html = "", i, n = menuCount();
     for (i = 0; i < n; i++) html += '<div class="tv-end-opt' + (i === menuSel ? " selected" : "") + '" data-act="' + menuOpts[i].act + '">' + menuOpts[i].label + '</div>';
     list.innerHTML = html;
+    var confirmList = $("tv-end-confirm").querySelector(".tv-end-list");
+    if (confirmList) {
+      var confirmOpts = [{ label: "No, keep playing", act: "no" }, { label: "Yes, end it", act: "yes" }];
+      var chtml = "";
+      for (i = 0; i < 2; i++) chtml += '<div class="tv-end-opt' + (i === menuSel ? " selected" : "") + '" data-act="' + confirmOpts[i].act + '">' + confirmOpts[i].label + '</div>';
+      confirmList.innerHTML = chtml;
+    }
     $("tv-end-menu").hidden = !menuOpen;
     $("tv-end-confirm").hidden = !menuConfirm || !menuOpen;
   }
