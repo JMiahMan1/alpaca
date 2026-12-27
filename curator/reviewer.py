@@ -309,7 +309,11 @@ def author_models(curator: Any, job: dict[str, Any]) -> set[str]:
 
 
 def rank_reviewer_routes(
-    curator: Any, job: dict[str, Any], *, limit: int = MAX_REVIEWER_ATTEMPTS
+    curator: Any,
+    job: dict[str, Any],
+    *,
+    limit: int = MAX_REVIEWER_ATTEMPTS,
+    exclude_route_ids: set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Rank independent reviewer candidates for one job by review rating.
 
@@ -360,6 +364,9 @@ def rank_reviewer_routes(
 
     # One cooling query for the whole set, not one per route.
     cooling_route_ids = set(get_cooling_routes(curator.store))
+    excluded_ids = {str(rid) for rid in (exclude_route_ids or ()) if rid}
+    if excluded_ids:
+        cooling_route_ids |= excluded_ids
 
     try:
         selection = select(
@@ -402,6 +409,8 @@ def rank_reviewer_routes(
     # a hosted route.
     if not candidates:
         for route in routes:
+            if excluded_ids and str(route.get("id") or "") in excluded_ids:
+                continue
             if privacy == "private" and str(route.get("privacy_class") or "") != "local":
                 continue
             if not bool(route.get("free")):
