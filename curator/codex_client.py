@@ -53,19 +53,19 @@ def _check_codex_installed() -> bool:
     return shutil.which(_codex_binary_path()) is not None
 
 
+def _codex_auth_file() -> Path:
+    """The sign-in marker path, resolved now so a changed HOME is honoured."""
+    return Path.home() / ".codex" / "auth.json"
+
+
 def _check_codex_signed_in() -> bool:
     """Check if Codex is signed in (auth file exists)."""
-    return _claude_auth_file().is_file()  # Reuse the same helper for consistency
-
-
-def _claude_auth_file() -> Path:
-    """The sign-in marker path, resolved now so a changed HOME is honoured."""
-    return Path.home() / ".claude" / ".credentials.json"
+    return _codex_auth_file().is_file()
 
 
 def _check_codex_availability() -> tuple[bool, str]:
     """Check installation and sign-in status.
-    
+
     Returns:
         tuple of (is_available, plain_message)
         is_available is True when both checks pass.
