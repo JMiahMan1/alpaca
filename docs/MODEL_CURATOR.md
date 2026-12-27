@@ -364,7 +364,7 @@ A model that says nothing is not waited for either. When an online model has bee
 come within three minutes (`FIRST_WORD_S`), the run ends as `capacity_limited` and the next model starts, for
 workers and reviewers alike. Thinking, a running command and a compaction are not silence, and a local model is
 left alone because it may be waiting for a card. In 80,000 answers 99.5 % began within two minutes, while runs
-without a first word used to sit there until their time was over.
+without a first word used to sit there until their time was over. The same goes for a model that is slow at every step: when it usually needs more than 30 seconds for its first word (the median of its last six steps, `CURATOR_STEADY_FIRST_WORD_S`) and another free model is ready, the job goes there with its session and leaves the slow one alone for 15 minutes.
 
 ## 4. Storage and schemas
 

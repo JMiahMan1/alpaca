@@ -17,6 +17,7 @@ import os
 import re
 import signal
 import sqlite3
+import statistics
 import subprocess
 import threading
 import time
@@ -259,6 +260,11 @@ MAX_NUDGES = 2
 #: "queued" (slow first word) and the job is rotated to another free route.
 #: Configurable via CURATOR_SLOW_FIRST_WORD_S. Default 90 seconds.
 SLOW_FIRST_WORD_S = 90
+#: A model can also be slow at every step without ever being that slow: 60 seconds a step, for hours,
+#: while the same work starts within 3 seconds elsewhere (measured on 2026-12-26). When the usual (median) wait
+#: over this many of its steps is longer than this, the job moves on as well. CURATOR_STEADY_FIRST_WORD_S.
+STEADY_FIRST_WORD_S = 30
+STEADY_STEPS = 6
 #: A model still streaming (a long planning step, stored empty until it ends)
 #: is not nudged for up to this much longer: a nudge interrupts the step and
 #: throws the plan away (Dec 2026: a 13 minute plan cut off just before it
@@ -755,6 +761,18 @@ def steps_slow_first_word(
         waits.append(wait)
     slow_count = sum(1 for w in waits if w > threshold_s)
     return slow_count, waits[0], waits[1]
+
+
+def steady_first_word_s(messages: list[dict[str, Any]], now: float, since: float = 0.0) -> float:
+    """The usual wait for the first word over this model's last ``STEADY_STEPS`` steps, 0 with fewer steps."""
+    waits = [
+        first_word_wait_s(m, now)
+        for m in messages
+        if isinstance(m, dict)
+        and m.get("type") == "assistant"
+        and float((m.get("time") or {}).get("created") or 0) / 1000.0 >= since
+    ][-STEADY_STEPS:]
+    return statistics.median(waits) if len(waits) == STEADY_STEPS else 0.0
 
 
 class StallWatchdog:
@@ -1324,6 +1342,7 @@ class SupervisorConfig:
     subsequent_gap_s: int = SUBSEQUENT_GAP_S
     #: Threshold for detecting slow first word on a queued route (default 90 seconds).
     slow_first_word_s: int = SLOW_FIRST_WORD_S
+    steady_first_word_s: int = STEADY_FIRST_WORD_S
 
 
 def _env_int(name: str, default: int) -> int:
@@ -1362,6 +1381,7 @@ def supervisor_config_from_env() -> SupervisorConfig:
         first_edit_grace_s=_env_int("CURATOR_FIRST_EDIT_GRACE_S", FIRST_EDIT_GRACE_S),
         subsequent_gap_s=_env_int("CURATOR_SUBSEQUENT_GAP_S", SUBSEQUENT_GAP_S),
         slow_first_word_s=_env_int("CURATOR_SLOW_FIRST_WORD_S", SLOW_FIRST_WORD_S),
+        steady_first_word_s=_env_int("CURATOR_STEADY_FIRST_WORD_S", STEADY_FIRST_WORD_S),
     )
 
 
@@ -3670,7 +3690,8 @@ class Supervisor:
                         slow_count, wait1, wait2 = steps_slow_first_word(
                             messages, now, slow_first_word_threshold, since=state.started_at)
                         state.queued_first_word = slow_count >= 2
-                        if slow_count == 2:
+                        usual = steady_first_word_s(messages, now, since=state.started_at)
+                        if slow_count == 2 or usual > self.config.steady_first_word_s:
                             plan = self._plans.get(job_id, [])
                             has_other = any(
                                 other.route_id != state.entry.route_id and not other.is_cooling(now)
@@ -3686,6 +3707,7 @@ class Supervisor:
                                         "session_id": state.session_id,
                                         "wait1_s": round(wait1, 1),
                                         "wait2_s": round(wait2, 1),
+                                        "usual_wait_s": round(usual, 1),
                                         "threshold_s": slow_first_word_threshold,
                                     },
                                 )
