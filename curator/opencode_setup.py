@@ -79,7 +79,7 @@ def install_confine_shell(wrapper_path: str | Path | None = None) -> Path:
     program = Path(__file__).resolve().with_name("confine.py")
     python = os.environ.get("CURATOR_PYTHON", "") or shutil.which("python3") or "/usr/bin/python3"
     script = f"""#!/bin/sh
-exec {python} -I "{program}" "$@"
+exec nice -n 15 {python} -I "{program}" "$@"
 """
     staging = target.with_name("." + target.name + ".tmp")
     staging.write_text(script)

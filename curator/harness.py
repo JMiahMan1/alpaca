@@ -17,6 +17,7 @@ Two reference-script behaviours are encoded here rather than in the callers:
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import json
@@ -28,6 +29,8 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -162,6 +165,210 @@ def _stable_temp_cwd() -> str:
                     "reminder-directory problem"
                 ) from exc
         return _TEMP_CWD
+
+
+SERVICE_JSON_PATH = Path(
+    os.environ.get("OPENCODE_SERVICE_JSON", str(Path.home() / ".local/state/opencode/service.json"))
+)
+DIRECT_API_TIMEOUT_S = 20.0
+_DIRECT_API_LOCK = threading.Lock()
+
+
+class _ServiceGone(RuntimeError):
+    """The opencode server process named by service.json no longer exists."""
+
+
+class _ServiceAuthError(RuntimeError):
+    """The server refused the request with 401 (password changed)."""
+
+
+def _read_service_json(path: Path | None = None) -> dict[str, Any] | None:
+    try:
+        raw = json.loads((path or SERVICE_JSON_PATH).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _service_address(service: dict[str, Any]) -> str:
+    for key in ("url", "address", "baseURL", "base_url"):
+        val = service.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().rstrip("/")
+    host = service.get("hostname") or service.get("host") or "127.0.0.1"
+    port = service.get("port")
+    if port is None:
+        return ""
+    try:
+        return f"http://{host}:{int(port)}"
+    except (TypeError, ValueError):
+        return ""
+
+
+def _service_password(service: dict[str, Any]) -> str:
+    password = service.get("password")
+    if password is None:
+        password = service.get("token")
+    return str(password) if password else ""
+
+
+def _service_pid(service: dict[str, Any]) -> int | None:
+    pid = service.get("pid")
+    if pid is None:
+        return None
+    try:
+        value = int(pid)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _process_alive(pid: int | None) -> bool:
+    if pid is None:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _direct_http_once(method: str, url: str, password: str, *, body: bytes | None) -> CommandResult:
+    """One HTTP call. Returns CommandResult; never logs the password."""
+    request = urllib.request.Request(url, data=body, method=method.upper())
+    request.add_header("Authorization", "Basic " + base64.b64encode(f"opencode:{password}".encode()).decode("ascii"))
+    if body is not None:
+        request.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(request, timeout=DIRECT_API_TIMEOUT_S) as response:
+            payload = response.read().decode("utf-8", "replace")
+            return CommandResult(["opencode-direct", method.upper(), url], 0, payload, "")
+    except urllib.error.HTTPError as exc:
+        payload = exc.read().decode("utf-8", "replace")
+        if exc.code == 401:
+            raise _ServiceAuthError("401") from None
+        # Preserve session-gone detection: body carries status/id text.
+        text = payload or str(exc)
+        return CommandResult(["opencode-direct", method.upper(), url], 1, text, f"HTTP {exc.code}")
+    except (TimeoutError, OSError) as exc:
+        # urllib timeout surfaces as socket.timeout (OSError) / TimeoutError.
+        if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+            raise RuntimeError("try again in a moment: opencode server answer was slow") from None
+        raise
+
+
+def _direct_api_result(method: str, path: str, *, body: dict[str, Any] | None = None) -> CommandResult | None:
+    """Direct HTTP to the opencode server from service.json.
+
+    Returns None when service.json is missing/unreadable so the caller uses the old way.
+    Raises RuntimeError("try again in a moment...") on slow answers (never starts/replaces server).
+    Raises _ServiceGone when the service process no longer exists.
+    """
+    service = _read_service_json()
+    if not service:
+        return None
+    address = _service_address(service)
+    if not address:
+        return None
+    password = _service_password(service)
+    pid = _service_pid(service)
+    url = address + path
+    data = None if body is None else json.dumps(body, separators=(",", ":")).encode("utf-8")
+
+    def _once() -> CommandResult:
+        try:
+            return _direct_http_once(method, url, password, body=data)
+        except _ServiceAuthError:
+            raise
+        except RuntimeError:
+            # slow answer: never start/replace server
+            raise
+        except (urllib.error.URLError, ConnectionError, OSError) as exc:
+            # Connection refused / network error: see if server process is gone.
+            if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+                raise RuntimeError("try again in a moment: opencode server answer was slow") from None
+            fresh = _read_service_json()
+            fresh_pid = _service_pid(fresh) if fresh else pid
+            if not _process_alive(fresh_pid):
+                raise _ServiceGone("opencode service process is not running") from None
+            raise RuntimeError("try again in a moment: opencode server is not answering") from None
+
+    try:
+        return _once()
+    except _ServiceAuthError:
+        # Password changed (new server): re-read once and retry once.
+        fresh = _read_service_json()
+        if not fresh:
+            raise _ServiceGone("opencode service process is not running") from None
+        fresh_address = _service_address(fresh)
+        fresh_password = _service_password(fresh)
+        if not fresh_address:
+            raise _ServiceGone("opencode service process is not running") from None
+        fresh_url = fresh_address + path
+        try:
+            return _direct_http_once(method, fresh_url, fresh_password, body=data)
+        except _ServiceAuthError:
+            # Still refused after re-read: treat as gone/stale so caller may recover.
+            fresh_pid = _service_pid(fresh)
+            if not _process_alive(fresh_pid):
+                raise _ServiceGone("opencode service process is not running") from None
+            raise RuntimeError("try again in a moment: opencode server refused the request") from None
+        except (urllib.error.URLError, ConnectionError, OSError) as exc:
+            if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+                raise RuntimeError("try again in a moment: opencode server answer was slow") from None
+            fresh_pid = _service_pid(_read_service_json() or fresh)
+            if not _process_alive(fresh_pid):
+                raise _ServiceGone("opencode service process is not running") from None
+            raise RuntimeError("try again in a moment: opencode server is not answering") from None
+
+
+def _renice_pid(pid: int | None, nice: int) -> None:
+    if pid is None or pid <= 0:
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.setpriority(os.PRIO_PROCESS, pid, nice)
+
+
+def ensure_opencode_server(*, binary: str = OPENCODE_BIN, timeout_s: float = 15.0) -> bool:
+    """Start the shared opencode server at nice 0 if it is not already running.
+
+    Returns True when a live server is known. Best-effort: never raises.
+    """
+    service = _read_service_json()
+    pid = _service_pid(service) if service else None
+    if service and _process_alive(pid):
+        _renice_pid(pid, 0)
+        return True
+    with _DIRECT_API_LOCK:
+        service = _read_service_json()
+        pid = _service_pid(service) if service else None
+        if service and _process_alive(pid):
+            _renice_pid(pid, 0)
+            return True
+        try:
+            proc = subprocess.Popen(
+                [binary, "serve", "--service"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            return False
+        _renice_pid(proc.pid, 0)
+    deadline = time.time() + max(0.0, timeout_s)
+    while time.time() < deadline:
+        service = _read_service_json()
+        pid = _service_pid(service) if service else None
+        if service and _process_alive(pid):
+            _renice_pid(pid, 0)
+            return True
+        time.sleep(0.2)
+    return False
 
 
 def opencode_message_id(message_id: str) -> str:
@@ -571,6 +778,80 @@ class EventActivity:
         self._thread.start()
 
     def _read(self) -> None:
+        service = _read_service_json()
+        if not service:
+            # Old way: no service.json.
+            self._read_via_cli()
+            return
+        while not self._stop.is_set():
+            service = _read_service_json()
+            if not service:
+                self._stop.wait(5)
+                continue
+            address = _service_address(service)
+            if not address:
+                self._stop.wait(5)
+                continue
+            password = _service_password(service)
+            url = address + "/api/event"
+            request = urllib.request.Request(url, method="GET")
+            request.add_header("Authorization", "Basic " + base64.b64encode(f"opencode:{password}".encode()).decode("ascii"))
+            request.add_header("Accept", "text/event-stream")
+            try:
+                response = urllib.request.urlopen(request, timeout=DIRECT_API_TIMEOUT_S)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 401:
+                    # Re-read once (new server / new password), then retry.
+                    fresh = _read_service_json()
+                    if fresh and _service_address(fresh):
+                        address = _service_address(fresh)
+                        password = _service_password(fresh)
+                        request = urllib.request.Request(address + "/api/event", method="GET")
+                        request.add_header("Authorization", "Basic " + base64.b64encode(f"opencode:{password}".encode()).decode("ascii"))
+                        request.add_header("Accept", "text/event-stream")
+                        try:
+                            response = urllib.request.urlopen(request, timeout=DIRECT_API_TIMEOUT_S)
+                        except Exception:
+                            self._stop.wait(5)
+                            continue
+                    else:
+                        self._stop.wait(5)
+                        continue
+                else:
+                    self._stop.wait(5)
+                    continue
+            except Exception:
+                self._stop.wait(5)  # connecting failed: try again in a moment
+                continue
+            # Connected: allow long quiet periods (thinking) without dropping the stream.
+            with contextlib.suppress(Exception):
+                sock = response.fp.raw._sock  # type: ignore[attr-defined]
+                sock.settimeout(120.0)
+            self._proc = None
+            try:
+                while not self._stop.is_set():
+                    try:
+                        line = response.readline()
+                    except (TimeoutError, OSError):
+                        break
+                    if not line:
+                        break
+                    if isinstance(line, bytes):
+                        line = line.decode("utf-8", "replace")
+                    self.feed_line(line.strip())
+            finally:
+                with contextlib.suppress(Exception):
+                    response.close()
+            # Stream cut: go on at once when the server lives; wait only when connecting fails.
+            service = _read_service_json()
+            pid = _service_pid(service) if service else None
+            if not _process_alive(pid):
+                with self._lock:  # server is gone: nothing more will be heard until it returns
+                    self._asked.clear()
+                    self._tools.clear()
+                self._stop.wait(5)
+
+    def _read_via_cli(self) -> None:
         try:
             proc = subprocess.Popen(
                 [self.binary, "api", "GET", "/api/event"],
@@ -623,24 +904,54 @@ class OpenCodeClient:
         self.events.stop()
 
     # ------------------------------------------------------------------ api io
+    def _cli_api(self, method: str, path: str, *, cwd: str, body: dict[str, Any] | None) -> CommandResult:
+        argv = [self.binary, "api", method.upper(), path]
+        if body is not None:
+            argv += ["--data", json.dumps(body, separators=(",", ":"))]
+        return self.runner(argv, cwd=cwd, to_file=True, timeout=60.0)
+
+    def _cli_api_once(self, method: str, path: str, *, cwd: str, body: dict[str, Any] | None) -> CommandResult:
+        with _DIRECT_API_LOCK:
+            # Another caller may have already brought the service back.
+            service = _read_service_json()
+            if service and _process_alive(_service_pid(service)):
+                try:
+                    direct = _direct_api_result(method, path, body=body)
+                except (_ServiceGone, _ServiceAuthError):
+                    direct = None
+                except RuntimeError:
+                    raise
+                if direct is not None:
+                    return direct
+            return self._cli_api(method, path, cwd=cwd, body=body)
+
+    def _direct_or_cli(self, method: str, path: str, *, cwd: str, body: dict[str, Any] | None) -> CommandResult:
+        try:
+            direct = _direct_api_result(method, path, body=body)
+        except _ServiceGone:
+            # The process from service.json does not exist any more: use the program once, guarded by a lock.
+            return self._cli_api_once(method, path, cwd=cwd, body=body)
+        except RuntimeError:
+            # Slow answer / temporary refusal: try again in a moment, never start or replace the server.
+            raise
+        if direct is not None:
+            return direct
+        # service.json missing or cannot be read: the old way.
+        return self._cli_api(method, path, cwd=cwd, body=body)
+
     def api_get(self, path: str, *, cwd: str) -> Any:
-        result = self.runner([self.binary, "api", "GET", path], cwd=cwd, to_file=True, timeout=60.0)
+        result = self._direct_or_cli("GET", path, cwd=cwd, body=None)
         return parse_api_json(result.stdout)
 
     def api_post(self, path: str, *, cwd: str, body: dict[str, Any] | None = None) -> Any:
-        """POST through the CLI. ``body`` None keeps the exact legacy argv;
-        a body is appended as one compact-JSON ``--data`` argument, never a
-        shell string, so no argument is ever split or expanded."""
+        """POST through the server API. ``body`` is sent as compact JSON."""
         return parse_api_json(self._api_post_raw(path, cwd=cwd, body=body).stdout)
 
     def _api_post_raw(
         self, path: str, *, cwd: str, body: dict[str, Any] | None = None
     ) -> CommandResult:
-        """The raw CLI result, so the delivery path can inspect the exit code."""
-        argv = [self.binary, "api", "POST", path]
-        if body is not None:
-            argv += ["--data", json.dumps(body, separators=(",", ":"))]
-        return self.runner(argv, cwd=cwd, timeout=60.0)
+        """The raw result, so the delivery path can inspect the exit code."""
+        return self._direct_or_cli("POST", path, cwd=cwd, body=body)
 
     def send_synthetic_message(
         self,
@@ -813,6 +1124,42 @@ class OpenCodeClient:
             job for job in data
             if isinstance(job, dict) and job.get("kind", "shell") == "shell" and job.get("status") == "running"
         ]
+
+    def last_cutoff_command(self, session_id: str, *, cwd: str) -> str:
+        """Best-effort name of the shell command cut off when the server died."""
+        try:
+            messages = self.recent_messages(session_id, cwd=cwd, limit=10)
+        except Exception:
+            return ""
+        for msg in reversed(messages):
+            parts = msg.get("parts")
+            if not isinstance(parts, list):
+                info = msg.get("info")
+                if isinstance(info, dict) and isinstance(info.get("parts"), list):
+                    parts = info.get("parts")
+            if not isinstance(parts, list):
+                continue
+            for part in reversed(parts):
+                if not isinstance(part, dict) or str(part.get("type") or "") != "tool":
+                    continue
+                tool = str(part.get("tool") or part.get("name") or "")
+                if tool not in SHELL_TOOL_NAMES:
+                    continue
+                state = part.get("state")
+                if not isinstance(state, dict):
+                    continue
+                status = str(state.get("status") or "")
+                if status not in {"running", "pending", "started"}:
+                    continue
+                inp = state.get("input")
+                if isinstance(inp, dict):
+                    cmd = inp.get("command") or inp.get("cmd") or inp.get("script")
+                    if isinstance(cmd, str) and cmd.strip():
+                        return " ".join(cmd.strip().split())[:300]
+                cmd = state.get("command")
+                if isinstance(cmd, str) and cmd.strip():
+                    return " ".join(cmd.strip().split())[:300]
+        return ""
 
     def interrupt_session(self, session_id: str, *, cwd: str) -> bool:
         result = self.runner(

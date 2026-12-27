@@ -361,6 +361,8 @@ def run_check(
             env=env,
             start_new_session=True,
         )
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.setpriority(os.PRIO_PGRP, proc.pid, 15)
 
         def _drain_output() -> None:
             try:

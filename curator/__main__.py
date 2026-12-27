@@ -442,6 +442,7 @@ def cmd_maintenance(args: argparse.Namespace, store: Store) -> int:
 
 
 def cmd_serve(args: argparse.Namespace, store: Store) -> int:
+    from .harness import ensure_opencode_server
     from .opencode_setup import confine_shell_path
     from .server import serve
 
@@ -450,6 +451,8 @@ def cmd_serve(args: argparse.Namespace, store: Store) -> int:
     shell = confine_shell_path()
     if os.access(shell, os.X_OK):
         os.environ["SHELL"] = str(shell)
+    # Start the opencode server at nice 0 before any job, so a niced client never starts it.
+    ensure_opencode_server()
     serve(args.host, args.port, store=store)
     return 0
 
