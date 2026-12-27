@@ -1854,6 +1854,7 @@ def create_app(
 
     goer = going_live.GoingLive(curator.store, repair_on_base, not_live)
     app.state.goer = goer
+    lander.on_hold = lambda repo: goer.busy == repo
     planner = plan_work.PlanWork(curator.store, job_from_plan, plan_item_stuck)
     app.state.planner = planner
 

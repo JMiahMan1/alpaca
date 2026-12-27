@@ -28,13 +28,17 @@ from .store import Store, utc_now_iso
 log = logging.getLogger("curator.going_live")
 
 #: One look is one request; without signing in GitHub allows 60 an hour for everything.
-LOOK_S = 300.0
+LOOK_S = 420.0
 #: Workflows appear a little after the push.
 SETTLE_S = 150.0
 DEPLOY_TIMEOUT_S = 2400.0
 #: A deploy that failed is tried again this often, this far apart; then a person is told.
 TRIES, AGAIN_S = 3, 600.0
 NEW_FAULTS = 3
+#: So many repairs in a row for the same kind of fault; when it is still there, a person is told.
+REPAIRS = 2
+#: Checks that have no result after this long are told to a person.
+TOO_LONG_S = 4 * 3600.0
 _RED = ("failure", "timed_out", "startup_failure", "action_required")
 _OVER = ("done", "cancelled", "failed", "rejected")
 
@@ -73,7 +77,7 @@ def judge(runs: list[dict[str, Any]], base: str, head: str) -> tuple[str, list[d
     own: dict[str, list[dict[str, Any]]] = dict()
     newest: dict[str, dict[str, Any]] = dict()
     for run in sorted(runs, key=lambda one: str(one.get("created_at") or ""), reverse=True):
-        if run.get("event") != "push":
+        if run.get("event") == "pull_request":
             continue
         name = str(run.get("name") or "")
         if run.get("head_sha") == head:
@@ -102,6 +106,7 @@ class GoingLive:
         self.store, self.repair, self.tell = store, repair, tell
         self.fetch, self.run, self.head, self.now = fetch, run, head, now
         self._parts: dict[Any, bool] = dict()
+        self.busy = ""  # the repository that is going live now: nothing is merged there meanwhile
 
     def tick(self) -> None:
         for repo, base in repositories().items():
@@ -125,11 +130,20 @@ class GoingLive:
             self._remember(repo, seen)
         if self.now() - float(seen["since"]) < SETTLE_S:
             return
-        runs = list(self.fetch(f"/repos/{repo}/actions/runs?per_page=100").get("workflow_runs") or [])
+        # Asked by branch and by commit: the newest runs of all branches together reach back only some hours.
+        runs = [run for part in (f"branch={base}", f"head_sha={head}")
+                for run in self.fetch(f"/repos/{repo}/actions/runs?{part}&per_page=100").get("workflow_runs") or []]
         verdict, red = judge([one for one in runs if not self._left_out_a_part(repo, one, head)], base, head)
         if verdict == "red":
-            return self._repair_once(repo, base, head, seen, f"Make the checks of {base} green again", self._red_points(repo, red))
-        if verdict == "pending" or int(seen["tries"]) >= TRIES:
+            return self._repair_once(repo, base, head, seen, "checks", f"Make the checks of {base} green again", self._red_points(repo, red))
+        if verdict == "pending":
+            if self.now() - float(seen["since"]) > TOO_LONG_S and seen.get("told") != head:
+                seen["told"] = head
+                self._remember(repo, seen)
+                self.tell(repo, f"the checks of {head[:9]} on {base} do not finish, so nothing goes live")
+            return
+        seen["repairs_checks"] = 0
+        if int(seen["tries"]) >= TRIES:
             return
         self._deploy(repo, base, head, command, seen)
 
@@ -151,10 +165,13 @@ class GoingLive:
         seen["tries"] = int(seen["tries"]) + 1
         self._remember(repo, seen)
         log.info("going live of %s: %s, try %d", repo, head[:9], seen["tries"])
+        self.busy = repo
         try:
             code, said = self.run([*command, head], DEPLOY_TIMEOUT_S)
         except Exception as exc:
             code, said = 1, str(exc)
+        finally:
+            self.busy = ""
         lines = [_clean(line) for line in said.splitlines() if line.strip()]
         if code not in (0, NEW_FAULTS):
             why = "; ".join([line for line in lines if "[FAIL]" in line][-3:] or lines[-3:])[:600]
@@ -171,18 +188,32 @@ class GoingLive:
                                (job_id, repo, head, utc_now_iso()))
             self.store.append_event(job_id, "LIVE", dict(sha=head, new_faults=code == NEW_FAULTS))
         if code == NEW_FAULTS:
-            faults = [line for line in lines if line.startswith("NEW FAULT")][:12]
-            self._repair_once(repo, base, head, seen, "Repair new faults in the logs since the last deploy",
-                              ["These lines were not in the logs before the deploy:\n" + "\n".join(faults)])
+            faults = sorted(set(outline(line) for line in lines if line.startswith("NEW FAULT")))[:12]
+            self._repair_once(repo, base, head, seen, "faults", "Repair new faults in the logs since the last deploy",
+                              ["These faults were not in the logs before the deploy (service, level, where; the text itself is"
+                               " private and left out):\n" + "\n".join(faults)])
+        elif seen.get("repairs_faults"):
+            seen["repairs_faults"] = 0
+            self._remember(repo, seen)
 
     # Repairs ------------------------------------------------------------------
 
-    def _repair_once(self, repo: str, base: str, head: str, seen: dict[str, Any], title: str, points: list[str]) -> None:
+    def _repair_once(self, repo: str, base: str, head: str, seen: dict[str, Any], kind: str, title: str, points: list[str]) -> None:
         if seen.get("repaired") == head:
             return
         open_one = self.store.fetchone("SELECT state FROM jobs WHERE id=?", (seen.get("repair_job") or "",))
         if open_one and (open_one["state"] not in _OVER or self._lands(str(seen["repair_job"]))):
             return
+        done = int(seen.get("repairs_" + kind) or 0)
+        if done >= REPAIRS:
+            seen["repaired"] = head
+            self._remember(repo, seen)
+            if done == REPAIRS:
+                seen["repairs_" + kind] = done + 1
+                self._remember(repo, seen)
+                self.tell(repo, f"{title}: {REPAIRS} repairs in a row did not help")
+            return
+        seen["repairs_" + kind] = done + 1
         brief = (
             f"# {title}\n\nSeen on {base} at {head[:9]}.\n\n"
             + "\n".join(f"{number}. {point}" for number, point in enumerate(points[:3], 1))
@@ -194,7 +225,7 @@ class GoingLive:
 
     def _lands(self, job_id: str) -> bool:
         row = self.store.fetchone("SELECT state FROM landings WHERE job_id=?", (job_id,))
-        return bool(row and row["state"] in ("waiting", "checks"))
+        return bool(row and row["state"] not in ("merged", "taken back"))
 
     def _red_points(self, repo: str, red: list[dict[str, Any]]) -> list[str]:
         """What failed, by the name of the test: the notes the checks write beside the run."""
@@ -220,6 +251,13 @@ class GoingLive:
 
     def _remember(self, repo: str, seen: dict[str, Any]) -> None:
         self.store.maintenance_set("going_live:" + repo, json.dumps(seen), utc_now_iso())
+
+
+def outline(line: str) -> str:
+    """A log line without what people wrote in it: a model on the internet may read the brief."""
+    service = re.match(r"NEW FAULT ([\w.-]+)", line)
+    parts = re.findall(r"\b(?:ERROR|CRITICAL|WARNING)\b|\b[A-Z]\w*(?:Error|Exception|Timeout)\b|\b[\w/]+\.py\b(?::\d+)?|(?<![@\w./])(?:services|curator)(?:\.[a-z_]+)+", line[service.end():] if service else line)
+    return " ".join([service[1] + ":" if service else "", *dict.fromkeys(parts)]).strip()
 
 
 def _clean(line: str) -> str:

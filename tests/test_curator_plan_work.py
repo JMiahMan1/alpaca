@@ -80,9 +80,9 @@ def test_what_is_left_of_an_item_gets_its_next_job(place):
     place.job("job_0", "done", "checks")
     assert place.tick() == "job_1" and place.made[1][0] == "Songs", "not merged yet: not the same item again"
     place.job("job_0", "done", "merged")
-    place.text = PLAN.replace("- close them", "- lock them")
+    place.text = PLAN.replace("- close them", "- lock it")
     place.tick()
-    assert place.made[2][0] == "Doors" and "- lock them" in place.made[2][2]
+    assert place.made[2][0] == "Doors" and "- lock it" in place.made[2][2]
 
 
 def test_an_item_that_does_not_move_is_put_aside_until_its_text_changes(place):
@@ -95,6 +95,16 @@ def test_an_item_that_does_not_move_is_put_aside_until_its_text_changes(place):
     assert place.tick() is None and len(place.told) == 1
     place.text = place.text.replace("- close them", "- close them softly")
     assert place.tick() == "job_2"
+
+
+def test_an_item_that_is_only_worded_differently_each_time_does_not_get_jobs_without_end(place):
+    place.text = PLAN.replace("### Songs (ui)\n- louder\n", "")
+    for number in range(20):
+        if not (job := place.tick()):
+            continue
+        place.job(job, "done", "merged")
+        place.text = place.text.replace("- close them", "- close them well") if number % 2 else place.text.replace("- close them well", "- close them")
+    assert len(place.made) <= 4 and len(place.told) == 1
 
 
 def test_off_without_a_plan(place, monkeypatch):

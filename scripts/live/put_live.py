@@ -73,6 +73,8 @@ def newest(place: Path, base: str, sha: str) -> None:
 
 def services_to_deploy(said: str, known: set[str]) -> list[str]:
     """From the deploy script's own comparison of every running image with this commit."""
+    if "running commit is not known" in said or "Dry run complete" not in said:
+        raise NotLive("the deploy script could not say what runs on the host")
     named = re.findall(r"^\[WARN\] Changed but not deployed: (.+)$", said, re.MULTILINE)
     found = [one.strip() for one in named[-1].split(",")] if named else []
     if "adding caddy" in said:
@@ -88,7 +90,7 @@ def sharedllm(env: dict[str, str], sha: str) -> int:
         return run("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, f"cd '{folder}' && {command}")
 
     def faults(words: str) -> set[str]:
-        said = there(f"python3 scripts/check_service_logs.py {words}")
+        said = there(f"python3 scripts/check_service_logs.py --top 100 {words}")
         return set(re.sub(r": \d+x error: ", ": ", line[len("[WARN] logs: "):])
                    for line in said.splitlines() if line.startswith("[WARN] logs: ") and "x error: " in line)
 
@@ -109,6 +111,8 @@ def sharedllm(env: dict[str, str], sha: str) -> int:
         return 0
     before = faults("--since 24h")
     run(deploy, host, folder, *services, cwd=place, show=True)
+    if there("git rev-parse HEAD") != sha:
+        raise NotLive("the base moved during the deploy: another commit is on the host, it is looked at next")
     return new_faults(before, faults(f"--settle 60 --since {since()}"))
 
 
@@ -131,6 +135,7 @@ def alpaca(env: dict[str, str], sha: str) -> int:
     if DRY:
         return 0
     before = container_faults(names, "24h")
+    note.write_text(old + "\n")  # a deploy that fails half way is compared with this again
     if run("git", "rev-parse", "HEAD", cwd=place) != sha:
         run("git", "merge", "-q", "--ff-only", sha, cwd=place)
     for name in names:
@@ -147,7 +152,7 @@ def alpaca(env: dict[str, str], sha: str) -> int:
     note.write_text(sha + "\n")
     if itself:
         with open(HOME / "restart.log", "a") as out:
-            subprocess.Popen([sys.executable, str(HERE / "restart_curator.py")], stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+            subprocess.Popen([sys.executable, str(HERE / "restart_curator.py"), str(place), old, sha], stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
     return new_faults(before, container_faults(names, since()))
 
 

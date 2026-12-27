@@ -113,6 +113,8 @@ class Landing:
         self.fetch, self.address, self.now = fetch, address, now
         self._read: dict[Any, list[dict[str, Any]]] = {}
         self._calls: list[float] = []
+        #: Is this repository going live now? Then its base stays where it is until that is done.
+        self.on_hold: Callable[[str], bool] = lambda repo: False
         self._busy = threading.Lock()  # nobody can take work back while it is being pushed
 
     # What to land ---------------------------------------------------------
@@ -445,7 +447,7 @@ class Landing:
     def _push(self, rows: list[dict[str, Any]], note: str = "", left_out: list[str] | None = None) -> None:
         row = rows[0]
         folder, base = self._folder(row), row["base"]
-        if self._not_any_more(rows):
+        if self._not_any_more(rows) or self.on_hold(row["repo"]):
             return None
         address = self.address(row["repo"])
         current = git(folder, "ls-remote", address, f"refs/heads/{base}").split("\t")[0]

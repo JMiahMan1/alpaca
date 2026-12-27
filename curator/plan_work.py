@@ -6,7 +6,7 @@ The plan is a markdown file in the repository, named by the operator (``CURATOR_
 The job itself looks at the real state first, because it can read the whole code: it takes out of the plan what is
 done and builds at most three points of the rest. When that is merged and something is left of the item, the item
 gets its next job. An item with a line ``Waits for: ...`` waits for a person and is left alone. An item that two jobs
-in a row did not move is put aside, and a person is told.
+in a row did not make shorter is put aside, and a person is told: so no item gets jobs without end.
 """
 from __future__ import annotations
 
@@ -98,15 +98,17 @@ class PlanWork:
             before = known.get(item["key"]) or dict()
             if item["waits"] or before.get("aside") == item["mark"] or not self._over(str(before.get("job") or "")):
                 continue
-            tries = int(before.get("tries") or 0) + 1 if before.get("mark") == item["mark"] else 1
+            size, least = len(item["body"]), int(before.get("least") or 0)
+            fresh = not before or "aside" in before or size < least
+            tries = 1 if fresh else int(before.get("tries") or 0) + 1
             if tries > TRIES:
                 known[item["key"]] = dict(before, aside=item["mark"])
                 self._remember(known)
                 self.tell(str(before["job"]), f"The plan item \"{item['key']}\" did not move in {TRIES} jobs; it is put aside until its text changes.")
                 continue
             name = "plan-" + re.sub(r"[^a-z0-9]+", "-", item["key"].lower())[:40].strip("-") + "-" + head[:7]
-            job = self.submit(repo, base, head, name + (f"-{tries}" if tries > 1 else ""), item["key"], brief_for(item, path))
-            known[item["key"]] = dict(job=job, mark=item["mark"], tries=tries)
+            job = self.submit(repo, base, head, name + (f"-{int(self.now()) % 100000}" if before else ""), item["key"], brief_for(item, path))
+            known[item["key"]] = dict(job=job, mark=item["mark"], tries=tries, least=size if fresh else least)
             self._remember(known)
             log.info("from the plan: %s is %s", item["key"], job)
             self.next = self.now()  # there may be room for another one

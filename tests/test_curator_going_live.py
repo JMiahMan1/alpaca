@@ -116,6 +116,26 @@ def test_a_run_without_the_browser_tests_does_not_hide_that_they_are_red(place):
     assert [one[-1] for one in place.deploys] == [A]
 
 
+def test_two_repairs_that_did_not_help_are_told_to_a_person(place):
+    place.runs = [_run("browser", B, "failure")]
+    for number in range(8):
+        place.head = f"{number}" * 40
+        place.runs = [_run("browser", place.head, "failure")]
+        place.look(3)
+    assert len(place.repairs) == 2 and len(place.told) == 1
+
+
+def test_checks_that_never_finish_are_told_once(place):
+    place.runs = [_run("unit", B, None)]
+    place.look(60)
+    assert not place.deploys and len(place.told) == 1
+
+
+def test_a_brief_carries_no_words_of_the_logs():
+    said = going_live.outline("NEW FAULT gateway: ERROR services.gateway.mail: no login for someone@home.org at http://a:b@home.org ValueError routes/mail.py:88")
+    assert said == "gateway: ERROR services.gateway.mail ValueError routes/mail.py:88"
+
+
 def test_no_second_repair_while_one_is_open(place):
     place.runs = [_run("browser", B, "failure")]
     place.look(2)
@@ -152,8 +172,12 @@ def _script():
 
 def test_services_come_from_the_deploy_scripts_own_comparison():
     said = "[WARN] Caddyfile changed since the running version; adding caddy to the deploy.\n[WARN] Changed but not deployed: ui, gateway, tools\n"
-    assert _script().services_to_deploy(said, set(["ui", "gateway", "caddy"])) == ["ui", "gateway", "caddy"]
-    assert _script().services_to_deploy("[OK] nothing", set(["ui"])) == []
+    assert _script().services_to_deploy(said + "\n[OK] Dry run complete; nothing", set(["ui", "gateway", "caddy"])) == ["ui", "gateway", "caddy"]
+    assert _script().services_to_deploy("[OK] Dry run complete; nothing", set(["ui"])) == []
+    script = _script()
+    for unknown in ("", "[WARN] The host's running commit is not known in this checkout\n[OK] Dry run complete"):
+        with pytest.raises(script.NotLive):
+            script.services_to_deploy(unknown, set(["ui"]))
 
 
 def test_only_faults_that_were_not_there_count(capsys):
