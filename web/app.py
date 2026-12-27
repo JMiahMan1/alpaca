@@ -3627,7 +3627,12 @@ def video_models_api():
     """
     import requests
     try:
-        proxy_url = os.getenv("ALPACA_PROXY_URL", "http://127.0.0.1:11434")
+        proxy_url = os.getenv("ALPACA_PROXY_URL")
+        if not proxy_url:
+            return jsonify({"error": "ALPACA_PROXY_URL environment variable is not set"}), 500
+        proxy_url = proxy_url.strip()
+        if not proxy_url:
+            return jsonify({"error": "ALPACA_PROXY_URL environment variable is empty"}), 500
         resp = requests.get(f"{proxy_url}/v1/videos/models", timeout=5)
         if resp.status_code == 200:
             return jsonify(resp.json())
@@ -3644,7 +3649,12 @@ def video_capabilities_api():
     """
     import requests
     try:
-        proxy_url = os.getenv("ALPACA_PROXY_URL", "http://127.0.0.1:11434")
+        proxy_url = os.getenv("ALPACA_PROXY_URL")
+        if not proxy_url:
+            return jsonify({"error": "ALPACA_PROXY_URL environment variable is not set"}), 500
+        proxy_url = proxy_url.strip()
+        if not proxy_url:
+            return jsonify({"error": "ALPACA_PROXY_URL environment variable is empty"}), 500
         resp = requests.get(f"{proxy_url}/v1/videos/capabilities", timeout=5)
         if resp.status_code == 200:
             return jsonify(resp.json())
@@ -3727,7 +3737,12 @@ def video_generate_api():
         if ref_audios:
             form_data["ref_audios"] = ref_audios
 
-        proxy_url = os.getenv("ALPACA_PROXY_URL", "http://127.0.0.1:11434")
+        proxy_url = os.getenv("ALPACA_PROXY_URL")
+        if not proxy_url:
+            return jsonify({"error": "ALPACA_PROXY_URL environment variable is not set"}), 500
+        proxy_url = proxy_url.strip()
+        if not proxy_url:
+            return jsonify({"error": "ALPACA_PROXY_URL environment variable is empty"}), 500
         resp = requests.post(f"{proxy_url}/v1/videos/generations", data=form_data, files=files, timeout=300)
         return jsonify(resp.json()), resp.status_code
     except Exception as e:

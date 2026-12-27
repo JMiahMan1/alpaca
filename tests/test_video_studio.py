@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
+import os
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -411,6 +412,7 @@ def _venv_site_packages() -> list[str]:
 
 @pytest.fixture()
 def web():
+    os.environ.setdefault("ALPACA_PROXY_URL", "http://127.0.0.1:11434")
     for path in _venv_site_packages():
         if path not in sys.path:
             sys.path.append(path)
