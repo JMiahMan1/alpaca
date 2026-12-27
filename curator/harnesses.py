@@ -66,13 +66,13 @@ class HarnessInfo:
             return "unknown"
         # Claude Code stores its OAuth credentials when signed in
         if self.id == "claude_code":
-            auth_file = Path.home() / ".claude" / "credentials.json"
+            auth_file = Path.home() / ".claude" / ".credentials.json"
             if auth_file.exists():
                 return "yes"
             return "no"
         # Codex stores its credentials when signed in
         if self.id == "codex":
-            auth_file = Path.home() / ".codex" / "credentials.json"
+            auth_file = Path.home() / ".codex" / "auth.json"
             if auth_file.exists():
                 return "yes"
             return "no"

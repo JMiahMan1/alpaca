@@ -5,16 +5,20 @@ does not reuse PI's or Cline's transport.
 
 Verified against the installed ``codex exec --help`` output:
 
-- Headless run: ``codex exec --json [--model MODEL]`` with the prompt on stdin
-  (or as the trailing argument). ``--json`` prints events to stdout as JSONL;
-  each line is one event object. The session id and token usage are read from
-  those events.
-- Resume the same session: ``codex exec resume --json SESSION_ID`` with the
-  prompt on stdin (or after the session id).
+- Headless run: ``codex exec --json --sandbox workspace-write -C <folder>
+  [--model MODEL] -`` with the prompt on stdin (``-``). ``--json`` prints
+  events to stdout as JSONL; each line is one event object. The session id and
+  token usage are read from those events. No ``--timeout`` flag exists;
+  Curator ends the process at its own time limit.
+- Resume the same session: ``codex exec resume <ID> --json -`` with the prompt
+  on stdin. Shared options go before the word ``resume``.
+- Sessions live under ``~/.codex/sessions/<year>/<month>/<day>/rollout-*.jsonl``;
+  ``CODEX_SESSIONS_DIR`` overrides the search root.
+- Signed in: ``~/.codex/auth.json``.
 
 Keys come from Codex's own stored config (for example the credentials in
-``~/.codex/credentials.json``). Curator never passes a key on the command line
-and never logs one.
+``~/.codex/auth.json``). Curator never passes a key on the command line and
+never logs one.
 """
 
 from __future__ import annotations
@@ -34,7 +38,7 @@ from .harness import CommandResult, RunHandle, canonical, subprocess_runner
 DEFAULT_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
 
 #: Auth marker file: present when Codex is signed in.
-DEFAULT_AUTH_FILE = Path.home() / ".codex" / "credentials.json"
+DEFAULT_AUTH_FILE = Path.home() / ".codex" / "auth.json"
 
 
 def codex_command(
@@ -52,13 +56,14 @@ def codex_command(
     raw = (os.environ.get("CODEX_BIN") or "").strip()
     bin_name = raw or "codex"
     if resume and session_id:
-        argv = [bin_name, "exec", "resume", "--json", str(session_id)]
+        argv = [bin_name, "exec", "resume", str(session_id), "--json", "-"]
+        if model:
+            argv = [bin_name, "exec", "--model", model, "resume", str(session_id), "--json", "-"]
     else:
-        argv = [bin_name, "exec", "--json"]
-    if model:
-        argv.extend(["--model", model])
-    if timeout_s is not None and timeout_s > 0:
-        argv.extend(["--timeout", str(int(timeout_s))])
+        argv = [bin_name, "exec", "--json", "--sandbox", "workspace-write", "-C", cwd]
+        if model:
+            argv.extend(["--model", model])
+        argv.append("-")
     return argv
 
 
@@ -76,7 +81,14 @@ def _sessions_dir() -> Path:
 
 
 def _session_path(session_id: str) -> Path:
-    return _sessions_dir() / f"{session_id}.jsonl"
+    sid = str(session_id or "").strip()
+    sessions_root = _sessions_dir()
+    # Sessions live under <sessions>/<year>/<month>/<day>/rollout-*.jsonl
+    for root in sessions_root.rglob(f"rollout-*{sid}*.jsonl"):
+        return root
+    for root in sessions_root.rglob(f"{sid}.jsonl"):
+        return root
+    return sessions_root / f"{sid}.jsonl"
 
 
 def _read_session_file(session_id: str) -> list[dict[str, Any]]:
@@ -227,7 +239,7 @@ class CodexClient:
         if not sessions_dir.is_dir():
             return []
         sessions: list[dict[str, Any]] = []
-        for path in sorted(sessions_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
+        for path in sorted(sessions_dir.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
             items = _read_session_file(path.stem)
             header = _session_header(items)
             session_id = str(_session_id_from_event(header) or path.stem or "").strip()

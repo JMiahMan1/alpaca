@@ -3,18 +3,20 @@
 This drives the local ``claude`` CLI (Anthropic Claude Code) in headless mode.
 It does not reuse PI's or Cline's transport.
 
-Verified against the published ``claude`` CLI help:
+Verified against the installed ``claude`` CLI help:
 
-- Headless run: ``claude -p --stream-json [--resume SESSION]`` with the prompt
-  on stdin. ``--stream-json`` emits NDJSON events to stdout; each line is one
-  event object with a ``type`` field. The session id and token usage are read
-  from those events.
-- Resume the same session: add ``--resume <session-id>``.
-- Sessions live under ``~/.claude/sessions`` (``CLAUDE_SESSIONS_DIR`` overrides
-  it); each session is one JSONL file named ``<session-id>.jsonl``.
+- Headless run: ``claude -p --output-format stream-json --verbose
+  --permission-mode acceptEdits [--model MODEL] [--resume SESSION]`` with the
+  prompt on stdin. ``--output-format stream-json`` emits NDJSON events to
+  stdout; each line is one event object with a ``type`` field. The session id
+  and token usage are read from those events. ``--stream-json`` and
+  ``--timeout`` do not exist; Curator ends the process at its own time limit.
+- Sessions live under ``~/.claude/projects/<folder with / as ->/<session
+  id>.jsonl``; ``CLAUDE_SESSIONS_DIR`` overrides the search root.
+- Signed in: ``~/.claude/.credentials.json``.
 
 Keys come from Claude Code's own stored config (for example the OAuth
-credentials in ``~/.claude/credentials.json``). Curator never passes a key on
+credentials in ``~/.claude/.credentials.json``). Curator never passes a key on
 the command line and never logs one.
 """
 
@@ -32,10 +34,10 @@ from typing import Any
 from .harness import CommandResult, RunHandle, canonical, subprocess_runner
 
 #: Default directory holding per-session JSONL files.
-DEFAULT_SESSIONS_DIR = Path.home() / ".claude" / "sessions"
+DEFAULT_SESSIONS_DIR = Path.home() / ".claude" / "projects"
 
 #: Auth marker file: present when Claude Code is signed in.
-DEFAULT_AUTH_FILE = Path.home() / ".claude" / "credentials.json"
+DEFAULT_AUTH_FILE = Path.home() / ".claude" / ".credentials.json"
 
 
 def claude_command(
@@ -44,25 +46,20 @@ def claude_command(
     session_id: str = "",
     cwd: str = "",
     timeout_s: int | None = None,
-    stream_json: bool = True,
 ) -> list[str]:
     """Build the argv for one Claude Code headless run.
 
-    The prompt is passed on stdin so it never appears in argv.
+    The prompt is passed on stdin so it never appears in argv. The process
+    is ended by Curator, not by a --timeout flag, so no --timeout is emitted.
     """
     raw = (os.environ.get("CLAUDE_BIN") or "").strip()
     bin_name = raw or "claude"
-    argv = [bin_name, "-p"]
-    if stream_json:
-        argv.append("--stream-json")
+    argv = [bin_name, "-p", "--output-format", "stream-json", "--verbose",
+           "--permission-mode", "acceptEdits"]
+    if model:
+        argv.extend(["--model", model])
     if session_id:
         argv.extend(["--resume", str(session_id)])
-    if timeout_s is not None and timeout_s > 0:
-        argv.extend(["--timeout", str(int(timeout_s))])
-    if model:
-        # Claude Code selects its model per session/config; the --model flag is
-        # accepted by some builds and ignored by others, never fatal here.
-        argv.extend(["--model", model])
     return argv
 
 
@@ -70,6 +67,14 @@ def _claude_env() -> dict[str, str]:
     env = dict(os.environ)
     env.setdefault("CLAUDE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
     return env
+
+
+def _project_folder(cwd: str) -> str:
+    """Folder under projects/ holding one session's JSONL.
+
+    Claude Code stores sessions as ``<projects>/<folder with / as ->/<id>.jsonl``.
+    """
+    return (cwd or "").replace("/", "-")
 
 
 def _sessions_dir() -> Path:
@@ -80,7 +85,12 @@ def _sessions_dir() -> Path:
 
 
 def _session_path(session_id: str) -> Path:
-    return _sessions_dir() / f"{session_id}.jsonl"
+    sid = str(session_id or "").strip()
+    sessions_root = _sessions_dir()
+    # Sessions live under <projects>/<project folder>/<id>.jsonl
+    for root in sessions_root.rglob(f"{sid}.jsonl"):
+        return root
+    return sessions_root / f"{sid}.jsonl"
 
 
 def _read_session_file(session_id: str) -> list[dict[str, Any]]:
@@ -232,7 +242,7 @@ class ClaudeCodeClient:
         if not sessions_dir.is_dir():
             return []
         sessions: list[dict[str, Any]] = []
-        for path in sorted(sessions_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
+        for path in sorted(sessions_dir.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
             items = _read_session_file(path.stem)
             header = _session_header(items)
             session_id = str(header.get("id") or path.stem or "").strip()
@@ -396,7 +406,7 @@ class ClaudeCodeClient:
 
         The ``prompt`` is passed on stdin so it never appears in argv.
         """
-        argv = claude_command(model=model, session_id=session_id, cwd=cwd, timeout_s=int(timeout), stream_json=True)
+        argv = claude_command(model=model, session_id=session_id, cwd=cwd)
         return subprocess_runner(
             argv,
             cwd=cwd,
@@ -421,7 +431,7 @@ class ClaudeCodeClient:
         """
         lhs = Path(log_path) if log_path else None
         lhs.parent.mkdir(parents=True, exist_ok=True) if lhs else None
-        argv = claude_command(model=model, session_id=session_id, cwd=cwd, stream_json=True)
+        argv = claude_command(model=model, session_id=session_id, cwd=cwd)
         lhs_open = None
         try:
             lhs_open = lhs.open("ab") if lhs else None
