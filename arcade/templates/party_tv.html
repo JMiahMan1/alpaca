@@ -1044,11 +1044,12 @@
   }, 10000);
 
 /* ---------- end-game menu (shared: see /static/tv_end_menu.js) ---------- */
+  // This is the only S.onKey handler for this page (party TV has no other
+  // key actions); menu gets first chance, Back opens the menu.
   var menu = TVEndMenu.init({
     stage: S,
     endPath: function () { return "/api/party/rooms/" + encodeURIComponent(code) + "/end"; }
   });
-
 
   S.onKey(function (key) {
     if (menu.handleKey(key)) return true;
