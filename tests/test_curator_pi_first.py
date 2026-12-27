@@ -229,3 +229,42 @@ def test_pi_first_routes_watch_reads_and_hints_to_pi_for_pi_sessions(tmp_path):
         ("opencode", "recent_messages", oc_id),
         ("opencode", "send_synthetic_message", oc_id),
     ]
+
+
+def test_concurrent_jobs_sharing_route_never_steal_or_interrupt_each_others_session(tmp_path):
+    """Two jobs sharing one route_id must never inherit or quiesce each other's session."""
+    from curator.router import PlanEntry
+    from curator.supervisor import Supervisor
+
+    interrupted: list[tuple[str, str]] = []
+
+    class _FakeHarness:
+        def interrupt_session(self, session_id: str, *, cwd: str) -> bool:
+            interrupted.append((session_id, cwd))
+            return True
+
+    store = Store(tmp_path / "curator.db")
+    sup = Supervisor(store, _FakeHarness(), lambda *a, **k: None)
+    route = {"id": "route_shared", "native_id": "nvidia/poolside/laguna-xs-2.1"}
+    entry_a = PlanEntry(route=route, provider="nvidia")
+    entry_b = PlanEntry(route=route, provider="nvidia")
+
+    # Job A recorded its session on the shared route, then Job B overwrote _last_session[route_id].
+    entry_a.last_session_id = "01a2b62e-e45d-7a40-9b4d-1a9e21b0bf26"
+    entry_a.last_worktree = "/wt/weather"
+    sup._last_session_by_job[("job_a", "route_shared")] = (entry_a.last_session_id, "/wt/weather")
+
+    entry_b.last_session_id = "01a2b63c-9adc-764b-be7c-bc482cece83b"
+    entry_b.last_worktree = "/wt/mailcow"
+    sup._last_session_by_job[("job_b", "route_shared")] = (entry_b.last_session_id, "/wt/mailcow")
+    sup._last_session["route_shared"] = (entry_b.last_session_id, "/wt/mailcow")
+
+    assert sup._own_last_session("job_a", entry_a, "/wt/weather") == entry_a.last_session_id
+    assert sup._own_last_session("job_b", entry_b, "/wt/mailcow") == entry_b.last_session_id
+    # A third job with no session yet on this route gets "" rather than MailCow's session.
+    entry_c = PlanEntry(route=route, provider="nvidia")
+    assert sup._own_last_session("job_c", entry_c, "/wt/other") == ""
+
+    # Quiescing Job A interrupts Job A's session only, never Job B's.
+    sup.interrupt_last_session(entry_a)
+    assert interrupted == [(entry_a.last_session_id, "/wt/weather")]

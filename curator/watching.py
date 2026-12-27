@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import tempfile
 from collections.abc import Iterable
@@ -413,9 +414,26 @@ class Refused:
         return {"refused": self.reason}
 
 
+_SKIP_WALK_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__", "dist", "test-results", ".pytest_cache"})
+
+
 def _mentioned_files(text: str) -> list[str]:
     """Paths an answer names, as written: a file it claims the folder has."""
-    return re.findall(r"[\w./-]+\.(?:py|js|ts|tsx|jsx|html|css|json|md|yml|yaml|toml)", text or "")
+    return re.findall(r"[\w./-]+\.(?:tsx|jsx|yaml|py|js|ts|html|css|json|md|yml|toml)\b", text or "")
+
+
+def _file_exists_in_worktree(worktree: str, path: str) -> bool:
+    """True when ``path`` exists in ``worktree`` (direct path, or unique basename if given without a folder)."""
+    root = Path(worktree)
+    if (root / path).exists():
+        return True
+    if "/" in path or "\\" in path:
+        return False
+    for _dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_WALK_DIRS]
+        if path in filenames:
+            return True
+    return False
 
 
 def check_answer(raw: str, facts: Facts, worktree: str) -> Verdict | Refused:
@@ -438,7 +456,7 @@ def check_answer(raw: str, facts: Facts, worktree: str) -> Verdict | Refused:
     if not cause:
         return Refused("no cause was given")
     for path in _mentioned_files(cause + " " + str(data.get("hint") or "")):
-        if not (Path(worktree) / path).exists():
+        if not _file_exists_in_worktree(worktree, path):
             return Refused(f"the file {path!r} does not exist in the folder")
     hint = ""
     if action == "tell_job":

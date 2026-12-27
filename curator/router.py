@@ -179,6 +179,10 @@ class PlanEntry:
     cooldown_until: float = 0.0
     failure_count: int = 0
     last_failure_class: str = ""
+    # Per-entry session tracking so concurrent jobs sharing a route_id never
+    # quiesce or inherit each other's sessions.
+    last_session_id: str = ""
+    last_worktree: str = ""
 
     @property
     def route_id(self) -> str:
