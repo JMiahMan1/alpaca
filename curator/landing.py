@@ -39,6 +39,8 @@ LOOK_S = 180.0
 #: A workflow may appear a little after the push; green before this is not yet all.
 SETTLE_S = 90.0
 NO_CHECKS_S = 900.0
+#: The base branch's run is waited on for at most this long before the work goes on without it.
+BASE_WAIT_S = 45 * 60.0
 TOO_LONG_S = 3 * 3600.0
 _RED = {"failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"}
 _AGAINST = ("rejected", "ai_issues_found", "sent_back", "needs_fixes")
@@ -49,7 +51,7 @@ SAME_WORK_BACK = 3
 
 _UNCHANGED = ", and nothing was changed since"
 
-Fetch = Callable[..., Any]
+Fetch = Callable[[str], Any]
 SendBack = Callable[[dict[str, Any], str, list[str]], None]
 
 
@@ -63,13 +65,8 @@ def repositories() -> dict[str, str]:
     return found
 
 
-def read_github(path: str, method: str = "GET", data: Any = None) -> Any:
-    headers = {"Accept": "application/vnd.github+json"}
-    body = None
-    if method == "POST" and data is not None:
-        body = json.dumps(data).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    request = urllib.request.Request("https://api.github.com" + path, data=body, headers=headers, method=method)
+def read_github(path: str) -> Any:
+    request = urllib.request.Request("https://api.github.com" + path, headers={"Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(request, timeout=30) as answer:
         return json.load(answer)
 
@@ -245,45 +242,51 @@ class Landing:
         age, repo = self.now() - float(row["pushed_at"] or 0), row["repo"]
         runs = self._runs(repo, row["merged_sha"])
         red = [run for run in runs if run.get("conclusion") in _RED]
+        merge_note = ""
         if red:
             if not row["tries"]:
                 # Once more on the newest base: a test that fails now and then is not this work's fault.
                 self.store.execute("UPDATE landings SET tries=1 WHERE job_id=?", (row["job_id"],))
                 return self._set(row, "waiting", "the checks failed once and run again")
-            # Read each failed check's log: failing test names and the last 60
-            # lines. A check that also fails on the base branch is reported as
-            # such, not blamed on the job.
+            # A check that is red on the base branch too is not this job's fault: it is left out and
+            # the merge goes on as if it had passed. A check whose base run is missing, or still
+            # running (at most 45 minutes), is this job's to fix. Only the text is limited to three.
             base_runs = {str(run.get("name") or ""): run for run in self._runs(repo, str(row["base_sha"] or ""))}
-            points = [self._why(repo, run, base_runs.get(str(run.get("name") or ""))) for run in red[:3]]
-            return self._back(row, "the checks failed twice", points)
+            here_red: list[dict[str, Any]] = []
+            base_red: list[str] = []
+            waiting: list[str] = []
+            for run in red:
+                name = str(run.get("name") or "")
+                base_run = base_runs.get(name)
+                if base_run and base_run.get("status") != "completed" and age < BASE_WAIT_S:
+                    waiting.append(name)
+                    continue
+                if base_run and base_run.get("conclusion") in _RED:
+                    base_red.append(name)
+                    continue
+                here_red.append(run)
+            if waiting:
+                # The base branch's run is not finished: stay in "checks". After 45 minutes
+                # the work goes on without it, which here means the red check is this job's.
+                return
+            if not here_red:
+                # Every red check is already red on the base: go on as if it had passed.
+                merge_note = "already red on the base: " + ", ".join(base_red[:3])
+            else:
+                points = [self._why(repo, run) for run in here_red[:3]]
+                return self._back(row, "the checks failed twice", points)
         if not runs and age > NO_CHECKS_S:
-            # No checks started: try to start the workflow by hand before
-            # asking a person. The first time, dispatch a workflow run and
-            # look again; only then stop.
             if any(event.get("sha") == row["sha"] and event.get("detail") == _SENT_AGAIN for event in self._events(row["job_id"])):
                 return self._stop(row, "no checks started for it, twice")
-            self._start_workflow(repo, row)
-            return self._set(row, "waiting", _SENT_AGAIN)  # merged anew: a new commit, so GitHub hears of it again
+            return self._set(row, "waiting", _SENT_AGAIN)
         if not runs or any(run.get("status") != "completed" for run in runs):
             return self._stop(row, "its checks do not finish") if age > TOO_LONG_S else None
         if age < SETTLE_S:
             return None
-        self._push(row)
+        self._push(row, merge_note)
         return None
 
-    def _start_workflow(self, repo: str, row: dict[str, Any]) -> None:
-        """Try to start a check workflow by hand via GitHub workflow dispatch."""
-        try:
-            workflows = self.fetch(f"/repos/{repo}/actions/workflows") or {}
-            for wf in workflows.get("workflows") or []:
-                if str(wf.get("state") or "") == "active":
-                    self.fetch(f"/repos/{repo}/actions/workflows/{wf['id']}/dispatches",
-                               method="POST", data={"ref": row["base"]})
-                    break
-        except Exception as exc:  # the name alone still helps
-            log.info("could not start a workflow by hand: %s", str(exc)[:200])
-
-    def _push(self, row: dict[str, Any]) -> None:
+    def _push(self, row: dict[str, Any], note: str = "") -> None:
         folder, base = self._folder(row), row["base"]
         if self._not_any_more(row):
             return None
@@ -295,58 +298,56 @@ class Landing:
             return None  # A push now would stop the checks of the base branch.
         # Without force: if somebody was faster, this is refused and the next pass starts again.
         git(folder, "push", "-q", address, f"{row['merged_sha']}:refs/heads/{base}")
-        return self._done(row, row["merged_sha"], f"on {base}")
+        return self._done(row, row["merged_sha"], f"on {base}, {note}" if note else f"on {base}")
 
     # Helpers ------------------------------------------------------------------
 
     def _runs(self, repo: str, sha: str) -> list[dict[str, Any]]:
         return list(self.fetch(f"/repos/{repo}/commits/{sha}/check-runs?per_page=100").get("check_runs") or [])
 
-    def _why(self, repo: str, run: dict[str, Any], base_run: dict[str, Any] | None = None) -> str:
+    def _why(self, repo: str, run: dict[str, Any]) -> str:
         name = str(run.get("name") or "a check")
-        # A check that also fails on the base branch is not this job's fault.
-        if base_run and base_run.get("conclusion") in _RED:
-            return f"The check \"{name}\" also fails on the base branch before this work is merged; it is not this job's fault."
+        msg = f'The check "{name}" fails on this work merged with the newest base.'
 
-        # Read the full check run for its output log.
+        # Read the check's log: failing test names and the last 60 lines.
         output = ""
         try:
             full = self.fetch(f"/repos/{repo}/check-runs/{run['id']}") or {}
             out = full.get("output") or {}
             output = str(out.get("text") or "")
-        except Exception:
-            pass
-
-        # Failing test names from the log.
-        failing: list[str] = []
-        for line in output.splitlines():
-            upper = line.upper()
-            if "FAILED" in upper:
-                for token in line.split():
-                    if "::" in token or (token.endswith(".py") and "FAILED" in upper):
-                        failing.append(token.strip())
-                        break
-        failing = list(dict.fromkeys(failing))
-
-        # Last 60 lines of the check log.
-        tail_lines = output.splitlines()[-60:]
-        tail = "\n".join(tail_lines)
-
-        msg = f'The check "{name}" fails on this work merged with the newest base.'
-        if failing:
-            msg += f" Failing tests: {', '.join(failing[:10])}."
-        if tail:
-            msg += f" Last lines of the check log: {tail}"
-        msg += " Find out why with the project's own tests and repair the cause, not the test."
+        except Exception as exc:
+            log.info("no log for a failed check %s: %s", name, str(exc)[:200])
+        if output:
+            failing: list[str] = []
+            for line in output.splitlines():
+                upper = line.upper()
+                if "FAILED" in upper:
+                    for token in line.split():
+                        if "::" in token or (token.endswith(".py") and "FAILED" in upper):
+                            if token.strip() not in failing:
+                                failing.append(token.strip())
+                            break
+            if failing:
+                msg += f" Failing tests: {', '.join(failing[:10])}."
+            tail = "\n".join(output.splitlines()[-60:])
+            if tail:
+                msg += f" Last lines of the check log: {tail}"
+        else:
+            log.info("no log for a failed check: %s", name)
 
         # Also include failure annotations.
         try:
-            for note in self.fetch(f"/repos/{repo}/check-runs/{run['id']}/annotations"):
-                if note.get("annotation_level") == "failure":
-                    msg += f" {note.get('path')}:{note.get('start_line')} {str(note.get('message'))[:200]}"
-        except Exception:
-            pass
-
+            lines = []
+            for note in self.fetch(f"/repos/{repo}/check-runs/{run['id']}/annotations") or []:
+                if note.get("annotation_level") == "failure" and len(lines) < 6:
+                    lines.append(f"{note.get('path')}:{note.get('start_line')} {str(note.get('message'))[:600]}")
+            if lines:
+                msg += " " + " | ".join(lines)
+            else:
+                log.info("no failure details for a failed check: %s", name)
+        except Exception as exc:  # the network or GitHub: looked at again on the next pass
+            log.info("no failure details for a failed check %s: %s", name, str(exc)[:200])
+        msg += " Find out why with the project's own tests and repair the cause, not the test."
         return msg
 
     def _folder(self, row: dict[str, Any]) -> str:

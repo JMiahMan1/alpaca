@@ -597,7 +597,7 @@ function renderNowItem(job, options) {
 // "Fix it, keep the work" button. Jobs rejected before reasons were required
 // show "No reason was recorded"; a reason is never invented here.
 function rejectionBlock(job) {
-    if (!job || job.state !== 'rejected') return '';
+    if (!job || (job.state !== 'rejected' && job.state !== 'cancelled')) return '';
     const id = escapeHtml(job.id || '');
     const rejection = job.rejection || {};
     const reason = String(rejection.reason || 'No reason was recorded');
