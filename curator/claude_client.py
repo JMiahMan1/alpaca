@@ -154,6 +154,12 @@ def _read_session_file(session_id: str) -> list[dict[str, Any]]:
 
 
 def _session_header(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Read the session header from stream-json events or a recorded session file.
+
+    A recorded Claude session has no header row: the session id, cwd and model
+    sit at the top level of the first ``user``/``assistant`` rows.
+    """
+    draft = {"id": "", "cwd": "", "model": ""}
     for item in items:
         if item.get("type") == "session":
             return item
@@ -164,6 +170,26 @@ def _session_header(items: list[dict[str, Any]]) -> dict[str, Any]:
                 "cwd": item.get("cwd") or "",
                 "model": item.get("model") or "",
             }
+        if item.get("type") not in ("user", "assistant"):
+            continue
+        if not draft["id"]:
+            for key in ("sessionId", "session_id", "id", "conversationId", "conversation_id"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    draft["id"] = val
+                    break
+        if not draft["cwd"]:
+            val = item.get("cwd")
+            if isinstance(val, str) and val.strip():
+                draft["cwd"] = val
+        if not draft["model"]:
+            msg = item.get("message")
+            msg = msg if isinstance(msg, dict) else {}
+            val = msg.get("model") or item.get("model")
+            if isinstance(val, str) and val.strip():
+                draft["model"] = val
+    if draft["id"] or draft["cwd"] or draft["model"]:
+        return {key: value for key, value in draft.items() if value}
     return {}
 
 

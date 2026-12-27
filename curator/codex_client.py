@@ -151,21 +151,61 @@ def _read_session_file(session_id: str) -> list[dict[str, Any]]:
 
 
 def _session_header(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Read the session header from either the stream-json events or a rollout file.
+
+    A recorded rollout row is ``session_meta``/``turn_context`` with the values
+    inside ``payload``; the stream-json events put them at the top level.
+    """
+    draft = {"id": "", "cwd": "", "model": "", "started": ""}
     for item in items:
-        if item.get("type") in ("session", "thread", "system_message"):
+        kind = item.get("type")
+        payload = item.get("payload")
+        payload = payload if isinstance(payload, dict) else {}
+        if kind in ("session", "thread", "system_message"):
             return item
-        if item.get("type") == "thread.started":
+        if kind == "thread.started":
             # Stream-json thread start event carries thread_id/cwd.
             return {
                 "id": item.get("thread_id") or item.get("id") or "",
                 "cwd": item.get("cwd") or "",
                 "model": item.get("model") or "",
             }
+        if kind == "session_meta":
+            for key in ("id", "session_id", "thread_id"):
+                val = payload.get(key) if payload.get(key) is not None else item.get(key)
+                if isinstance(val, str) and val.strip() and not draft["id"]:
+                    draft["id"] = val
+            for key in ("cwd", "directory"):
+                val = payload.get(key) if payload.get(key) is not None else item.get(key)
+                if isinstance(val, str) and val.strip() and not draft["cwd"]:
+                    draft["cwd"] = val
+            for key in ("model", "model_provider"):
+                val = payload.get(key) if payload.get(key) is not None else item.get(key)
+                if isinstance(val, str) and val.strip() and key == "model" and not draft["model"]:
+                    draft["model"] = val
+            raw = payload.get("timestamp") or item.get("timestamp")
+            if isinstance(raw, str) and raw.strip() and not draft["started"]:
+                draft["started"] = raw
+        elif kind == "turn_context" and not draft["model"]:
+            val = payload.get("model") or item.get("model")
+            if isinstance(val, str) and val.strip():
+                draft["model"] = val
+    if draft["id"] or draft["cwd"] or draft["model"]:
+        return {key: value for key, value in draft.items() if value}
     return {}
 
 
 def _tokens_from_event(event: dict[str, Any]) -> dict[str, int] | None:
-    usage = event.get("usage") or event.get("tokens") or {}
+    payload = event.get("payload")
+    payload = payload if isinstance(payload, dict) else {}
+    usage = (
+        event.get("usage")
+        or event.get("tokens")
+        or payload.get("usage")
+        or payload.get("tokens")
+        or payload.get("info")
+        or {}
+    )
     if not isinstance(usage, dict):
         usage = {}
     found: dict[str, int] = {}
@@ -185,8 +225,12 @@ def _tokens_from_event(event: dict[str, Any]) -> dict[str, int] | None:
 def _session_updated_ms(items: list[dict[str, Any]], session_id: str) -> int:
     best = 0
     for item in items:
+        payload = item.get("payload")
+        payload = payload if isinstance(payload, dict) else {}
         for key in ("timestamp", "ts", "time", "updated_at", "created_at"):
             raw = item.get(key)
+            if raw is None:
+                raw = payload.get(key)
             if isinstance(raw, (int, float)):
                 best = max(best, int(raw))
             elif isinstance(raw, str) and raw.strip():
@@ -202,8 +246,12 @@ def _session_updated_ms(items: list[dict[str, Any]], session_id: str) -> int:
 
 
 def _session_id_from_event(item: dict[str, Any]) -> str | None:
+    payload = item.get("payload")
+    payload = payload if isinstance(payload, dict) else {}
     for key in ("id", "session_id", "sessionId", "thread_id", "threadId", "conversation_id"):
         val = item.get(key)
+        if not (isinstance(val, str) and val.strip()):
+            val = payload.get(key)
         if isinstance(val, str) and val.strip():
             return val
     return None
@@ -212,14 +260,34 @@ def _session_id_from_event(item: dict[str, Any]) -> str | None:
 def _text_parts(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     parts: list[dict[str, Any]] = []
     for item in items:
-        if item.get("type") == "message.delta":
+        kind = item.get("type")
+        payload = item.get("payload")
+        payload = payload if isinstance(payload, dict) else {}
+        if kind == "message.delta":
             delta = item.get("delta")
             if isinstance(delta, dict):
                 text = delta.get("text") or delta.get("message") or ""
                 if isinstance(text, str) and text.strip():
                     parts.append({"type": "text", "text": text.strip()})
             continue
-        if item.get("type") not in ("message", "system_message"):
+        if kind == "response_item":
+            # A recorded rollout message row: role and content live in payload.
+            if payload.get("type") != "message":
+                continue
+            role = str(payload.get("role") or "")
+            if role not in ("user", "assistant"):
+                continue
+            content = payload.get("content")
+            if isinstance(content, str) and content.strip():
+                parts.append({"type": "text", "text": content.strip()})
+            elif isinstance(content, list):
+                for chunk in content:
+                    if isinstance(chunk, dict):
+                        text = chunk.get("text") or chunk.get("content")
+                        if isinstance(text, str) and text.strip():
+                            parts.append({"type": "text", "text": text.strip()})
+            continue
+        if kind not in ("message", "system_message"):
             continue
         content = item.get("content")
         if isinstance(content, str) and content.strip():
