@@ -181,17 +181,33 @@ def test_finishing_without_a_change_is_not_finished(world):
     assert len(world.sent_back) == 1, "a job at work is left alone"
     world.store.execute("UPDATE jobs SET state='done'")
     world.later()
-    _job, why, points = world.sent_back[1]
-    assert "nothing was changed" in why
-    assert points[0].startswith("You finished without a new commit") and "test_x.py:3 assert 1 == 2" in points[0]
+    assert len(world.sent_back) == 1 and world.state in ("waiting", "checks"), "its checks run once more first"
+    for _ in range(4):
+        world.later()
+    assert world.state == "sent back" and len(world.sent_back) == 2
 
     world.approve(number=3)
     world.later()
-    assert len(world.sent_back) == 3 and world.sent_back[2][2] == points, "the same words, not piled up"
+    _job, why, points = world.sent_back[2]
+    assert "nothing was changed" in why
+    assert points[0].startswith("You finished without a new commit") and "test_x.py:3 assert 1 == 2" in points[0]
     world.approve(number=4)
     world.later()
     assert world.state == "needs a person" and "3 times" in world.stopped[0][1]
     assert len(world.sent_back) == 3
+
+
+def test_work_that_had_nothing_to_repair_lands_when_the_base_is_well_again(world):
+    """The base's own fault sent it back. The job rightly changed nothing, and would have gone round for ever."""
+    world.runs = "failure"
+    for _ in range(4):
+        world.later()
+    assert world.state == "sent back"
+    world.runs = "success"
+    world.approve(number=2)
+    for _ in range(3):
+        world.later()
+    assert world.state == "merged" and len(world.sent_back) == 1
 
 
 def test_a_new_commit_after_going_back_is_landed(world):

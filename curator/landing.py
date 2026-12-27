@@ -62,6 +62,8 @@ CALLS_AN_HOUR = 30
 _EXIT_CODE = re.compile(r"^Process completed with exit code \d+\.?$")
 
 _UNCHANGED = ", and nothing was changed since"
+_FAILED_TWICE = "the checks failed twice"
+_CHECKED_ANEW = "the job found nothing to repair, so its checks run once more"
 
 Fetch = Callable[[str], Any]
 SendBack = Callable[[dict[str, Any], str, list[str]], None]
@@ -171,6 +173,11 @@ class Landing:
             before = [event for event in self._events(row["job_id"])
                       if event.get("state") == "sent back" and event.get("sha") == row["sha"]]
             if not before or int(before[-1].get("round") or 0) >= int(row["approved_round"]):
+                continue
+            if row["detail"].startswith(_FAILED_TWICE) and not any(
+                    event.get("sha") == row["sha"] and event.get("detail") == _CHECKED_ANEW for event in self._events(row["job_id"])):
+                # The job found nothing to repair. It may be right: the fault can be the base's, and gone by now.
+                self._set(row, "waiting", _CHECKED_ANEW, tries=0, merged_sha="", queued_at=utc_now_iso())
                 continue
             if len(before) >= SAME_WORK_BACK:
                 self._stop(row, f"it was sent back {len(before)} times and nothing was changed: {row['detail']}")
@@ -344,7 +351,7 @@ class Landing:
                 if pending and age < BASE_WAIT_S:
                     return  # The base branch's own run may still show the same failures.
                 points = [self._why(repo, run, tests, unsure) for run, tests in blamed[:3]]
-                return self._back(row, "the checks failed twice", points)
+                return self._back(row, _FAILED_TWICE, points)
             # Every failure is on the base branch too: go on as if it had passed, and write down what was left out.
             merge_note = "already red on the base: " + ", ".join(str(run.get("name") or "") for run in red[:3])
         if not runs and age > NO_CHECKS_S:
