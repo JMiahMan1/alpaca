@@ -4108,13 +4108,24 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
             syncBodyLock();
         }
 
+        // Curator's page has no use for the model controls: there they stay closed until
+        // the person opens them, which counts for this visit and for no other view.
+        let onCurator = false;
+        let curatorHidden = true;
+
         function setDesktopHidden(hidden) {
             if (grid) grid.classList.toggle('sidebar-hidden', hidden);
             if (desktopBtn) {
                 desktopBtn.setAttribute('aria-expanded', hidden ? 'false' : 'true');
                 desktopBtn.textContent = hidden ? '☰ Show Controls' : '☰ Hide Controls';
             }
-            try { localStorage.setItem('alpaca-desktop-sidebar-hidden', hidden ? '1' : '0'); } catch(e) {}
+        }
+
+        function switchDesktopHidden() {
+            const hidden = !(grid && grid.classList.contains('sidebar-hidden'));
+            setDesktopHidden(hidden);
+            if (onCurator) curatorHidden = hidden;
+            else try { localStorage.setItem('alpaca-desktop-sidebar-hidden', hidden ? '1' : '0'); } catch(e) {}
         }
 
         function renderMobileSubnav(tabName) {
@@ -4197,7 +4208,7 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
                 }
                 setSheetOpen(false);
                 syncBodyLock();
-                setDesktopHidden(savedDesk === '1');
+                setDesktopHidden(onCurator ? curatorHidden : savedDesk === '1');
             }
         }
 
@@ -4214,7 +4225,13 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
         if (mobileBtn) mobileBtn.addEventListener('click', () => setMobileDrawerOpen(!sidebar.classList.contains('drawer-open')));
         if (closeDrawerBtn) closeDrawerBtn.addEventListener('click', () => setMobileDrawerOpen(false));
         if (backdrop) backdrop.addEventListener('click', () => setMobileDrawerOpen(false));
-        if (desktopBtn) desktopBtn.addEventListener('click', () => setDesktopHidden(!(grid && grid.classList.contains('sidebar-hidden'))));
+        if (desktopBtn) desktopBtn.addEventListener('click', switchDesktopHidden);
+        document.addEventListener('tabChanged', (event) => {
+            const now = event.detail === 'curator';
+            if (now === onCurator) return;
+            onCurator = now;
+            if (!mq.matches) syncLayout();
+        });
         // The view title and the All Views dock button both open the quick switcher
         // (the old sheet stays as the fallback when nav.js is not loaded).
         function openViewPicker() {

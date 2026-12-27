@@ -295,6 +295,12 @@ def _direct_api_result(method: str, path: str, *, body: dict[str, Any] | None = 
             fresh_pid = _service_pid(fresh) if fresh else pid
             if not _process_alive(fresh_pid):
                 raise _ServiceGone("opencode service process is not running") from None
+            if fresh and _service_address(fresh) and fresh_pid != pid:
+                # Another caller brought the server back while this one was refused: ask the new one.
+                try:
+                    return _direct_http_once(method, _service_address(fresh) + path, _service_password(fresh), body=data)
+                except (_ServiceAuthError, urllib.error.URLError, ConnectionError, OSError):
+                    pass
             raise RuntimeError("try again in a moment: opencode server is not answering") from None
 
     try:
