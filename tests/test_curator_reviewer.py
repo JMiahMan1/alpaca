@@ -1772,3 +1772,80 @@ def test_the_reviewer_is_asked_whether_tests_reach_what_they_name(path, asked):
     prompt = build_review_prompt({"brief": "x", "diff": f"--- a/{path}\n+++ b/{path}\n@@ -0,0 +1 @@\n+x\n", "lessons": "\n\n## Lessons\nL1"})
     assert ("Do the tests reach what they name" in prompt) is asked
     assert prompt.index("## Lessons") < prompt.index("## Brief")
+
+
+def test_empty_needs_fixes_falls_back_to_next_reviewer(tmp_path, monkeypatch):
+    """A reviewer returning needs_fixes with zero issues and zero broken lessons
+    (for example refusing an excerpt) must trigger AI_REVIEW_FALLBACK instead of
+    queueing an empty fixup round."""
+    import curator.api as api_mod
+
+    store = make_store(tmp_path)
+    wt = init_worktree(tmp_path / "wt")
+    base = git_head(wt)
+    commit_file(wt, "change.txt", "changed\n", "change it")
+    job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=str(wt))
+    store.append_event(job_id, "ATTEMPT_STARTED", {"route_id": "test-route"})
+    routes = [
+        FakeRoute("duckai/gpt-6-luna", rating=9.0, privacy_class="hosted", free=True),
+        FakeRoute("freepi/deepseek-v4.1-flash", rating=8.5, privacy_class="hosted", free=True),
+    ]
+    monkeypatch.setattr(api_mod, "rank_reviewer_routes", lambda curator, job, *, limit=MAX_REVIEWER_ATTEMPTS: routes[:limit])
+    calls = []
+    curator = CuratorAPI(store, harness=FakeHarness(worktree=str(wt)))
+    curator.review_executor = _scripted_executor(
+        calls,
+        [
+            '{"verdict": "needs_fixes", "summary": "I cannot complete a reliable review from the excerpt.", "issues": []}',
+            '{"verdict": "approved", "summary": "Looks good.", "issues": []}',
+        ],
+    )
+
+    result = curator.ai_review_job(job_id, auto_fixup=True)
+
+    assert result["status"] == "approved"
+    assert result["reviewer_model"] == "freepi/deepseek-v4.1-flash"
+    assert len(calls) == 2
+    events = store.events(job_id)
+    fallbacks = [e for e in events if e["type"] == "AI_REVIEW_FALLBACK"]
+    assert len(fallbacks) == 1
+    assert fallbacks[0]["payload"]["reason"] == "empty_findings"
+    assert not any(e["type"] == "AI_FIXUP_QUEUED" for e in events)
+    assert not any(e["type"] == "AI_REVIEW_FINDINGS" for e in events)
+
+
+def test_rest_the_route_cools_siblings_on_account_wide_exhaustion(tmp_path):
+    store = make_store(tmp_path)
+    seed_route(
+        store, "route_cf_1", provider_id="opencode", native_id="cloudflare-workers-ai/@cf/a",
+        model_id="m_cf_1", privacy_class="hosted", free=1, access_type="api",
+        context_tokens=65536, enabled=1, tombstoned=0, tool_support=1, vision=0, modalities_json='["text"]',
+    )
+    seed_route(
+        store, "route_cf_2", provider_id="opencode", native_id="cloudflare-workers-ai/@cf/b",
+        model_id="m_cf_2", privacy_class="hosted", free=1, access_type="api",
+        context_tokens=65536, enabled=1, tombstoned=0, tool_support=1, vision=0, modalities_json='["text"]',
+    )
+    seed_route(
+        store, "route_nv_1", provider_id="opencode", native_id="nvidia/c",
+        model_id="m_nv_1", privacy_class="hosted", free=1, access_type="api",
+        context_tokens=65536, enabled=1, tombstoned=0, tool_support=1, vision=0, modalities_json='["text"]',
+    )
+    store.execute("UPDATE routes SET concurrency_group='account:cloudflare' WHERE id IN ('route_cf_1','route_cf_2')")
+    store.execute("UPDATE routes SET concurrency_group='account:nvidia' WHERE id='route_nv_1'")
+
+    curator = CuratorAPI(store, harness=FakeHarness(worktree=str(tmp_path)))
+    route_cf_1 = dict(store.fetchone("SELECT * FROM routes WHERE id='route_cf_1'"))
+    curator._rest_the_route(
+        route_cf_1,
+        "quota_exhausted",
+        "AiError: you have used up your daily free allocation of 10,000 neurons",
+    )
+
+    h1 = store.fetchone("SELECT cooldown_until, last_failure_class FROM route_health WHERE route_id='route_cf_1'")
+    h2 = store.fetchone("SELECT cooldown_until, last_failure_class FROM route_health WHERE route_id='route_cf_2'")
+    h3 = store.fetchone("SELECT cooldown_until, last_failure_class FROM route_health WHERE route_id='route_nv_1'")
+    assert h1 is not None and h1["cooldown_until"] is not None
+    assert h2 is not None and h2["cooldown_until"] is not None
+    assert h3 is None
+

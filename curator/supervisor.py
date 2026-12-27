@@ -74,6 +74,7 @@ from .router import (
     TerminalResult,
     account_scope,
     group_spent_evidence,
+    is_account_wide_exhaustion,
     rotate_after_throttle,
 )
 from .scheduler import JobView, LaneScheduler, LeaseManager, urgency
@@ -3028,9 +3029,12 @@ class Supervisor:
                                 "verification_reasons": reasons,
                             }
                     if classification in THROTTLE_SCOPE_STATES:
-                        remaining, skipped = rotate_after_throttle(remaining, entry, classification)
+                        detail = str(outcome.terminal.detail or "")
+                        remaining, skipped = rotate_after_throttle(remaining, entry, classification, detail=detail)
                         # Apply throttle at the narrowest proven scope
-                        if classification in {"rate_limited", "capacity_limited", "quota_exhausted", "credit_error"}:
+                        if classification in {"quota_exhausted", "credit_error"} and is_account_wide_exhaustion(detail):
+                            throttled_groups.add(entry.concurrency_group)
+                        elif classification in {"rate_limited", "capacity_limited", "quota_exhausted", "credit_error"}:
                             # Only this model: the others of its service are asked themselves.
                             throttled_groups.add(entry.route_id)
                         elif classification == "auth_error":
