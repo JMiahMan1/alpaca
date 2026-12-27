@@ -151,6 +151,12 @@ def fresh_room_codes() -> None:
 
 
 @pytest.fixture(autouse=True)
+def no_running_opencode_server(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Curator's own machine has an OpenCode server at work: a test never finds it."""
+    monkeypatch.setattr("curator.harness.SERVICE_JSON_PATH", tmp_path / "no-service.json")
+
+
+@pytest.fixture(autouse=True)
 def family_results_of_their_own(tmp_path):
     """Every finished match is kept: a test's matches stay in the test."""
     results = pytest.importorskip("arcade.results")
