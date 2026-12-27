@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 from datetime import datetime
@@ -39,6 +40,42 @@ DEFAULT_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
 
 #: Auth marker file: present when Codex is signed in.
 DEFAULT_AUTH_FILE = Path.home() / ".codex" / "auth.json"
+
+
+def _codex_binary_path() -> str:
+    """Resolve the codex binary path from CODEX_BIN env or default."""
+    raw = (os.environ.get("CODEX_BIN") or "").strip()
+    return raw or "codex"
+
+
+def _check_codex_installed() -> bool:
+    """Check if the codex binary is installed and available in PATH."""
+    return shutil.which(_codex_binary_path()) is not None
+
+
+def _check_codex_signed_in() -> bool:
+    """Check if Codex is signed in (auth file exists)."""
+    return _claude_auth_file().is_file()  # Reuse the same helper for consistency
+
+
+def _claude_auth_file() -> Path:
+    """The sign-in marker path, resolved now so a changed HOME is honoured."""
+    return Path.home() / ".claude" / ".credentials.json"
+
+
+def _check_codex_availability() -> tuple[bool, str]:
+    """Check installation and sign-in status.
+    
+    Returns:
+        tuple of (is_available, plain_message)
+        is_available is True when both checks pass.
+        plain_message says "not installed", "not signed in", or "" when available.
+    """
+    if not _check_codex_installed():
+        return (False, "not installed")
+    if not _check_codex_signed_in():
+        return (False, "not signed in")
+    return (True, "")
 
 
 def codex_command(
@@ -423,7 +460,11 @@ class CodexClient:
         """Run a one-shot Codex headless call and return a CommandResult.
 
         The ``prompt`` is passed on stdin so it never appears in argv.
+        Returns a plain CommandResult with exit code 1 when not installed or not signed in.
         """
+        available, message = _check_codex_availability()
+        if not available:
+            return CommandResult([], 1, "", message)
         argv = codex_command(model=model, session_id=session_id, cwd=cwd, timeout_s=int(timeout), resume=bool(session_id))
         return subprocess_runner(
             argv,
@@ -446,7 +487,11 @@ class CodexClient:
 
         The prompt is passed on stdin so it is not exposed in argv. The process
         exits when its turn finishes; the supervisor is responsible for timeout.
+        Raises RuntimeError with plain message when not installed or not signed in.
         """
+        available, message = _check_codex_availability()
+        if not available:
+            raise RuntimeError(message)
         lhs = Path(log_path) if log_path else None
         lhs.parent.mkdir(parents=True, exist_ok=True) if lhs else None
         argv = codex_command(model=model, session_id=session_id, cwd=cwd, resume=bool(session_id))
