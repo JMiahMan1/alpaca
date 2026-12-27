@@ -16,11 +16,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
-import os
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
