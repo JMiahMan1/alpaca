@@ -1674,6 +1674,8 @@ automatic try is left or possible; only then is it listed in `/api/reviews` and 
 Separately, one attempt stops after 30 minutes (`CURATOR_MAX_RUNTIME_S`). While it still changes files or
 commits, it gets up to three times that.
 
+- **Frozen after first token**: if a step has produced a first token, no tool is running, and nothing was streamed for 60 seconds (`POST_FIRST_TOKEN_STALL_S`), the supervisor interrupts it, counts it as slow for that model (`SLOW_ROUTE`, reason `frozen_after_first_token`), and goes on with the next model in the same session. A running tool (a long test) is not touched, and the wait for a first word keeps its own rule. A step whose newest message is already complete is not treated as frozen. One frozen answer does not cool the model for 900 seconds; repeated slowness is what puts a model behind the quick ones.
+
 On escalation the watchdog emits a durable `JOB_WATCHDOG` warning event with the
 reason(s) and counters, then marks the job `needs_human` with a `JOB_NEEDS_HUMAN`
 event (only when the job is still in the observed running/queued state, so a
@@ -1830,6 +1832,7 @@ Both endpoints require the normal token check when `CURATOR_TOKEN` is set. Weeks
 The Curator tab includes a "Costs" subtab showing:
 
 - **Overall KPIs**: Paid (real spend), Would Have Cost (commercial equivalent), Saved (difference), Tokens, Attempts, Jobs.
+- **Saved in all header**: The "Saved in all" amount at the top of the Curator page is the overall total across all recorded jobs since recording began (the same totals as `GET /api/costs`), not a sum over the currently shown job list. The server keeps this total for 60 seconds and renews it in the background, so no page view waits for the full costs scan. The amount is the same regardless of the jobs list limit and does not fall when new jobs arrive or old jobs leave the list.
 - **Period selector**: Today, 7 days, 30 days, All time, Custom dates (kept in URL for deep linking).
 - **Breakdown selector**: Day, Week, Month, Model, Provider, Project, Job, Kind (sorted by date for time groupings, by cost for others).
 - **Stacked bar chart**: Daily/weekly tokens split by model (top 6 models with fixed colours, rest as "Other"), with legend, hover values, and keyboard-focusable tooltips.

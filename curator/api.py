@@ -1973,6 +1973,58 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             "coverage": coverage,
         }
 
+    def costs_overall(self, *, ttl_seconds: float = 60.0) -> dict[str, Any]:
+        """Overall cost totals across all recorded jobs, cached and refreshed in background.
+
+        The dashboard header uses this instead of summing a limited job list so the
+        shown amount never depends on the list window. The totals come from the same
+        computation as costs() with no filters. Refresh runs in the background so no
+        page view waits for the full costs() scan.
+        """
+        now = time.monotonic()
+        cached = getattr(self, "_costs_overall_cache", None)
+        if cached is not None:
+            at, value = cached
+            if now - at < max(0.0, float(ttl_seconds)):
+                return dict(value)
+            # Stale: return stale value now, refresh in background.
+            self._refresh_costs_overall_async()
+            return dict(value)
+        # No value yet: kick off background refresh and return empty totals.
+        self._refresh_costs_overall_async()
+        return {
+            "total_tokens": {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0},
+            "total_actual_cost_usd": 0.0,
+            "total_would_have_cost_usd": 0.0,
+            "saved_usd": 0.0,
+        }
+
+    def _refresh_costs_overall_async(self) -> None:
+        lock = getattr(self, "_costs_overall_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._costs_overall_lock = lock
+        if not lock.acquire(blocking=False):
+            return  # refresh already in progress
+
+        def run() -> None:
+            try:
+                overall = self.costs()["overall"]
+                value = {
+                    "total_tokens": dict(overall.get("tokens") or {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0}),
+                    "total_actual_cost_usd": float(overall.get("paid_usd") or 0.0),
+                    "total_would_have_cost_usd": float(overall.get("would_have_cost_usd") or 0.0),
+                    "saved_usd": float(overall.get("saved_usd") or 0.0),
+                }
+                self._costs_overall_cache = (time.monotonic(), value)
+            except Exception:
+                log.exception("background costs_overall refresh failed")
+            finally:
+                lock.release()
+
+        thread = threading.Thread(target=run, name="curator-costs-overall", daemon=True)
+        thread.start()
+
     def _empty_overall(self) -> dict[str, Any]:
         return {
             "paid_usd": 0.0,

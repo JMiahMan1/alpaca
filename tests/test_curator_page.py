@@ -688,19 +688,25 @@ assert.equal(c.queuedReasonCategory('something_else'), 'something else');
     )
 
 
-def test_cost_summary_from_jobs_fallback():
+def test_header_saved_in_all_uses_overall_summary_not_job_list():
     run_node(
         """
-const summary = c.costSummaryFromJobs([
-  {tokens: {input: 100, output: 20, reasoning: 0, cache_read: 0, cache_write: 0, total: 120}, would_have_cost_usd: 0.01},
-  {tokens: {input: 10, output: 5, reasoning: 0, cache_read: 0, cache_write: 0, total: 15}, would_have_cost_usd: null, would_have_cost_rate_kind: 'unpriced'},
-  {tokens: {total: 0}, would_have_cost_usd: null},
-]);
-assert.equal(summary.total_tokens.total, 135);
-assert.equal(summary.total_tokens.input, 110);
-assert.equal(summary.total_would_have_cost_usd, 0.01);
-assert.equal(summary.priced_jobs, 1);
-assert.equal(summary.unpriced_jobs, 1);
+// The header must show the server-provided overall total, not a sum over the
+// visible job list. A small list must not shrink the amount.
+const jobs = [
+  {state: 'done', tokens: {input: 1, output: 1, reasoning: 0, cache_read: 0, cache_write: 0, total: 2}, would_have_cost_usd: 0.001},
+];
+const overall = {total_tokens: {input: 100, output: 50, reasoning: 0, cache_read: 0, cache_write: 0, total: 150}, total_would_have_cost_usd: 0.5};
+const html = c.renderNowSummary(jobs, {}, overall);
+assert.match(html, /Saved in all/);
+assert.match(html, /~\\$0\\.50/);
+assert.match(html, /150 tok/);
+assert.doesNotMatch(html, /~\\$0\\.001/);
+
+// When no overall summary is provided, do not invent a total by summing jobs.
+const noSummary = c.renderNowSummary(jobs, {}, null);
+assert.doesNotMatch(noSummary, /Saved in all/);
+assert.doesNotMatch(noSummary, /~\\$0\\.001/);
 """
     )
 
@@ -832,7 +838,7 @@ const html = c.renderNowSummary([
   {state: 'running', model: 'opencode/a', model_provider_id: 'opencode', tokens: {total: 1000}, would_have_cost_usd: 0.5},
   {state: 'queued', model: 'openrouter/d', model_provider_id: 'openrouter', queued_reason: 'Provider capacity', queued_reason_code: 'provider_capacity', queue_position: 1},
 ], {awaiting_review_count: 0}, {total_tokens: {total: 1000}, total_would_have_cost_usd: 0.5});
-assert.match(html, /Saved ~\\$0\\.50/);
+assert.match(html, /Saved in all ~\\$0\\.50/);
 assert.match(html, /1k tok/);
 assert.match(html, /curator-queued-summary-btn/);
 assert.match(html, /queued: 1/);

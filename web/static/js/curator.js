@@ -676,7 +676,7 @@ function renderRecentItem(job) {
 // awaiting-review count. Empty when nothing is active, so the strip vanishes.
 function renderNowSummary(jobs, health, summaryCost) {
     const breakdown = providerBreakdown(jobs, health);
-    const cost = summaryCost || costSummaryFromJobs(jobs || []);
+    const cost = summaryCost || null;
     const totalTokens = (cost && cost.total_tokens) || {};
     const totalTok = Number(totalTokens.total) || 0;
     const totalWould = cost && cost.total_would_have_cost_usd;
@@ -685,8 +685,8 @@ function renderNowSummary(jobs, health, summaryCost) {
     const pills = [];
     if (showCost) {
         const wouldValue = Number(totalWould) || 0;
-        const tooltip = 'Estimated commercial value of tokens used on free/local models. Actual spend: $0.00.';
-        pills.push(`<span class="curator-pill curator-cost curator-cost-saved" title="${escapeHtml(tooltip)}">Saved ~${escapeHtml(formatUsd(wouldValue))} (${escapeHtml(formatTokens(totalTok))} tok)</span>`);
+        const tooltip = 'Estimated commercial value of tokens used on free/local models since recording began. Actual spend: $0.00.';
+        pills.push(`<span class="curator-pill curator-cost curator-cost-saved" title="${escapeHtml(tooltip)}">Saved in all ~${escapeHtml(formatUsd(wouldValue))} (${escapeHtml(formatTokens(totalTok))} tok)</span>`);
     }
     breakdown.running.forEach((row) => {
         pills.push(`<span class="curator-pill curator-throttled" title="running now">${escapeHtml(row.provider)}: ${row.count}</span>`);
@@ -708,32 +708,7 @@ function renderNowSummary(jobs, health, summaryCost) {
     return html;
 }
 
-function costSummaryFromJobs(jobs) {
-    const totalTokens = { input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0, total: 0 };
-    let totalWouldHaveCostUsd = 0;
-    let pricedJobs = 0;
-    let unpricedJobs = 0;
-    (jobs || []).forEach((job) => {
-        const tokens = (job && job.tokens) || {};
-        const total = Number(tokens.total) || 0;
-        ['input', 'output', 'reasoning', 'cache_read', 'cache_write', 'total'].forEach((key) => {
-            totalTokens[key] += Number(tokens[key]) || 0;
-        });
-        const would = job ? job.would_have_cost_usd : null;
-        if (would === null || would === undefined) {
-            if (total > 0) unpricedJobs += 1;
-        } else {
-            totalWouldHaveCostUsd += Number(would) || 0;
-            pricedJobs += 1;
-        }
-    });
-    return {
-        total_tokens: totalTokens,
-        total_would_have_cost_usd: Math.round(totalWouldHaveCostUsd * 1000000) / 1000000,
-        priced_jobs: pricedJobs,
-        unpriced_jobs: unpricedJobs,
-    };
-}
+
 
 function jobCostPill(job) {
     if (!job) return '';
@@ -1104,7 +1079,6 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {
     formatUsd,
     formatTokens,
     queuedReasonCategory,
-    costSummaryFromJobs,
     jobCostPill,
     pricingBadge,
     isActive,
@@ -2043,7 +2017,7 @@ if (typeof document !== 'undefined') {
             const parts = splitJobs(jobs);
             const routes = (payload.routes && payload.routes.routes) || [];
             const jobsSummary = (payload.jobs && payload.jobs.summary) || null;
-            const costSummary = (jobsSummary && jobsSummary.cost) ? jobsSummary.cost : costSummaryFromJobs(jobs);
+            const costSummary = (jobsSummary && jobsSummary.cost) ? jobsSummary.cost : null;
             const pricingSummary = payload.pricingSummary || { models: [] };
             const health = payload.health || {};
             const providerStatus = payload.providerStatus || {};

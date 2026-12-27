@@ -2485,14 +2485,9 @@ def create_app(
             raise HTTPException(status_code=422, detail="body must be a JSON object")
         return submit_job_payload(body)
 
-    def _jobs_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    def _jobs_summary(rows: list[dict[str, Any]], *, overall_cost: dict[str, Any] | None = None) -> dict[str, Any]:
         running_by_provider: dict[str, int] = {}
         queued = 0
-        total_tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0}
-        total_actual_cost_usd = 0.0
-        total_would_have_cost_usd = 0.0
-        priced_jobs = 0
-        unpriced_jobs = 0
         for row in rows:
             state = row.get("state")
             if state in ("requested", "queued"):
@@ -2500,30 +2495,14 @@ def create_app(
             elif state in ("running", "cancelling", "paused_checking", "starting"):
                 provider = str(row.get("provider") or row.get("model_provider_id") or "unknown")
                 running_by_provider[provider] = running_by_provider.get(provider, 0) + 1
-            tokens = row.get("tokens") or {}
-            for key in ("input", "output", "reasoning", "cache_read", "cache_write", "total"):
-                total_tokens[key] += int(tokens.get(key) or 0)
-            total_actual_cost_usd += float(row.get("actual_cost_usd") or 0.0)
-            would = row.get("would_have_cost_usd")
-            if would is None:
-                # Count as unpriced only when there were tokens to price? If no tokens, it's not "unpriced job".
-                if int((tokens or {}).get("total") or 0) > 0:
-                    unpriced_jobs += 1
-            else:
-                total_would_have_cost_usd += float(would)
-                priced_jobs += 1
+        if overall_cost is None:
+            overall_cost = curator.costs_overall()
         return {
             "running_by_provider": running_by_provider,
             "provider_counts": running_by_provider,
             "queued": queued,
             "running_total": sum(running_by_provider.values()),
-            "cost": {
-                "total_tokens": total_tokens,
-                "total_actual_cost_usd": round(total_actual_cost_usd, 6),
-                "total_would_have_cost_usd": round(total_would_have_cost_usd, 6),
-                "priced_jobs": priced_jobs,
-                "unpriced_jobs": unpriced_jobs,
-            },
+            "cost": overall_cost,
         }
 
     @app.get("/api/jobs", dependencies=auth)

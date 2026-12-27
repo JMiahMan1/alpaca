@@ -130,6 +130,9 @@ REFUSED_STATES = ROUTE_COOLDOWN_STATES | frozenset({"too_large", "safety_blocked
 # Watchdog defaults from the reference runner: five minutes quiet is a check,
 # a running shell tool is exempt up to 45 minutes.
 STALL_SECS = 300
+# A model that already produced a first token but then went silent is frozen.
+# Give it one minute, not the full stall window, unless a tool is running.
+POST_FIRST_TOKEN_STALL_S = 60
 WATCHDOG_POLL_S = 60
 TOOL_MAX_SECS = 2700
 HEARTBEAT_S = 600
@@ -716,6 +719,29 @@ def provider_wait(message: dict[str, Any] | None, now: float) -> str:
     return text if max(until, parse_reset(text, now) or 0.0) - now > PROVIDER_WAIT_S else ""
 
 
+def has_first_token(message: dict[str, Any] | None) -> bool:
+    """True when the message has recorded a first token time."""
+    if not isinstance(message, dict):
+        return False
+    time_data = message.get("time")
+    if not isinstance(time_data, dict):
+        return False
+    return isinstance(time_data.get("firstToken"), (int, float))
+
+
+def message_is_complete(message: dict[str, Any] | None) -> bool:
+    """True when the newest message is already complete (not still streaming)."""
+    if not isinstance(message, dict):
+        return False
+    time_data = message.get("time")
+    if isinstance(time_data, dict):
+        completed = time_data.get("completed")
+        if isinstance(completed, (int, float)) and completed > 0:
+            return True
+    finish = message.get("finish")
+    return isinstance(finish, str) and bool(finish.strip())
+
+
 def first_word_wait_s(message: dict[str, Any] | None, now: float) -> float:
     """Calculate the wait time for a model's first word.
 
@@ -813,12 +839,16 @@ class StallWatchdog:
         self.saw_output = False
         #: The last message a continued session already had: not this model's.
         self.baseline = ""
+        #: Set when a model produced a first token but then went silent with no
+        #: tool running. The supervisor treats this as a slow/frozen route.
+        self.frozen_after_first_token = False
 
     def reset(self) -> None:
         self.last_fingerprint = ""
         self.last_change = self.clock()
         self.checked = False
         self.saw_output = False
+        self.frozen_after_first_token = False
 
     def read_message(self, session_id: str, cwd: str) -> dict[str, Any] | None:
         return self.client.last_message(session_id, cwd=cwd)
@@ -857,7 +887,12 @@ class StallWatchdog:
             self.saw_output = True
             return WatchDecision.PROGRESS
         quiet = now - self.last_change
-        if quiet < self.stall_secs:
+        frozen_after_first_token = (
+            quiet >= POST_FIRST_TOKEN_STALL_S
+            and has_first_token(message)
+            and not message_is_complete(message)
+        )
+        if quiet < self.stall_secs and not frozen_after_first_token:
             return WatchDecision.PROGRESS
         diagnosis = message_diagnosis(message, now)
         tool_secs = running_shell_tool_secs(message, now)
@@ -878,6 +913,8 @@ class StallWatchdog:
                 self.last_background_secs = background
                 return WatchDecision.EXEMPT_TOOL
         # A running subagent stuck on 429s is a stall, not a long task.
+        frozen = frozen_after_first_token and quiet < self.stall_secs
+        self.frozen_after_first_token = frozen
         self._last_diagnosis = Diagnosis(
             session_id=session_id,
             fingerprint=fingerprint,
@@ -886,7 +923,7 @@ class StallWatchdog:
             running_task_age=diagnosis.get("running_task_age"),
             evidence=diagnosis,
         )
-        if self.checked:
+        if self.checked or frozen:
             return WatchDecision.STALL
         self.checked = True
         return WatchDecision.CHECK
@@ -3831,6 +3868,24 @@ class Supervisor:
                     # killing the client alone leaves the server session alive.
                     if not self._halt_attempt(job, state, handle):
                         raise WriterSurvived(job_id)
+                    if watchdog.frozen_after_first_token:
+                        # The model started answering but then went silent with no
+                        # tool running. Count it as slow for this model and move on
+                        # to the next model in the same session. No 900s cool-down:
+                        # one frozen answer is counted as slow; repeated slowness is
+                        # what puts a model behind the quick ones.
+                        state.slow_route = True
+                        self.emit(
+                            job_id,
+                            "SLOW_ROUTE",
+                            {
+                                "native_id": state.entry.native_id,
+                                "session_id": state.session_id,
+                                "reason": "frozen_after_first_token",
+                                "quiet_s": round(diagnosis.quiet_s, 1) if diagnosis else 0,
+                            },
+                        )
+                        return False, True
                     if not watchdog.saw_output:
                         # The model never produced a word: a provider that
                         # accepts the request and never streams. A restart
