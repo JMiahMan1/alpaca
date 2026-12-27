@@ -510,6 +510,53 @@ function elapsedText(startedAt, nowMs) {
     return formatDuration(Math.max(0, Math.floor((now - then) / 1000)));
 }
 
+// "Dec 26, 6:14 PM" in the viewer's own time zone; the year only when it is
+// not the present one. timeZone is injectable so the tests can fix the place.
+function dayAndTime(iso, nowMs, timeZone) {
+    const when = new Date(iso || '');
+    if (!iso || Number.isNaN(when.getTime())) return '';
+    const now = new Date(nowMs == null ? Date.now() : nowMs);
+    const options = { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' };
+    if (timeZone) options.timeZone = timeZone;
+    if (when.getFullYear() !== now.getFullYear()) options.year = 'numeric';
+    return when.toLocaleString('en-US', options).replace(/\u202f/g, ' ');
+}
+
+function timeTag(word, iso, nowMs, timeZone) {
+    const text = dayAndTime(iso, nowMs, timeZone);
+    if (!text) return '';
+    return `<span>${word} <time datetime="${escapeHtml(iso)}" title="${escapeHtml(new Date(iso).toLocaleString())}">${escapeHtml(text)}</time></span>`;
+}
+
+// When a job started, how long it has been going and when it ended. The start
+// is the job's first attempt: a change of model does not begin it again.
+function jobTimesLine(job, options) {
+    const opts = options || {};
+    const nowMs = opts.nowMs == null ? Date.now() : opts.nowMs;
+    const started = job.started_at || '';
+    const parts = [];
+    if (!started) {
+        parts.push(timeTag('Added', job.created_at, nowMs, opts.timeZone));
+        if (!job.ended_at) parts.push('<span>not started yet</span>');
+    } else {
+        parts.push(timeTag('Started', started, nowMs, opts.timeZone));
+        if (!job.ended_at) {
+            const word = isQueuedState(job.state) ? 'so far' : 'running for';
+            const clock = `<strong class="curator-elapsed" data-started-at="${escapeHtml(started)}">${escapeHtml(elapsedText(started, nowMs))}</strong>`;
+            parts.push(`<span>${word === 'so far' ? `${clock} so far` : `${word} ${clock}`}</span>`);
+        }
+    }
+    if (job.ended_at) {
+        parts.push(timeTag('Finished', job.ended_at, nowMs, opts.timeZone));
+        if (started) {
+            const took = (new Date(job.ended_at).getTime() - new Date(started).getTime()) / 1000;
+            if (Number.isFinite(took)) parts.push(`<span>took <strong>${escapeHtml(formatDuration(took))}</strong></span>`);
+        }
+    }
+    const line = parts.filter(Boolean).join('');
+    return line ? `<div class="curator-job-times">${line}</div>` : '';
+}
+
 // One Now card item: the full operational picture (provider, model, harness,
 // kind, lane/priority, worktree basename, state, elapsed, attempts, commits,
 // wait reason, last commit) with the cancel action beside it and a hidden
@@ -522,8 +569,6 @@ function renderNowItem(job, options) {
     const title = escapeHtml((job.title || '').trim() || job.id || '');
     const fullModel = job.model != null ? String(job.model) : '';
     const model = escapeHtml(shortModel(job.model) || fullModel);
-    const started = job.started_at || '';
-    const elapsed = escapeHtml(elapsedText(started, nowMs));
     const attempts = Number(job.attempts) || 0;
     const commits = Number(job.commits) || 0;
     const subject = escapeHtml(commitSubject(job));
@@ -551,7 +596,6 @@ function renderNowItem(job, options) {
         queuedPill,
         turnedBackBadge(job),
         landingBadge(job),
-        `<span class="curator-muted">elapsed <span class="curator-elapsed" data-started-at="${escapeHtml(started)}">${elapsed}</span></span>`,
         `<span class="curator-muted">attempts ${attempts}</span>`,
         commits > 0 ? `<span class="curator-pill curator-ok">commits ${commits}</span>` : '',
         continuesBadge(job),
@@ -567,6 +611,7 @@ function renderNowItem(job, options) {
                 <span class="curator-now-title">${title}</span>
                 ${commits > 0 ? `<span class="curator-pill curator-ok">commits ${commits}</span>` : ''}
             </div>
+            ${jobTimesLine(job, { nowMs })}
             <div class="curator-now-meta">${[
                 providerBadge(job),
                 `<button type="button" class="curator-model curator-model-link" data-model-id="${escapeHtml(fullModel)}" title="${escapeHtml(fullModel)}">${escapeHtml(modelLabel)}</button>`,
@@ -576,7 +621,6 @@ function renderNowItem(job, options) {
                 worktree ? `<span class="curator-muted curator-worktree" title="${escapeHtml(String(job.worktree || ''))}">${escapeHtml(worktree)}</span>` : '',
                 turnedBackBadge(job),
                 landingBadge(job),
-                `<span class="curator-muted">elapsed <span class="curator-elapsed" data-started-at="${escapeHtml(started)}">${elapsed}</span></span>`,
                 `<span class="curator-muted">attempts ${attempts}</span>`,
                 costPill,
                 (wait && !queueReason) ? `<span class="curator-pill curator-queued" title="waiting to start">${wait}</span>` : '',
@@ -637,7 +681,6 @@ function renderRecentItem(job) {
     const title = escapeHtml((job.title || '').trim() || job.id || '');
     const fullModel = job.model != null ? String(job.model) : '';
     const model = escapeHtml(shortModel(job.model) || fullModel);
-    const runTime = job.run_seconds == null ? '-' : formatDuration(job.run_seconds);
     const attempts = Number(job.attempts) || 0;
     const commits = Number(job.commits) || 0;
     const worktree = worktreeName(job.worktree);
@@ -653,7 +696,6 @@ function renderRecentItem(job) {
         `<button type="button" class="curator-model curator-model-link" data-model-id="${escapeHtml(fullModel)}" title="${escapeHtml(fullModel)}">${model}</button>`,
         job.harness ? `<span class="curator-muted">harness ${escapeHtml(String(job.harness))}</span>` : '',
         worktree ? `<span class="curator-muted curator-worktree" title="${escapeHtml(String(job.worktree || ''))}">${escapeHtml(worktree)}</span>` : '',
-        `<span class="curator-muted">${escapeHtml(runTime)}</span>`,
         `<span class="curator-muted">attempts ${attempts}</span>`,
         costPill,
         turnedBackBadge(job),
@@ -666,6 +708,7 @@ function renderRecentItem(job) {
                 <span class="curator-job-title">${title}</span>
                 <span class="curator-job-badges">${commits > 0 ? `<span class="curator-pill curator-ok">commits ${commits}</span>` : ''}${turnedBackBadge(job)}${fixupPill}${reviewPill}${reviewBadge}</span>
             </div>
+            ${jobTimesLine(job)}
             <div class="curator-job-line2">${recentMeta}</div>
             ${rejectionBlock(job)}
         </div>
@@ -1128,6 +1171,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {
     lanePriorityLabel,
     commitSubject,
     elapsedText,
+    jobTimesLine,
     renderNowItem,
     renderRecentItem,
     renderNowSummary,
@@ -1874,7 +1918,7 @@ if (typeof document !== 'undefined') {
             if (el) el.remove();
         }
 
-        function renderKpiBar(jobs, health, costs, providerStatus) {
+        function renderKpiBar(jobs, health, costs, providerStatus, waiting) {
             const breakdown = providerBreakdown(jobs, health);
             // Everything Curator ever did. The jobs of the overview are only the open ones,
             // so their sum fell back to $0.00 whenever they finished.
@@ -1912,23 +1956,23 @@ if (typeof document !== 'undefined') {
                 <div class="curator-kpi curator-kpi-green">
                     <span class="curator-kpi-label">Est. Cloud Saved (all time)</span>
                     <span class="curator-kpi-value">${overall ? escapeHtml(formatUsd(Number(overall.saved_usd) || 0)) : '--'}</span>
-                    <span class="curator-kpi-sub">${overall ? `${escapeHtml(formatTokens(totalTok))} tokens · ${escapeHtml(formatUsd(Number(overall.paid_usd) || 0))} spend` : 'Could not be read just now'}</span>
+                    <span class="curator-kpi-sub">${waiting ? 'Loading...' : overall ? `${escapeHtml(formatTokens(totalTok))} tokens · ${escapeHtml(formatUsd(Number(overall.paid_usd) || 0))} spend` : 'Could not be read just now'}</span>
                 </div>
                 <div class="curator-kpi">
                     <span class="curator-kpi-label">Providers</span>
-                    <span class="curator-kpi-value">${answering}/${freeProviders}</span>
-                    <span class="curator-kpi-sub">Free ones answering now</span>
+                    <span class="curator-kpi-value">${waiting ? '--' : `${answering}/${freeProviders}`}</span>
+                    <span class="curator-kpi-sub">${waiting ? 'Loading...' : 'Free ones answering now'}</span>
                 </div>
             </div>`;
         }
 
-        function renderSubtabs(parts, providerStatus, trackRecord, costsData, ratingsData) {
+        function renderSubtabs(parts, providerStatus, trackRecord, costsData, ratingsData, waiting) {
             const jobsCount = (parts.now || []).length + (parts.recent || []).length;
             const modelsCount = ((trackRecord && trackRecord.models) || []).length;
             const provCount = ((providerStatus && providerStatus.providers) || []).length;
             const costsCount = (costsData && costsData.overall && costsData.overall.attempts) ? costsData.overall.attempts : 0;
             const ratingsCount = (ratingsData && typeof ratingsData.count === 'number') ? ratingsData.count : ((trackRecord && trackRecord.models) || []).length;
-            const tabBtn = (id, label, count) => `<button type="button" class="curator-subtab ${activeSubtab === id ? 'active' : ''}" data-curator-subtab="${id}">${label} <span class="curator-subtab-count">${count}</span></button>`;
+            const tabBtn = (id, label, count) => `<button type="button" class="curator-subtab ${activeSubtab === id ? 'active' : ''}" data-curator-subtab="${id}">${label}${waiting && id !== 'jobs' ? '' : ` <span class="curator-subtab-count">${count}</span>`}</button>`;
             return `<div class="curator-subtabs" role="tablist" aria-label="Curator sections">
                 ${tabBtn('jobs', 'Jobs', jobsCount)}
                 ${tabBtn('models', 'Models & Pricing', modelsCount)}
@@ -2027,8 +2071,8 @@ if (typeof document !== 'undefined') {
             const providerOverview = payload.providerOverview || {};
             return renderBanner()
                 + `<div id="curator-review-queue" class="curator-review-queue d-none"></div>`
-                + renderKpiBar(jobs, health, costsData, providerStatus)
-                + renderSubtabs(parts, providerStatus, trackRecord, costsData, ratingsData)
+                + renderKpiBar(jobs, health, costsData, providerStatus, payload.firstLook)
+                + renderSubtabs(parts, providerStatus, trackRecord, costsData, ratingsData, payload.firstLook)
                 + renderModelInspector()
                 + `<div class="curator-panel ${activeSubtab === 'jobs' ? '' : 'd-none'}" data-curator-panel="jobs">
                     ${renderNow(parts.now, health, costSummary)}
@@ -3122,10 +3166,22 @@ if (typeof document !== 'undefined') {
             loading = true;
             if (manual) setStatus('Loading...');
             try {
+                // The jobs are what the page is opened for: draw them as soon as they are
+                // here, the lists of the other tabs follow.
+                const healthAnswer = getJson('health');
+                const jobsAnswer = getJson('jobs?limit=60');
+                if (!lastPayload) {
+                    Promise.all([healthAnswer, jobsAnswer]).then(([health, jobs]) => {
+                        if (lastPayload) return;
+                        drawAll(root, { health, jobs, firstLook: true });
+                        bindRootEvents();
+                        ensureTick();
+                    }).catch(() => {});  // told below, with the other answers
+                }
                 const [health, routes, jobs, trackRecord, providerStatus, pricingSummary, costs, providerOverview] = await Promise.all([
-                    getJson('health'),
+                    healthAnswer,
                     getJson('route-health'),
-                    getJson('jobs?limit=60'),
+                    jobsAnswer,
                     getJson('track-record'),
                     getJson('provider-status').catch(() => ({ count: 0, providers: [] })),
                     getJson('pricing').catch(() => ({ count: 0, models: [] })),

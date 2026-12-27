@@ -579,6 +579,29 @@ assert.doesNotMatch(html, /waiting for capacity/);
     )
 
 
+def test_every_job_says_when_it_started_how_long_it_runs_and_when_it_ended():
+    run_node(
+        """
+const text = (html) => html.replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();
+const at = (job, now, timeZone) => text(c.jobTimesLine(job, {nowMs: Date.parse(now), timeZone}));
+const run = {state: 'running', started_at: '2026-01-02T01:14:00Z'};
+// Past midnight, and in the viewer's own time zone.
+assert.equal(at(run, '2026-01-02T07:26:00Z', 'America/Phoenix'), 'Started Jan 1, 6:14 PM running for 6h 12m');
+assert.equal(at(run, '2026-01-02T07:26:00Z', 'UTC'), 'Started Jan 2, 1:14 AM running for 6h 12m');
+const done = {...run, state: 'done', ended_at: '2026-01-02T02:03:00Z'};
+assert.equal(at(done, '2026-01-02T07:26:00Z', 'UTC'), 'Started Jan 2, 1:14 AM Finished Jan 2, 2:03 AM took 49m');
+assert.equal(at({state: 'queued', created_at: '2026-01-02T01:14:00Z'}, '2026-01-02T01:20:00Z', 'UTC'),
+    'Added Jan 2, 1:14 AM not started yet');
+// Waiting again after it had begun: the time goes on from the first start.
+assert.equal(at({...run, state: 'queued'}, '2026-01-02T01:20:00Z', 'UTC'), 'Started Jan 2, 1:14 AM 6m so far');
+assert.match(c.jobTimesLine(run, {}), /datetime="2026-01-02T01:14:00Z"/);
+// The clock is updated each second by this mark, on running and finished cards alike the line is there.
+assert.match(c.renderNowItem({id: 'j', ...run}, {}), /curator-job-times.*data-started-at="2026-01-02T01:14:00Z"/s);
+assert.match(c.renderRecentItem({id: 'j', ...done}), /curator-job-times/);
+"""
+    )
+
+
 def test_render_now_item_shows_wait_reason_for_queued_job():
     run_node(
         """

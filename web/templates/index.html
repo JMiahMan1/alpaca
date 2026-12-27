@@ -1509,6 +1509,8 @@
                          #view-curator .curator-now-summary { display:flex; flex-wrap:wrap; gap:0.45rem 0.55rem; align-items:center; margin:0 0 0.85rem 0; padding:0.6rem 0.85rem; border-radius:10px; background:rgba(30,41,59,0.35); border:1px solid rgba(148,163,184,0.1); }
                          #view-curator .curator-now-title { color:#f8fafc; font-size:0.9rem; font-weight:600; margin-bottom:0.35rem; word-break:break-word; line-height:1.4; }
                          #view-curator .curator-now-meta { display:flex; flex-wrap:wrap; gap:0.3rem 0.65rem; align-items:center; font-size:0.76rem; color:#94a3b8; }
+                         #view-curator .curator-job-times { display:flex; flex-wrap:wrap; gap:0.15rem 1rem; width:100%; margin:0.3rem 0; font-size:0.86rem; color:#cbd5e1; }
+                         #view-curator .curator-job-times strong { color:#f1f5f9; font-weight:600; }
                          #view-curator .curator-now-commit { margin-top:0.35rem; word-break:break-word; }
                          #view-curator .curator-now-actions { display:flex; align-items:center; gap:0.5rem; }
                          #view-curator .curator-job { display:flex; flex-wrap:wrap; gap:0.45rem 0.85rem; align-items:center; width:100%; text-align:left; background:none; border:none; border-bottom:1px solid rgba(148,163,184,0.09); padding:0.7rem 0.65rem; border-radius:8px; cursor:pointer; color:inherit; transition:background 0.15s ease; }
@@ -4008,7 +4010,7 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
     {% endif %}
     <script src="{{ url_for('static', filename='js/curator-lessons.js', v='20261223c') }}"></script>
     <script src="{{ url_for('static', filename='js/curator-work.js', v='20261224a') }}"></script>
-    <script src="{{ url_for('static', filename='js/curator.js', v='20261224b') }}"></script>
+    <script src="{{ url_for('static', filename='js/curator.js', v='20261226t') }}"></script>
     <script>
     // Responsive layout controller:
     // - Mobile & tablet (<=1024px): off-canvas slide-over controls drawer with quick shortcuts, backdrop, scroll lock & auto-close
