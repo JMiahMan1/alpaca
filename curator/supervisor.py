@@ -1574,8 +1574,11 @@ class Supervisor:
         self._checks_running_lock = threading.Lock()
         # The newest session each route's attempts used, for the router's
         # quiesce on a same-route retry: an interrupted session must not keep
-        # writing while the retry starts beside it.
+        # writing while the retry starts beside it. Keyed per (job_id, route_id)
+        # so concurrent jobs sharing a route never steal or abort each other's
+        # sessions; _last_session stays only as a legacy fallback.
         self._last_session: dict[str, tuple[str, str]] = {}
+        self._last_session_by_job: dict[tuple[str, str], tuple[str, str]] = {}
         #: Each running job's ranked routes: a larger one can compact a session.
         self._plans: dict[str, list[PlanEntry]] = {}
         # Per-job state, because parallel online jobs share one supervisor:
@@ -1619,12 +1622,27 @@ class Supervisor:
     def harness(self, client: HarnessClient) -> None:
         self._default_harness = client
 
+    def _own_last_session(self, job_id: str, entry: PlanEntry, worktree: str) -> str:
+        """Last session id recorded for this job/worktree on this route, never another job's."""
+        if entry.last_session_id and (not entry.last_worktree or entry.last_worktree == worktree):
+            return entry.last_session_id
+        by_job = self._last_session_by_job.get((job_id, entry.route_id))
+        if by_job is not None and (not by_job[1] or by_job[1] == worktree):
+            return str(by_job[0])
+        legacy = self._last_session.get(entry.route_id)
+        if legacy is not None and legacy[1] == worktree:
+            return str(legacy[0])
+        return ""
+
     def interrupt_last_session(self, entry: PlanEntry) -> None:
         """Interrupt the session a retrying route left behind (router quiesce)."""
-        record = self._last_session.get(entry.route_id)
-        if record is None:
-            return
-        session_id, worktree = record
+        if entry.last_session_id:
+            session_id, worktree = entry.last_session_id, entry.last_worktree
+        else:
+            record = self._last_session.get(entry.route_id)
+            if record is None:
+                return
+            session_id, worktree = record
         # Quiesce is best effort: a retry proceeds whether or not the leftover
         # session could be stopped.
         with contextlib.suppress(Exception):
@@ -2840,8 +2858,7 @@ class Supervisor:
                                 # just used and launch the next attempt right here.
                                 carry_session = str(outcome.terminal.evidence.get("session_id") or "")
                                 if not carry_session:
-                                    last = self._last_session.get(entry.route_id)
-                                    carry_session = str(last[0]) if last else ""
+                                    carry_session = self._own_last_session(job_id, entry, worktree)
                                 carry_why = (
                                     f"step {current_step} of {total_steps} is committed"
                                     + (f" ({commit_sha[:12]})" if commit_sha else "")
@@ -2870,8 +2887,7 @@ class Supervisor:
                         if self._is_server_restart_transport(outcome):
                             sid = str((outcome.terminal.evidence or {}).get("session_id") or "")
                             if not sid:
-                                last = self._last_session.get(entry.route_id)
-                                sid = str(last[0]) if last else ""
+                                sid = self._own_last_session(job_id, entry, job.get("worktree") or "")
                             self._recover_server_restart_once(job_id)
                             cut = self._cutoff_command_for(sid, job.get("worktree") or "")
                             carry_why = "the opencode server restarted"
@@ -3540,6 +3556,9 @@ class Supervisor:
                     )
             if state.session_id:
                 # The session a same-route retry must quiesce before relaunching.
+                entry.last_session_id = state.session_id
+                entry.last_worktree = job["worktree"]
+                self._last_session_by_job[(str(job["id"]), entry.route_id)] = (state.session_id, job["worktree"])
                 self._last_session[entry.route_id] = (state.session_id, job["worktree"])
             exit_code = self._exit_code(handle)
             outcome = self._terminal_result(job, state, exit_code, report_path)

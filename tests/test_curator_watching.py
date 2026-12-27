@@ -497,3 +497,30 @@ def test_watch_probe_runs_outside_the_job_worktree_and_other_model_does_not_cras
     types = [e["type"] for e in events]
     assert "JOB_NEEDS_ATTENTION" in types
     assert "WATCH_HINT" in types
+
+
+def test_mentioned_files_preserves_tsx_and_accepts_existing_basename(tmp_path: Path) -> None:
+    """Header.tsx must not be truncated to Header.ts, and a bare filename that exists in a subfolder is valid."""
+    worktree = tmp_path / "work"
+    comp = worktree / "services" / "ui" / "src" / "components"
+    comp.mkdir(parents=True)
+    (comp / "Header.tsx").write_text("export const Header = () => null;\n", encoding="utf-8")
+    facts = Facts(lines=["no commit and no passed test for 610 seconds"])
+    raw = json.dumps({
+        "cause": "Stuck editing Header.tsx without running tests",
+        "evidence": "no commit and no passed test for 610 seconds",
+        "action": "tell_job",
+        "hint": ["Run the Header.tsx test once and commit."],
+    })
+    verdict = check_answer(raw, facts, str(worktree))
+    assert not hasattr(verdict, "reason"), f"unexpected refusal: {verdict}"
+    assert verdict.action == "tell_job"
+
+    bad = json.dumps({
+        "cause": "Stuck editing MissingWidget.tsx",
+        "evidence": "no commit and no passed test for 610 seconds",
+        "action": "tell_job",
+        "hint": ["Open MissingWidget.tsx."],
+    })
+    refused = check_answer(bad, facts, str(worktree))
+    assert getattr(refused, "reason", "") == "the file 'MissingWidget.tsx' does not exist in the folder"
