@@ -13,6 +13,7 @@ from curator.harness import CommandResult
 from curator.store import Store
 from curator.watching import (
     MAX_HINTS,
+    assigned_orchestrator,
     build_prompt,
     check_answer,
     collect_facts,
@@ -22,7 +23,7 @@ from curator.watching import (
     signals_for,
     watch_job,
 )
-from tests.curator_fakes import FakeHarness
+from tests.curator_fakes import FakeHarness, seed_probe_ok, seed_route
 
 
 def _store(tmp_path: Path) -> Store:
@@ -389,3 +390,33 @@ def test_one_model_is_asked_per_pass(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(watching, "watch_job", look)
     assert watching.watch_running_jobs(store, None) == [{"job_id": "b"}]
     assert asked == ["a", "b"]
+
+
+def test_the_model_for_stuck_jobs_is_free_works_now_and_has_a_name_opencode_knows(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    assert assigned_orchestrator(store) is None
+    seed_route(store, "local", native_id="alpaca-local/small", free=1, privacy_class="local")
+    seed_route(store, "paid", native_id="openrouter/dear", free=0, privacy_class="hosted")
+    seed_route(store, "a-untried", native_id="openrouter/untried:free", free=1, privacy_class="hosted")
+    seed_route(store, "online", native_id="openrouter/good:free", free=1, privacy_class="hosted")
+    for route in ("local", "paid", "online"):
+        seed_probe_ok(store, route)
+    assert assigned_orchestrator(store) == {"route_id": "online", "model": "openrouter/good:free"}
+    assert assigned_orchestrator(store, private=True) == {"route_id": "local", "model": "alpaca-local/small"}
+
+
+def test_a_stuck_job_is_asked_about_without_a_model_being_named(tmp_path: Path) -> None:
+    """Every call for help ended in "no model" on Dec 26, 2026: the lookup itself was broken."""
+    store = _store(tmp_path)
+    job = _job(store, tmp_path)
+    harness = FakeHarness(worktree=job["worktree"])
+    harness.add_session("ses-1", directory=job["worktree"], updated_epoch=1778198400.0)
+    harness.chat_history["ses-1"] = [_msg(_tool("read", {"filePath": f"file{n}.py"}, output=f"{n}")) for n in range(16)]
+    for n in range(MAX_HINTS):
+        store.append_event("job-1", "WATCH_HINT", {"kind": "no_model"}, now=f"2026-05-08T00:0{n}:00Z")
+    seed_route(store, "local", native_id="alpaca-local/small", free=1, privacy_class="local")
+    seed_probe_ok(store, "local")
+    record = watch_job(store, harness, job, now=1778198400.0 + 90000)
+    assert record is not None
+    assert record["model"] == "alpaca-local/small"
+    assert record["cause"] != "no orchestrator model is available"
