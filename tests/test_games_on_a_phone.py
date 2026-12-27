@@ -107,7 +107,7 @@ def test_one_box_takes_the_code_of_every_game(client, monkeypatch):
 
     code = checkers.create_room(name="Ann", initials="AN", device_id="a1")["room"]["code"]
     assert client.get(f"/api/games/by-code/{code.lower()}").get_json()["url"] == f"/join/checkers/{code}"
-    waiting = party.presence.open_table(tv_games.GAMES["jubilee"].slug, party.ROOM_WORDS)
+    waiting, tv_key = party.presence.open_table(tv_games.GAMES["jubilee"].slug, party.ROOM_WORDS)
     assert client.get(f"/api/games/by-code/{waiting}").get_json()["url"] == f"/join/jubilee/{waiting}"
     assert client.get("/api/games/by-code/QQQQ").status_code == 404
     checkers._rooms.pop(code, None)

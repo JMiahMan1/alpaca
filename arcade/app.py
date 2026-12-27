@@ -1878,15 +1878,17 @@ def _tv_key_record_fail(code: str) -> None:
 def api_checkers_room_end(code):
     """End a Checkers room for everyone: the host, an admin, or a TV holding the TV key."""
     body = request.get_json(silent=True) or {}
-    if not _tv_key_rate_ok(code):
-        return jsonify({"success": False, "error": "Too many wrong TV key attempts. Wait a minute."}), 429
+    tv_key = body.get("tv_key")
     try:
-        checkers.end_room(code, tv_key=body.get("tv_key"), player_id=body.get("player_id"),
+        checkers.end_room(code, tv_key=tv_key, player_id=body.get("player_id"),
                           admin=_admin_ok())
     except KeyError:
         return jsonify({"success": False, "error": "room not found"}), 404
     except PermissionError as exc:
-        _tv_key_record_fail(code)
+        if tv_key and not _tv_key_rate_ok(tv_key):
+            return jsonify({"success": False, "error": "Too many wrong TV key attempts. Wait a minute."}), 429
+        if tv_key:
+            _tv_key_record_fail(tv_key)
         return jsonify({"success": False, "error": str(exc)}), 403
     return jsonify({"success": True, "ended": checkers._clean_code(code)})
 
@@ -2023,15 +2025,17 @@ def api_jubilee_end_turn(code):
 def api_jubilee_room_end(code):
     """End a Jubilee! room for everyone: the host, an admin, or a TV holding the TV key."""
     body = request.get_json(silent=True) or {}
-    if not _tv_key_rate_ok(code):
-        return jsonify({"success": False, "error": "Too many wrong TV key attempts. Wait a minute."}), 429
+    tv_key = body.get("tv_key")
     try:
-        jubilee.end_room(code, tv_key=body.get("tv_key"), player_id=body.get("player_id"),
+        jubilee.end_room(code, tv_key=tv_key, player_id=body.get("player_id"),
                          admin=_admin_ok())
     except KeyError:
         return jsonify({"success": False, "error": "room not found"}), 404
     except PermissionError as exc:
-        _tv_key_record_fail(code)
+        if tv_key and not _tv_key_rate_ok(tv_key):
+            return jsonify({"success": False, "error": "Too many wrong TV key attempts. Wait a minute."}), 429
+        if tv_key:
+            _tv_key_record_fail(tv_key)
         return jsonify({"success": False, "error": str(exc)}), 403
     return jsonify({"success": True, "ended": jubilee._clean_code(code)})
 
@@ -2625,15 +2629,17 @@ def api_party_room_end(code: str):
     """End a room for everyone: the host (``player_id``), an admin (``X-Arcade-Token``),
     or a TV holding the room's TV key (``tv_key``)."""
     body = request.get_json(silent=True) or {}
-    if not _tv_key_rate_ok(code):
-        return jsonify({"success": False, "error": "Too many wrong TV key attempts. Wait a minute."}), 429
+    tv_key = body.get("tv_key")
     try:
         party.end_room(code, player_id=body.get("player_id"), admin=_admin_ok(),
-                       tv_key=body.get("tv_key"))
+                       tv_key=tv_key)
     except LookupError as exc:
         return jsonify({"success": False, "error": str(exc)}), 404
     except PermissionError as exc:
-        _tv_key_record_fail(code)
+        if tv_key and not _tv_key_rate_ok(tv_key):
+            return jsonify({"success": False, "error": "Too many wrong TV key attempts. Wait a minute."}), 429
+        if tv_key:
+            _tv_key_record_fail(tv_key)
         return jsonify({"success": False, "error": str(exc)}), 403
     return jsonify({"success": True, "ended": party._clean_code(code)})
 
@@ -2795,8 +2801,8 @@ def api_game_cast(game: str):
     # The key is added only to the TV address, never to snapshots, room lists, join links, QR codes or logs.
     # Exposure note: the TV address carries the key as a query parameter, so it can
     # appear in the TV browser's history and in access logs; the key grants only the
-    # right to end this one room and is rotated on every cast, which keeps that
-    # exposure short-lived and harmless. See docs/family_games.md ("Ending a game
+    # right to end this one room and is minted once when the room is first shown on a TV,
+    # which keeps that exposure short-lived and harmless. See docs/family_games.md ("Ending a game
     # from the TV").
     import secrets
     room_module = {"party": party, "jubilee": jubilee, "checkers": checkers}[game]
