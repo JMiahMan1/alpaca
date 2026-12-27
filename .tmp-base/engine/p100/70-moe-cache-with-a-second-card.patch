@@ -1,0 +1,131 @@
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -562,7 +562,8 @@
+     ggml_context_ptr        ctx;
+     ggml_backend_buffer_ptr buf;
+ 
+-    std::vector<ggml_tensor *> up, gate, down, map_gpu, map_cpu;
++    std::vector<ggml_tensor *> up, gate, down, map_gpu, map_cpu; // nullptr for a layer without a cache
++    std::vector<char> on; // [n_layer] the experts are host-side and the layer runs on the device of the cache
+     ggml_tensor * hist = nullptr;
+ 
+     std::vector<std::vector<int32_t>> slot_of; // [n_layer][n_expert] -> slot or -1
+@@ -584,6 +585,9 @@
+         const char * base = (const char *) ggml_backend_buffer_get_base(buf.get());
+         auto clobbered = [&](const ggml_tensor * t) { return (size_t) ((const char *) t->data - base) < extent; };
+         for (int64_t il = 0; il < n_layer; ++il) {
++            if (!on[il]) {
++                continue;
++            }
+             if (clobbered(up[il]) || clobbered(gate[il]) || clobbered(down[il])) {
+                 std::fill(slot_of[il].begin(), slot_of[il].end(), -1);
+                 std::fill(in_slot[il].begin(), in_slot[il].end(), -1);
+@@ -661,8 +665,17 @@
+     }
+ 
+     const int64_t n_layer = hparams.n_layer();
++    // a layer whose experts are all on a device needs no cache, and one that runs on another device than
++    // the cache would move every activation between the two, so both keep the uncached path
++    auto on_device = [](const ggml_tensor * w) { return w && w->buffer && !ggml_backend_buffer_is_host(w->buffer); };
++    std::vector<char> on(n_layer, 0);
++    ggml_backend_dev_t dev = nullptr;
++    int64_t n_on = 0;
+     for (int64_t il = 0; il < n_layer; ++il) {
+         const auto & l = layers[il];
++        if (on_device(l.ffn_up_exps) && on_device(l.ffn_gate_exps) && on_device(l.ffn_down_exps)) {
++            continue;
++        }
+         if (!l.ffn_up_exps || !l.ffn_gate_exps || !l.ffn_down_exps || l.ffn_gate_up_exps ||
+                 l.ffn_up_exps_s || l.ffn_gate_exps_s || l.ffn_down_exps_s ||
+                 get_w_scale(l.ffn_up_exps) || get_w_scale(l.ffn_gate_exps) || get_w_scale(l.ffn_down_exps) ||
+@@ -673,15 +686,23 @@
+             LLAMA_LOG_WARN("%s: expert cache disabled: layer %lld experts are not all host-side, or are scaled, rotated or clamped\n", __func__, (long long) il);
+             return nullptr;
+         }
++        ggml_backend_dev_t dl = dev_layer(il);
++        if (!dl || ggml_backend_dev_type(dl) != GGML_BACKEND_DEVICE_TYPE_GPU) {
++            continue;
++        }
++        if (!dev) {
++            dev = dl;
++        }
++        on[il] = dl == dev;
++        n_on  += on[il];
+     }
+-
+-    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+-    if (!dev) {
++    if (n_on == 0) {
+         return nullptr;
+     }
+ 
+     auto mc = std::make_shared<moe_cache>();
+     mc->n_slot   = n_slot;
++    mc->on       = on;
+     mc->n_used   = hparams.n_expert_used(0);
+     mc->n_layer  = n_layer;
+     mc->n_expert = hparams.n_expert;
+@@ -699,6 +720,12 @@
+         return ggml_new_tensor_3d(mc->ctx.get(), w->type, w->ne[0], w->ne[1], n_slot + 1);
+     };
+     for (int64_t il = 0; il < n_layer; ++il) {
++        if (!on[il]) {
++            for (auto * v : { &mc->up, &mc->gate, &mc->down, &mc->map_gpu, &mc->map_cpu }) {
++                v->push_back(nullptr);
++            }
++            continue;
++        }
+         mc->up     .push_back(slots_like(layers[il].ffn_up_exps));
+         mc->gate   .push_back(slots_like(layers[il].ffn_gate_exps));
+         mc->down   .push_back(slots_like(layers[il].ffn_down_exps));
+@@ -719,7 +746,7 @@
+     ggml_backend_buffer_clear(mc->buf.get(), 0);
+     ggml_backend_sched_set_staging_area(mc->buf.get(), ggml_backend_buffer_get_size(mc->buf.get()));
+     mc->stage_epoch = ggml_backend_sched_staging_epoch(nullptr);
+-    LLAMA_LOG_INFO("%s: expert cache: %lld slots per layer, %.2f MiB\n", __func__, (long long) n_slot,
++    LLAMA_LOG_INFO("%s: expert cache: %lld slots in each of %lld layers on %s, %.2f MiB\n", __func__, (long long) n_slot, (long long) n_on, ggml_backend_dev_name(dev),
+             ggml_backend_buffer_get_size(mc->buf.get())/1024.0/1024.0);
+ 
+     mc->slot_of.assign(n_layer, std::vector<int32_t>(mc->n_expert, -1));
+@@ -728,7 +755,9 @@
+     mc->ring   .assign(mc->window*n_layer*mc->n_used, -1);
+     mc->hist_host.assign(mc->n_used*n_layer, 0);
+     for (int64_t il = 0; il < n_layer; ++il) {
+-        mc->upload_maps(il);
++        if (on[il]) {
++            mc->upload_maps(il);
++        }
+     }
+ 
+     mcache = mc;
+@@ -759,6 +788,9 @@
+             ggml_backend_tensor_get(mc->hist, mc->hist_host.data(), 0, ggml_nbytes(mc->hist));
+             const int64_t slot = mc->n_rec % mc->window;
+             for (int64_t il = 0; il < L; ++il) {
++                if (!mc->on[il]) {
++                    continue;
++                }
+                 int32_t * r = &mc->ring[(slot*L + il)*k];
+                 for (int64_t j = 0; j < k; ++j) {
+                     if (r[j] >= 0) {
+@@ -802,6 +834,9 @@
+     void refresh(moe_cache & mc) {
+         std::vector<int32_t> order(mc.n_expert);
+         for (int64_t il = 0; il < mc.n_layer; ++il) {
++            if (!mc.on[il]) {
++                continue;
++            }
+             const auto & cnt = mc.counts[il];
+             for (int64_t e = 0; e < mc.n_expert; ++e) {
+                 order[e] = (int32_t) e;
+@@ -2059,7 +2094,9 @@
+         }
+     }
+ 
+-    ggml_tensor * moe_out = moe_inp && moe_inp->active && cur->ne[1] > 0 ? build_moe_cached(cur, il, ffn_shexp, inject_late() ? nullptr : independent) :
++    const auto * mc = static_cast<const llama_model_qwen4exp &>(model).mcache.get();
++    const bool cached = moe_inp && moe_inp->active && cur->ne[1] > 0 && mc && (size_t) il < mc->on.size() && mc->on[il];
++    ggml_tensor * moe_out = cached ? build_moe_cached(cur, il, ffn_shexp, inject_late() ? nullptr : independent) :
+         build_moe_ffn(cur,
+             model.layers[il].ffn_gate_inp,
+             model.layers[il].ffn_up_exps,

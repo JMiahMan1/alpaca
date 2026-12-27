@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0{% if score_bridge %}, maximum-scale=1, user-scalable=no, viewport-fit=cover{% endif %}">
+<title>{{ card.title }} - Alpaca Arcade</title>
+{% if og %}
+<meta property="og:title" content="{{ og['og:title'] }}">
+<meta property="og:description" content="{{ og['og:description'] }}">
+<meta property="og:image" content="{{ og['og:image'] }}">
+<meta property="og:image:width" content="{{ og['og:image:width'] }}">
+<meta property="og:image:height" content="{{ og['og:image:height'] }}">
+<meta property="og:image:alt" content="{{ og['og:image:alt'] }}">
+<meta name="twitter:card" content="{{ og['twitter:card'] }}">
+{% endif %}
+<link rel="stylesheet" href="/static/arcade.css">
+<style>
+.screen.show-controls #play-overlay-bar { display: flex; align-items: center; justify-content: center; gap: 0.5rem; flex: 0 0 auto; }
+@media (pointer: fine) { .screen:not(.show-controls) #play-keys { display: none; } }
+</style>
+</head>
+<body class="{% if request.args.get('embed') %}arcade-embed{% endif %}{% if score_bridge %} touch-native{% endif %}">
+<header class="arcade-header slim">
+  <a href="/">&larr; Arcade</a>
+  <a href="/players">🏆 Players</a>
+  <a href="/players" data-my-card>My player card</a>
+  <h1>{{ card.title }}</h1>
+</header>
+<main class="play-layout">
+  <section class="game-pane">
+    <div class="cabinet">
+      <div class="cabinet-marquee">★ {{ card.title }} ★</div>
+      <div class="screen">
+        {% if kind == "playable" %}
+        <iframe id="game-frame" title="{{ card.title }}" sandbox="allow-scripts allow-same-origin allow-pointer-lock"></iframe>
+        <script>
+        // The URL fragment never reaches the server, so the /play page has
+        // to hand it to the game iframe itself - that is how an invite link
+        // (/play/family-checkers#room=CODE) deep-joins outside the family
+        // app. src is assigned here so the fragment is there at boot.
+        (function () {
+          var frame = document.getElementById('game-frame');
+          var url = '/game/{{ card.slug }}/index.html';
+          {% if score_bridge and request.query_string %}
+          url += '?{{ request.query_string.decode("utf-8", "replace") }}';
+          {% endif %}
+          if (window.location.hash.length > 1) url += window.location.hash;
+          frame.src = url;
+        })();
+        </script>
+        {% else %}
+        <div class="code-game">
+          {% if has_screenshot %}
+          <img id="code-hero" class="code-screenshot" src="/game/{{ card.slug }}/screenshot.png" alt="{{ card.title }} gameplay screenshot">
+          {% endif %}
+          <div class="code-controls">
+            <button id="btn-play-live" class="arcade-btn" type="button">▶ Play</button>
+            <button id="btn-sound-live" class="arcade-btn" type="button" title="Game sound">🔊 Sound</button>
+            <button id="btn-stop-live" class="arcade-btn" type="button" disabled>Stop</button>
+          </div>
+          <div id="live-status" class="form-msg" role="status"></div>
+          <iframe id="live-frame" title="{{ card.title }} live sandbox" allowfullscreen allow="fullscreen" style="display:none;"></iframe>
+          <details class="under-screen">
+            <summary>📦 Game code, download &amp; prompt info</summary>
+            <div class="code-run-hint">{{ run_hint.short }}</div>
+            <ul class="meta-list">
+              <li><strong>Model:</strong> {{ card.model }}</li>
+              <li><strong>Test:</strong> {{ card.test_label or card.test_id }}</li>
+              <li><strong>Category:</strong> {{ card.category or '-' }}</li>
+              <li><strong>Kind:</strong> {{ card.kind or '-' }}{% if card.metric %} · scored as <em>{{ card.metric }}</em> ({{ 'higher is better' if card.higher_is_better else 'lower is better' }}){% endif %}</li>
+              <li><strong>Run:</strong> {{ card.run_id[:8] if card.run_id else '-' }}</li>
+              <li><strong>Benchmark score:</strong> {{ card.benchmark_score if card.benchmark_score is not none else '-' }}{% if card.max_score is not none %} / {{ card.max_score }}{% endif %}</li>
+              <li><strong>Benchmark date:</strong> {{ card.benchmark_date[:10] if card.benchmark_date else '?' }}</li>
+              <li><strong>Published:</strong> {{ card.published_at[:10] if card.published_at else '?' }}</li>
+            </ul>
+            <details><summary>Original prompt</summary><pre class="prompt-box">{{ prompt if prompt is string else prompt|join('\n\n---\n\n') }}</pre></details>
+            <a class="arcade-btn" href="/game/{{ card.slug }}/game.py" download>⬇ Download game.py</a>
+            <pre class="code-view">{{ code_text }}</pre>
+          </details>
+        </div>
+        {% endif %}
+        {% if not score_bridge %}
+        <button id="btn-fullscreen" class="arcade-btn fs-toggle" type="button">⛶ Full screen</button>
+        <button id="btn-controls" class="arcade-btn fs-toggle" type="button" aria-pressed="false" aria-controls="play-keys">Show Controls</button>
+        <div id="play-overlay-bar" hidden>
+          <div id="play-keys" role="group" aria-label="Game keys">
+            {% if not smart_keys or smart_keys.arrows %}
+            <div class="pad-cluster" role="group" aria-label="Move">
+              <button type="button" class="pad-up" data-key="ArrowUp" data-code="ArrowUp" data-xkey="Up" title="Up">▲</button>
+              <button type="button" class="pad-left" data-key="ArrowLeft" data-code="ArrowLeft" data-xkey="Left" title="Left">◀</button>
+              <button type="button" class="pad-right" data-key="ArrowRight" data-code="ArrowRight" data-xkey="Right" title="Right">▶</button>
+              <button type="button" class="pad-down" data-key="ArrowDown" data-code="ArrowDown" data-xkey="Down" title="Down">▼</button>
+            </div>
+            {% endif %}
+            {% if smart_keys and smart_keys.wasd %}
+            <div class="wasd-cluster" role="group" aria-label="WASD">
+              <button type="button" class="pad-up" data-key="w" data-code="KeyW" data-xkey="w" title="W">W</button>
+              <button type="button" class="pad-left" data-key="a" data-code="KeyA" data-xkey="a" title="A">A</button>
+              <button type="button" class="pad-right" data-key="d" data-code="KeyD" data-xkey="d" title="D">D</button>
+              <button type="button" class="pad-down" data-key="s" data-code="KeyS" data-xkey="s" title="S">S</button>
+            </div>
+            {% endif %}
+            {% if not smart_keys or smart_keys.space or smart_keys.enter or smart_keys.esc or smart_keys.other %}
+            <div class="action-cluster" role="group" aria-label="Actions">
+              {% if not smart_keys or smart_keys.space %}
+              <button type="button" class="action-fire" data-key=" " data-code="Space" data-xkey="space" title="Space">●</button>
+              {% endif %}
+              {% if not smart_keys or smart_keys.enter %}
+              <button type="button" data-key="Enter" data-code="Enter" data-xkey="Return" title="Enter">⏎</button>
+              {% endif %}
+              {% if not smart_keys or smart_keys.esc %}
+              <button type="button" data-key="Escape" data-code="Escape" data-xkey="Escape" title="Escape">✕</button>
+              {% endif %}
+              {% if smart_keys and smart_keys.other %}
+              {% for k in smart_keys.other %}
+              <button type="button" class="extra-key" data-key="{{ k }}" data-xkey="{{ k }}" title="{{ k|upper }}">{{ k|upper }}</button>
+              {% endfor %}
+              {% endif %}
+            </div>
+            {% endif %}
+          </div>
+          <button id="btn-keyboard" type="button" title="Type into the game (high-score names)" aria-pressed="false">⌨</button>
+          <button id="btn-exit-full" type="button" title="Exit full screen">⛶</button>
+          <!-- Focus proxy: focusing a real input opens the device keyboard;
+          keystrokes are forwarded into the game (never leaves fullscreen). -->
+          <input id="kbd-proxy" type="text" autocomplete="off" autocapitalize="characters"
+            autocorrect="off" spellcheck="false" aria-label="Type letters into the game" />
+        </div>
+        {% endif %}
+      </div>
+      {% if score_bridge %}
+      <p class="cabinet-hint">📱 Made for phones: tap and swipe right on the game</p>
+      {% elif kind == "playable" %}
+      <p class="cabinet-hint">🎮 Click the screen, then use the keyboard (often <kbd>Space</kbd> to start) - sound on for the full effect</p>
+      {% else %}
+      <p class="cabinet-hint">{{ run_hint.long }}</p>
+      {% endif %}
+    </div>
+  </section>
+  <aside class="score-pane">
+    {% if card.collection != "family" %}
+    <div class="pane-block neon-cyan">
+      <h3>🤖 Benchmark scorecard</h3>
+      <div class="bench-stars">★ {{ card.benchmark_score if card.benchmark_score is not none else '-' }}{% if card.max_score is not none %} / {{ card.max_score }}{% endif %}</div>
+      <ul class="meta-list">
+        <li><strong>Model:</strong> {{ card.model }}</li>
+        <li><strong>Test:</strong> {{ card.test_label or card.test_id }}</li>
+        <li><strong>Category:</strong> {{ card.category or '-' }}</li>
+        <li><strong>Kind:</strong> {{ card.kind or '-' }}{% if card.metric %} · {{ card.metric }} ({{ 'higher is better' if card.higher_is_better else 'lower is better' }}){% endif %}</li>
+        <li><strong>Run:</strong> {{ card.run_id[:8] if card.run_id else '-' }}</li>
+        <li><strong>Benchmark date:</strong> {{ card.benchmark_date[:10] if card.benchmark_date else '?' }}</li>
+        <li><strong>Published:</strong> {{ card.published_at[:10] if card.published_at else '?' }}</li>
+        <li><strong>Plays:</strong> {{ card.plays }}</li>
+      </ul>
+      {% if validation %}
+      <details><summary>Grading breakdown</summary>
+        <ul class="meta-list">{% for k, v in validation.items() %}<li>{{ k }}: {{ v }}</li>{% endfor %}</ul>
+      </details>
+      {% endif %}
+      <details><summary>Original prompt</summary><pre class="prompt-box">{{ prompt if prompt is string else prompt|join('\n\n---\n\n') }}</pre></details>
+    </div>
+    {% endif %}
+    <div class="pane-block neon-gold">
+      <h3>🏆 Top scores</h3>
+      <ol id="score-list" class="score-list">
+        {% for s in scores %}<li><span><a href="/player/{{ s.initials }}">{{ s.initials }}</a></span><strong>{{ s.score }}</strong></li>{% else %}<li class="muted">No scores yet - be the first!</li>{% endfor %}
+      </ol>
+      <div class="score-form">
+        <input id="score-initials" maxlength="3" placeholder="ABC" aria-label="Initials">
+        <span class="muted">Scores are captured automatically when you play.</span>
+      </div>
+      <div id="score-msg" class="form-msg"></div>
+    </div>
+    <div class="pane-block neon-pink">
+      <h3>⭐ Player rating</h3>
+      <div id="rating-widget" class="rating-widget" data-avg="{{ card.rating.average }}" data-count="{{ card.rating.count }}">
+        <span class="rating-stars"></span>
+        <span class="muted rating-count"></span>
+      </div>
+      <div class="rate-buttons" role="group" aria-label="Rate this game">
+        {% for n in [1,2,3,4,5] %}<button type="button" data-stars="{{ n }}" aria-label="Rate {{ n }} out of 5 stars">★</button>{% endfor %}
+      </div>
+      <div id="rate-msg" class="form-msg"></div>
+    </div>
+  </aside>
+</main>
+<script>
+window.ARCADE_SLUG = {{ card.slug|tojson }};
+window.ARCADE_KIND = {{ kind|tojson }};
+window.ARCADE_BRIDGE = {{ (score_bridge or false)|tojson }};
+window.ARCADE_HIGHER_IS_BETTER = {{ card.higher_is_better|tojson }};
+</script>
+<script src="/static/arcade.js"></script>
+</body>
+</html>

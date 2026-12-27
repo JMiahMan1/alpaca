@@ -1,0 +1,38 @@
+__pycache__/
+data/
+.env
+# Hand-made backups of .env hold the same secrets.
+.env.bak*
+# Other hand-made backups (file.bak-<reason>, .sync-bak-<date>/) stay local.
+*.bak-*
+.sync-bak-*/
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+*.pyc
+.alpaca-router/
+.engines/
+# Prism engine runtime state: keep only the tracked empty preset placeholder.
+.alpaca-router-prism/*
+!.alpaca-router-prism/models.ini
+# CPU-only vision engine runtime state: keep only the tracked empty preset.
+.alpaca-router-vision/*
+!.alpaca-router-vision/models.ini
+.benchmark_host/
+.agents/
+
+
+# build artifacts / runtime caches
+.sd-build/
+.slots-cache/
+.slots-cache-prism/
+.slots-cache-vision/
+node_modules/
+.tmp/
+.tmp/
+/*-brief.md
+
+# editor / tooling noise
+.DS_Store
+uv.lock

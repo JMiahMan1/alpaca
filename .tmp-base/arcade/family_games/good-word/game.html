@@ -1,0 +1,1426 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Parable Party</title>
+<!-- @family-kit -->
+<!--
+  The phone controller for Parable Party.
+
+  The TV is the show and every phone is a controller, the way Jackbox-style
+  party games work: join with a room code, wait in the lobby, then one focused
+  screen per moment (write, vote, look at the TV). When a TV stage is showing
+  the room it plays all the sound; phones stay silent apart from a haptic tap.
+  With no TV, only the host's phone speaks the announcer, so a table of phones
+  never echoes. What you type is always visible to you: the TV never shows a
+  draft, so there is nothing to hide it from.
+-->
+<style>
+  :root {
+    --ink: #1b0f3b;
+    --paper: #fff8e7;
+    --gold: #ffc83d;
+    --coral: #ff6b6b;
+    --teal: #2ed3b7;
+    --violet: #7c5cff;
+    --dim: #fff0b8;
+    --font: "Baloo", ui-rounded, "SF Pro Rounded", "Nunito", "Segoe UI Rounded", "Segoe UI", system-ui, sans-serif;
+  }
+  /* One row to swipe through, every look large enough for a finger. */
+  .gw-card .gw-avatars { display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 9px; padding: 4px 2px 8px; margin: 0 -4px; touch-action: pan-x; scrollbar-width: none; }
+  .gw-card .gw-avatars::-webkit-scrollbar { display: none; }
+  .gw-card .gw-avatars .gw-av { flex: 0 0 52px; width: 52px; height: 52px; font-size: 30px; }
+  #fk-overlay { display: none !important; }
+  #fk-hud [data-fk="pause"], #fk-hud [data-fk="best"] { display: none !important; }
+  #fk-hud .fk-pill small { font-size: 12px; }
+  .gw-in-room #fk-hud .fk-exit { display: none; }  /* in a game the menu is the way out */
+  #gw-menu[hidden] { display: none; }
+  .gw-lag { display: flex; gap: 10px; }
+  #gw-app {
+    position: absolute; inset: 0; z-index: 6; overflow-y: auto; overflow-x: hidden;
+    -webkit-overflow-scrolling: touch; overscroll-behavior: contain; touch-action: pan-y;
+    padding: calc(var(--fk-safe-top) + 64px) calc(14px + var(--fk-safe-right))
+      calc(24px + var(--fk-safe-bottom)) calc(14px + var(--fk-safe-left));
+    font-family: var(--font); color: #fff; -webkit-tap-highlight-color: transparent;
+  }
+  #gw-screen { max-width: 520px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+  #gw-screen * { box-sizing: border-box; }
+  .gw-enter { animation: gw-pop .32s cubic-bezier(.2, 1.4, .4, 1) both; }
+  @keyframes gw-pop { from { opacity: 0; transform: translateY(14px) scale(.97); } to { opacity: 1; transform: none; } }
+
+  /* --- logo --- */
+  .gw-logo { text-align: center; margin: 4px 0 2px; line-height: .95; }
+  .gw-logo span { display: inline-block; font-weight: 900; text-transform: uppercase; color: var(--ink);
+    padding: 6px 14px 4px; border: 3px solid var(--ink); border-radius: 12px; box-shadow: 4px 5px 0 var(--ink); }
+  .gw-logo .a { background: var(--gold); font-size: 22px; transform: rotate(-3deg); }
+  .gw-logo .b { background: var(--coral); color: #fff; font-size: 34px; transform: rotate(2deg); margin-top: -4px; }
+  .gw-logo .c { background: var(--teal); font-size: 18px; transform: rotate(-1.5deg); margin-top: -2px; }
+  .gw-tag { text-align: center; color: var(--dim); font-weight: 700; font-size: 15px; margin: 2px 8px 0; }
+
+  /* --- sticker card + inputs + buttons --- */
+  .gw-card { background: var(--paper); color: var(--ink); border: 3px solid var(--ink); border-radius: 20px;
+    box-shadow: 0 6px 0 var(--ink); padding: 16px; }
+  .gw-card h2 { margin: 0 0 10px; font-size: 20px; font-weight: 900; }
+  .gw-label { display: block; font-size: 15px; font-weight: 900; text-transform: uppercase; letter-spacing: .08em;
+    color: #5b4a8a; margin: 2px 0 6px; }
+  /* 16px+ keeps iOS from zooming on focus; dark ink on white so the writer always sees their words. */
+  .gw-field { width: 100%; font: 800 20px var(--font); color: var(--ink); -webkit-text-fill-color: var(--ink); background: #fff;
+    border: 3px solid var(--ink); border-radius: 14px; padding: 12px 14px; outline: none; -webkit-appearance: none; caret-color: var(--violet); }
+  .gw-field::placeholder { color: #a99cc9; -webkit-text-fill-color: #a99cc9; }
+  .gw-field:focus { box-shadow: 0 0 0 4px rgba(124, 92, 255, .35); }
+  .gw-code-field { text-transform: uppercase; letter-spacing: .4em; text-align: center; font-size: 30px; padding: 10px; }
+  textarea.gw-field { min-height: 112px; resize: none; line-height: 1.3; font-size: 19px; }
+  .gw-count { text-align: right; font-size: 14px; font-weight: 800; color: #7b6aa8; margin-top: 4px; }
+  .gw-btn { display: block; width: 100%; font: 900 20px var(--font); color: var(--ink); background: var(--gold);
+    border: 3px solid var(--ink); border-radius: 16px; padding: 14px 16px; box-shadow: 0 6px 0 var(--ink);
+    text-transform: uppercase; letter-spacing: .03em; cursor: pointer; transition: transform .06s, box-shadow .06s; }
+  .gw-btn:active:not(:disabled) { transform: translateY(5px); box-shadow: 0 1px 0 var(--ink); }
+  .gw-btn:disabled { opacity: .45; }
+  .gw-btn.coral { background: var(--coral); color: #fff; }
+  .gw-btn.teal { background: var(--teal); }
+  .gw-btn.violet { background: var(--violet); color: #fff; }
+  .gw-btn.ghost { background: transparent; color: #fff; border-color: rgba(255,255,255,.55); box-shadow: none;
+    font-size: 15px; padding: 10px; text-transform: none; }
+  .gw-btn.small { font-size: 15px; padding: 10px 12px; box-shadow: 0 4px 0 var(--ink); }
+  .gw-row { display: flex; gap: 10px; align-items: center; }
+  .gw-row > * { flex: 1; min-width: 0; }
+  .gw-lockrow { gap: 8px; position: sticky; bottom: 0; z-index: 3; }  /* always in reach, however long the list is */
+  .gw-order { padding: 12px; }
+  .gw-or { text-align: center; color: var(--dim); font-weight: 900; font-size: 15px; letter-spacing: .2em; }
+
+  /* --- avatars + players --- */
+  .gw-avatars { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 6px; }
+  .gw-av { aspect-ratio: 1; font-size: 21px; border: 2.5px solid var(--ink); border-radius: 12px; background: #fff;
+    display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer; min-width: 0; }
+  .gw-av.on { background: var(--gold); transform: scale(1.08); box-shadow: 0 3px 0 var(--ink); }
+  .gw-players { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .gw-p { text-align: center; position: relative; min-width: 0; }
+  .gw-p .face { width: 100%; aspect-ratio: 1; border-radius: 50%; border: 3px solid var(--ink); background: var(--paper);
+    display: flex; align-items: center; justify-content: center; font-size: 30px; box-shadow: 0 4px 0 var(--ink); }
+  /* Names get two lines before they are cut: "Grandpa Joe" fits on the narrowest phone. */
+  .gw-p .nm { font-size: 15px; font-weight: 900; margin-top: 6px; line-height: 1.15; overflow: hidden; overflow-wrap: anywhere;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  .gw-p.me .face { background: var(--gold); }
+  .gw-p.away { opacity: .4; }
+  .gw-p.empty .face { background: transparent; border-style: dashed; border-color: rgba(255,255,255,.35); box-shadow: none; color: rgba(255,255,255,.35); font-size: 22px; }
+  .gw-p .crown { position: absolute; top: -10px; right: 2px; font-size: 18px; transform: rotate(18deg); }
+  .gw-p .tick { position: absolute; bottom: 18px; right: 0; background: var(--teal); color: var(--ink); border: 2px solid var(--ink);
+    width: 22px; height: 22px; border-radius: 50%; font-size: 15px; font-weight: 900; display: flex; align-items: center; justify-content: center; }
+
+  /* --- lobby --- */
+  .gw-roomcode { text-align: center; }
+  .gw-roomcode .k { font-size: 15px; font-weight: 900; letter-spacing: .2em; color: var(--dim); }
+  .gw-roomcode .v { display: inline-block; font-size: 52px; font-weight: 900; letter-spacing: .14em; color: var(--ink);
+    background: var(--gold); border: 3px solid var(--ink); border-radius: 18px; padding: 2px 18px 2px 26px;
+    box-shadow: 0 6px 0 var(--ink); transform: rotate(-2deg); margin-top: 6px; max-width: 100%; }
+  .gw-wait { text-align: center; font-weight: 900; font-size: 18px; }
+  .gw-dots span { display: inline-block; animation: gw-bob 1s infinite; }
+  .gw-dots span:nth-child(2) { animation-delay: .15s; } .gw-dots span:nth-child(3) { animation-delay: .3s; }
+  @keyframes gw-bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-6px); } }
+  .gw-chip { display: inline-block; font-size: 15px; font-weight: 900; padding: 5px 10px; border-radius: 999px;
+    border: 2px solid var(--ink); background: var(--teal); color: var(--ink); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .gw-chip.off { background: #ece4ff; }
+  .gw-note { font-size: 15px; font-weight: 700; color: #5b4a8a; margin-top: 8px; overflow-wrap: anywhere; }
+  .gw-switch { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-weight: 800; font-size: 15px; margin-top: 12px; }
+  .gw-switch input { width: 24px; height: 24px; accent-color: var(--violet); flex: 0 0 auto; }
+  select.gw-field { font-size: 16px; padding: 10px; }
+
+  /* --- round header + prompt --- */
+  .gw-head { display: flex; align-items: center; gap: 10px; }
+  .gw-badge { flex: 1; min-width: 0; font-size: 14px; font-weight: 900; letter-spacing: .08em; text-transform: uppercase;
+    background: var(--violet); border: 2.5px solid var(--ink); border-radius: 12px; padding: 8px 10px; box-shadow: 0 4px 0 var(--ink);
+    line-height: 1.25; overflow-wrap: anywhere; }
+  .gw-badge b { color: var(--gold); }
+  .gw-clock { width: 54px; height: 54px; flex: 0 0 54px; position: relative; }
+  .gw-clock svg { width: 100%; height: 100%; transform: rotate(-90deg); }
+  .gw-clock .n { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-weight: 900; font-size: 18px; }
+  .gw-clock.low .n { color: var(--coral); }
+  .gw-prompt { font-size: 22px; font-weight: 900; line-height: 1.22; overflow-wrap: anywhere; }
+  .gw-scene { font-size: 15px; font-weight: 700; color: #5b4a8a; background: #f1e7ff; border-radius: 12px; padding: 9px 11px; margin-bottom: 10px; }
+  .gw-instr { font-size: 15px; font-weight: 800; color: #6b5a99; margin-top: 10px; }
+
+  /* --- answers --- */
+  .gw-opts { display: flex; flex-direction: column; gap: 12px; }
+  .gw-opt { text-align: left; width: 100%; font: 800 18px/1.25 var(--font); color: var(--ink); background: var(--paper);
+    border: 3px solid var(--ink); border-radius: 16px; padding: 14px 16px; box-shadow: 0 5px 0 var(--ink); cursor: pointer;
+    transition: transform .06s, box-shadow .06s; overflow-wrap: anywhere; }
+  .gw-opt:nth-child(4n+1) { transform: rotate(-.6deg); } .gw-opt:nth-child(4n+3) { transform: rotate(.6deg); }
+  .gw-opt:active:not(:disabled) { transform: translateY(4px); box-shadow: 0 1px 0 var(--ink); }
+  .gw-opt.mine { background: #e9e2fb; color: #6b5a99; box-shadow: none; border-style: dashed; }
+  .gw-opt.picked { background: var(--gold); }
+  .gw-opt .meta { display: block; font-size: 15px; font-weight: 900; color: #6b5a99; margin-top: 6px; }
+  /* race rounds: big game-show buttons */
+  .gw-picks { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .gw-pick { min-height: 84px; font: 900 19px/1.2 var(--font); color: var(--ink); border: 3px solid var(--ink); border-radius: 18px;
+    box-shadow: 0 6px 0 var(--ink); padding: 10px 8px; cursor: pointer; text-align: center; overflow-wrap: anywhere; }
+  .gw-pick:active:not(:disabled) { transform: translateY(5px); box-shadow: 0 1px 0 var(--ink); }
+  .gw-pick .l { display: block; font-size: 15px; opacity: .7; }
+  .gw-pick.c0 { background: var(--gold); } .gw-pick.c1 { background: var(--teal); }
+  .gw-pick.c2 { background: #ff9b9b; } .gw-pick.c3 { background: #b9a6ff; }
+  .gw-picks.tf .gw-pick { min-height: 120px; font-size: 30px; }
+  .gw-picks.tf .c0 { background: var(--teal); } .gw-picks.tf .c1 { background: var(--coral); color: #fff; }
+  .gw-pick.right { outline: 5px solid #fff; background: #4ade80 !important; color: var(--ink); }
+  .gw-pick.dim { opacity: .4; }
+  /* Closed while the TV reads the clue out. */
+  .gw-picks.closed .gw-pick, .gw-board2.closed .gw-cell { filter: grayscale(1); opacity: .45; box-shadow: none; }
+  .gw-listen { text-align: center; font: 900 18px var(--font); color: #fff3c4; animation: gw-pulse 1.2s ease-in-out infinite; }
+  @keyframes gw-pulse { 50% { opacity: .5; } }
+  .gw-board2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .gw-cell { font: 800 16px/1.2 var(--font); color: var(--ink); background: var(--paper); border: 3px solid var(--ink); border-radius: 14px;
+    padding: 10px 8px; min-height: 52px; box-shadow: 0 4px 0 var(--ink); cursor: pointer; text-align: center; overflow-wrap: anywhere; }
+  .gw-cell.sel { background: var(--gold); }
+  .gw-cell.m0 { background: #ffd66b; } .gw-cell.m1 { background: #7ee8d5; } .gw-cell.m2 { background: #ffb3b3; }
+  .gw-cell.m3 { background: #cdbdff; } .gw-cell.m4 { background: #a7e3ff; }
+  .gw-cell .k { display: inline-block; min-width: 22px; font-weight: 900; }
+  .gw-cell.used { opacity: .45; }
+  .gw-colhead { font: 900 15px var(--font); color: #fff; text-transform: uppercase; letter-spacing: .08em; text-align: center; }
+  .gw-opt.win { background: #fff1b8; } .gw-opt.trap { background: #ffd9d9; } .gw-opt.truth { background: #c9f7ec; }
+  .gw-opt .pts { float: right; color: #138a6f; font-weight: 900; margin-left: 8px; }
+
+  /* --- big status screens --- */
+  .gw-hero { text-align: center; padding: 20px 8px; }
+  .gw-hero .big { font-size: 64px; line-height: 1; filter: drop-shadow(0 6px 0 rgba(0,0,0,.25)); }
+  .gw-hero h1 { font-size: 30px; font-weight: 900; margin: 12px 0 6px; text-shadow: 0 3px 0 var(--ink); }
+  .gw-hero p { margin: 0; color: var(--dim); font-weight: 800; font-size: 16px; overflow-wrap: anywhere; }
+  .gw-delta { display: inline-block; margin-top: 14px; font-size: 26px; font-weight: 900; color: var(--ink); background: var(--teal);
+    border: 3px solid var(--ink); border-radius: 14px; padding: 4px 14px; box-shadow: 0 5px 0 var(--ink); transform: rotate(-2deg); }
+  .gw-delta.zero { background: rgba(255,255,255,.15); color: #fff; border-color: rgba(255,255,255,.4); box-shadow: none; }
+  .gw-delta.neg { background: var(--coral); color: #fff; }
+  .gw-board { display: flex; flex-direction: column; gap: 8px; }
+  .gw-line { display: flex; align-items: center; gap: 10px; background: rgba(255,255,255,.08); border: 2px solid rgba(255,255,255,.15);
+    border-radius: 14px; padding: 9px 12px; font-weight: 900; }
+  .gw-line.me { background: var(--gold); color: var(--ink); border-color: var(--ink); }
+  .gw-line .r { width: 26px; text-align: center; } .gw-line .a { font-size: 22px; }
+  .gw-line .n { flex: 1; min-width: 0; overflow: hidden; line-height: 1.15; overflow-wrap: break-word;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  /* The score with this round's change under it: the name keeps the room. */
+  .gw-line .s { flex: 0 0 auto; display: flex; flex-direction: column; align-items: flex-end; line-height: 1.1; }
+  .gw-line .d { font-size: 14px; color: var(--teal); } .gw-line.me .d { color: #0d6e58; }
+  .gw-line .d.neg { color: #ff9b9b; } .gw-line.me .d.neg { color: #be123c; }
+
+  /* --- sheet + toast --- */
+  @keyframes gw-fade { from { opacity: 0; } }
+  .gw-status { margin-top: 12px; font-weight: 800; font-size: 15px; border-radius: 12px; padding: 10px 12px; background: #f1e7ff; overflow-wrap: anywhere; }
+  .gw-status.ok { background: #c9f7ec; } .gw-status.err { background: #ffd9d9; }
+  #gw-toast { position: absolute; left: 16px; right: 16px; bottom: calc(18px + var(--fk-safe-bottom)); z-index: 40;
+    background: var(--ink); color: #fff; border: 2px solid var(--gold); border-radius: 14px; padding: 12px 14px; font: 800 15px var(--font);
+    text-align: center; transform: translateY(20px); opacity: 0; visibility: hidden; transition: transform .25s, opacity .25s, visibility .25s; pointer-events: none; }
+  #gw-toast.on { transform: none; opacity: 1; visibility: visible; }
+  .gw-ways { margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .gw-join-row { display: flex; gap: 8px; align-items: stretch; }
+  .gw-join-row .gw-field { flex: 1 1 auto; min-width: 0; margin: 0; text-align: center; letter-spacing: .25em; font-size: 22px; }
+  .gw-join-row .gw-btn { flex: 0 0 auto; width: auto; padding-left: 22px; padding-right: 22px; }
+  /* Short phones: a smaller header so both ways in stay above the fold. */
+  @media (max-height: 760px) {
+    .gw-tall-only { display: none; }
+    .gw-logo .a { font-size: 16px; } .gw-logo .b { font-size: 26px; } .gw-logo .c { font-size: 15px; }
+  }
+  /* The one button that moves the game on stays on screen while the clock runs, however long the text above it is. */
+  .gw-send-row { margin-top: 8px; position: sticky; bottom: -18px; z-index: 2; padding-bottom: 6px; }
+  .gw-send-row .gw-btn:disabled { opacity: 1; background: #ffb9b0; }
+  #gw-next { position: sticky; bottom: -14px; z-index: 3; }
+  @media (max-height: 700px) {
+    #gw-app { padding-top: calc(var(--fk-safe-top) + 56px); }
+    #gw-screen { gap: 10px; }
+    .gw-card { padding: 12px; }
+    .gw-prompt { font-size: 19px; } .gw-instr { font-size: 14px; margin-top: 6px; }
+    .gw-hero { padding: 6px 8px; } .gw-hero .big { font-size: 44px; } .gw-hero h1 { font-size: 26px; margin: 6px 0 4px; }
+    .gw-delta { margin-top: 8px; font-size: 22px; }
+    #gw-answer { height: 68px; } .gw-count { margin-top: 2px; }
+  }
+  /* A phone held sideways: the question on the left, the answer on the right. */
+  @media (orientation: landscape) and (max-height: 520px) {
+    #gw-app { padding-top: calc(var(--fk-safe-top) + 10px); }
+    .gw-head { padding: 0 64px 0 210px; }
+    #gw-screen { max-width: 860px; }
+    #gw-screen:has(#gw-answer) { display: grid; grid-template-columns: 1fr 1fr; align-items: start; }
+    #gw-screen:has(#gw-answer) > .gw-head, #gw-screen:has(#gw-answer) > .gw-head ~ :nth-child(n+5) { grid-column: 1 / -1; }
+  }
+  /* Held sideways: who you are on the left, the ways in on the right. */
+  @media (orientation: landscape) and (max-height: 520px) {
+    .gw-front { display: flex; gap: 16px; align-items: center; }
+    .gw-front > * { flex: 1 1 0; min-width: 0; margin-top: 0; }
+  }
+  /* Two halves of a screen that lie side by side on a tablet or a computer; on a phone they are simply not there. */
+  .gw-two, .gw-half { display: contents; }
+  .gw-people { display: none; }
+  @media (min-width: 700px) and (min-height: 600px) {
+    #gw-app { display: flex; flex-direction: column; }
+    #gw-screen { width: 100%; flex: 1 0 auto; }
+    #gw-screen:has(.gw-roomcode), #gw-screen:has(.gw-front) { justify-content: center; }  /* nothing runs yet: in the middle */
+    .gw-card .gw-avatars { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); margin: 0; }
+    .gw-card .gw-avatars .gw-av { width: auto; height: auto; }
+    /* Everybody at the table, with the score and a tick for who is ready. */
+    .gw-people { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-top: auto; padding-top: 6px; }
+    .gw-man { display: flex; align-items: center; gap: 9px; padding: 7px 16px 7px 8px; border-radius: 999px; background: rgba(27, 15, 59, .55);
+      border: 2.5px solid rgba(255,255,255,.18); font-weight: 900; font-size: 18px; transition: border-color .25s, background .25s; }
+    .gw-man .a { font-size: 27px; } .gw-man .s { color: var(--gold); }
+    .gw-man.me { border-color: var(--gold); }
+    .gw-man.ready { background: var(--teal); border-color: var(--ink); color: var(--ink); } .gw-man.ready .s { color: var(--ink); }
+    .gw-man.away { opacity: .5; }
+    #gw-screen:has(.gw-people) .gw-players { display: none; }  /* the foot of the screen says it already */
+  }
+  /* A tablet held upright: the phone's order, sized for the larger glass. */
+  @media (min-width: 700px) and (max-width: 899px) and (min-height: 800px) {
+    #gw-screen { max-width: 680px; gap: 20px; }
+    .gw-prompt { font-size: 30px; } .gw-opt { font-size: 23px; padding: 18px 20px; } .gw-pick { min-height: 116px; font-size: 25px; } .gw-cell { font-size: 20px; min-height: 60px; }
+    .gw-badge { font-size: 18px; } .gw-instr, .gw-scene { font-size: 18px; } textarea.gw-field { min-height: 150px; font-size: 23px; }
+    .gw-logo .a { font-size: 34px; } .gw-logo .b { font-size: 60px; } .gw-logo .c { font-size: 25px; } .gw-tag { font-size: 18px; }
+    .gw-p .face { font-size: 54px; } .gw-p .nm { font-size: 18px; } .gw-roomcode .v { font-size: 72px; } .gw-card { padding: 22px 24px; } .gw-note, .gw-card li { font-size: 18px; }
+    .gw-hero .big { font-size: 84px; } .gw-hero h1 { font-size: 40px; } .gw-hero p { font-size: 20px; } .gw-line { font-size: 20px; }
+  }
+  /* A tablet or a computer is a stage of its own: the question large, the answers beside or below it, everybody at the foot. */
+  @media (min-width: 900px) and (min-height: 600px) {
+    #gw-app { padding-top: calc(var(--fk-safe-top) + 24px); }
+    #gw-screen { max-width: 1120px; gap: 22px; }
+    #gw-screen:has(.gw-roomcode) { padding: 44px 0; }
+    .gw-head { padding: 0 72px; }
+    .gw-badge { font-size: 20px; padding: 12px 18px; }
+    .gw-clock { width: 84px; height: 84px; flex-basis: 84px; } .gw-clock .n { font-size: 28px; }
+    .gw-card { padding: 22px 26px; }
+    .gw-label { font-size: 17px; }
+    .gw-prompt { font-size: clamp(28px, 3.1vw, 40px); }
+    .gw-scene, .gw-instr { font-size: 19px; }
+    .gw-tag { font-size: 18px; }
+    .gw-two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 26px; align-items: start; }
+    .gw-two > .gw-half { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+    textarea.gw-field { min-height: 170px; font-size: 24px; }
+    .gw-btn { font-size: 23px; } .gw-btn.small, .gw-btn.ghost { font-size: 18px; }
+    .gw-opts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; align-items: stretch; }
+    .gw-opt { font-size: 23px; padding: 20px 22px; }
+    .gw-opts > .gw-opt:last-child:nth-child(odd) { grid-column: 1 / -1; }
+    .gw-opt .meta { font-size: 17px; }
+    .gw-picks { gap: 18px; } .gw-pick { min-height: 128px; font-size: 27px; } .gw-pick .l { font-size: 18px; }
+    .gw-picks.tf .gw-pick { min-height: 180px; font-size: 44px; }
+    .gw-board2 { gap: 12px; width: 100%; max-width: 820px; margin: 0 auto; }
+    .gw-cell { font-size: 21px; min-height: 60px; } .gw-colhead, .gw-listen { font-size: 20px; }
+    .gw-half .gw-board2 { max-width: none; } .gw-order { padding: 18px 26px; font-size: 21px; min-height: 236px; }
+    .gw-hero .big { font-size: 96px; } .gw-hero h1 { font-size: 46px; } .gw-hero p { font-size: 21px; } .gw-delta { font-size: 34px; }
+    .gw-board { width: 100%; max-width: 760px; margin: 0 auto; gap: 10px; }
+    .gw-line { font-size: 21px; padding: 11px 18px; } .gw-line .a { font-size: 28px; } .gw-line .d { font-size: 16px; }
+    #gw-next, #gw-again, #gw-leave { width: 100%; max-width: 760px; margin-left: auto; margin-right: auto; }
+    .gw-players { grid-template-columns: repeat(auto-fit, minmax(92px, 112px)); justify-content: center; gap: 16px; }
+    .gw-half .gw-players { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .gw-p .face { font-size: 44px; } .gw-p .nm { font-size: 17px; }
+    .gw-roomcode .v { font-size: 74px; }
+    .gw-front { display: flex; gap: 34px; align-items: center; padding: 30px; }
+    .gw-front > * { flex: 1 1 0; min-width: 0; margin-top: 0; }
+    .gw-logo .a { font-size: 34px; } .gw-logo .b { font-size: 60px; } .gw-logo .c { font-size: 25px; }
+    #gw-toast { left: 50%; right: auto; width: 560px; margin-left: -280px; font-size: 18px; }
+  }
+  @media (prefers-reduced-motion: reduce) { .gw-enter, .gw-dots span { animation: none; } }
+</style>
+</head>
+<body>
+<div id="fk-stage"></div>
+<div id="gw-app"><div id="gw-screen"></div></div>
+<div id="gw-toast" role="status" aria-live="polite"></div>
+<script>
+(function () {
+  "use strict";
+
+  /* ================= identity & parameters ================= */
+  const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
+  const query = new URLSearchParams(location.search);
+  hash.forEach((v, k) => query.set(k, v));
+  const store = {
+    get(k) { try { return localStorage.getItem("gw:" + k) || ""; } catch (_) { return ""; } },
+    set(k, v) { try { localStorage.setItem("gw:" + k, v); } catch (_) {} }
+  };
+  const cleanName = (s) => String(s || "").replace(/[^\p{L}\p{N} .'-]/gu, "").trim().slice(0, 20);
+  const cleanCode = (s) => String(s || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8);
+  const appName = cleanName(query.get("name") || "");
+  let myName = appName || cleanName(store.get("name"));
+  let myAvatar = store.get("avatar");
+  let myId = store.get("player_id");
+  function newId() {
+    const bytes = crypto.getRandomValues(new Uint8Array(12));
+    myId = "gw_" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    store.set("player_id", myId);
+  }
+  if (!myId) newId();
+  const AVATARS = ["👑", "🦁", "🕊️", "🐑", "🐪", "🐟", "🎺", "🏺", "⭐", "🛡️", "🌿", "🍇", "⛵", "🔥", "🌈", "🦉"];
+  if (!AVATARS.includes(myAvatar)) myAvatar = AVATARS[Math.floor(Math.random() * AVATARS.length)];
+  const isAutomatedCheck = navigator.webdriver === true;
+
+  /* ================= state ================= */
+  let code = cleanCode(query.get("room") || "");
+  let invited = !!code;   // by a scanned code or an invitation: joining is then the one big button
+  let room = null;
+  let view = "join";
+  let busy = false;
+  let draft = "";
+  let draftFor = "";
+  const drafts = {
+    get(k) { try { return sessionStorage.getItem("gw:draft:" + k) || ""; } catch (_) { return ""; } },
+    set(k, v) { try { sessionStorage.setItem("gw:draft:" + k, v); } catch (_) {} }
+  };
+  let pollTimer = null;
+  let lastSig = "";
+  let deadline = 0;
+  let holdUntil = 0;
+  let autoSentFor = ""; // the round whose unsent draft was sent when time ran out // streamed TV: the picture is behind, so each phase waits for it
+  let stageEverSeen = false; // a TV played for this room: phones stay silent from then on
+  const spoken = {};
+  let voices = [];
+  let useAiPrompts = false;
+  let openRooms = [];
+  let scorePostedFor = store.get("posted"); // survives a reload, so a match's score is posted once
+  let failures = 0;
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  /* ================= kit: controller shell ================= */
+  const kit = FamilyKit.create({
+    slug: "good-word",
+    title: "Parable Party",
+    tagline: "Write it, vote for it, laugh about it.",
+    emoji: "📜",
+    accent: "#ffc83d",
+    accent2: "#7c5cff",
+    bg: "#120a2e",
+    scoreLabel: "Points",
+    howTo: ["Join with the room code or the invitation.", "Write answers, vote for favourites, dodge the Scribe's Trap."],
+    onStart() {}
+  });
+  const stage = kit.canvas();
+  const motes = [];
+  for (let i = 0; i < 46; i++) {
+    motes.push({ x: Math.random(), y: Math.random(), r: 1.5 + Math.random() * 2.5, s: 0.004 + Math.random() * 0.012, p: Math.random() * 6.28 });
+  }
+  kit.run(
+    () => {},
+    () => {
+      const ctx = stage.ctx, w = stage.w, h = stage.h, t = performance.now() / 1000;
+      const g = ctx.createLinearGradient(0, 0, 0, h);
+      // A bright studio set: violet into magenta, spinning spotlight rays, falling confetti.
+      g.addColorStop(0, "#6d28d9"); g.addColorStop(0.5, "#a21caf"); g.addColorStop(1, "#4c1d95");
+      ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+      ctx.save();
+      ctx.translate(w / 2, h * 0.32);
+      ctx.rotate(t * 0.05);
+      const ray = Math.max(w, h) * 1.3;
+      for (let i = 0; i < 16; i++) {
+        ctx.rotate(Math.PI / 8);
+        ctx.fillStyle = i % 2 ? "rgba(255,200,61,0.13)" : "rgba(255,255,255,0.07)";
+        ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(-ray * 0.2, ray); ctx.lineTo(ray * 0.2, ray); ctx.fill();
+      }
+      ctx.restore();
+      const confetti = ["#ffc83d", "#2ed3b7", "#ff6b6b", "#ffffff", "#7dd3fc"];
+      for (let i = 0; i < motes.length; i++) {
+        const m = motes[i];
+        m.y += m.s * 0.03; if (m.y > 1.02) { m.y = -0.02; m.x = Math.random(); }
+        ctx.save();
+        ctx.translate(m.x * w + Math.sin(t * 0.8 + m.p) * 10, m.y * h);
+        ctx.rotate(t * 2 + m.p);
+        ctx.fillStyle = confetti[i % confetti.length];
+        ctx.globalAlpha = 0.75;
+        ctx.fillRect(-m.r * 1.6, -m.r * 0.7, m.r * 3.2, m.r * 1.4);
+        ctx.restore();
+      }
+      kit.fx.draw(ctx);
+    }
+  );
+  kit.start();
+  // A controller never shows a pause card: when the phone wakes up, carry on.
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    if (kit.state === "paused") kit.resume();
+    if (code && view === "room") poll();
+  });
+
+  /* ================= network ================= */
+  function api(path, body) {
+    const opts = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+    // A request on bad Wi-Fi gives up after a while, so "busy" can never hold the buttons forever.
+    if (typeof AbortController === "function") {
+      const ac = new AbortController();
+      opts.signal = ac.signal;
+      setTimeout(() => ac.abort(), 12000);
+    }
+    return fetch(path, opts).catch((e) => {
+      throw new Error(e && e.name === "AbortError" ? "The connection is slow. Try again." : "Can't reach the game. Check Wi-Fi.");
+    }).then((r) => r.json().catch(() => ({})).then((d) => {
+      if (!r.ok || d.success === false) { const e = new Error(d.error || ("HTTP " + r.status)); e.status = r.status; e.data = d; throw e; }
+      return d;
+    }));
+  }
+  function toast(text) {
+    const t = $("gw-toast");
+    t.textContent = text;
+    t.classList.add("on");
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(() => t.classList.remove("on"), 3400);
+  }
+  function tap() { kit.haptic(12); }
+
+  /* ================= sound: the TV is the speaker ================= */
+  function phoneMaySpeak() {
+    if (!room || !room.you_are_host) return false;
+    // A streamed TV (Roku) has no announcer of its own: the host phone is the voice.
+    if (room.stage_delay_s > 0) return true;
+    return !(stageEverSeen || room.stage_connected);
+  }
+  function holding() { return holdUntil > Date.now(); }
+  function sfx(name) { if (phoneMaySpeak()) kit.sound.play(name); }
+  let currentAudio = null;
+  let latestLine = "";  // the newest line asked for: a slower, older clip never plays over it
+  let lineInFlight = false;
+  function stopLine() {
+    try { if (currentAudio) { currentAudio.pause(); URL.revokeObjectURL(currentAudio.__url); } } catch (_) {}
+    currentAudio = null;
+  }
+  function announce(text, key) {
+    if (!text || spoken[key]) return;
+    spoken[key] = true;
+    if (!phoneMaySpeak() || isAutomatedCheck) return;
+    latestLine = key;
+    lineInFlight = true;
+    fetch("/api/party/tts", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: String(text).replace(/_{3,}/g, "blank").slice(0, 700), voice: room.voice || "" })
+    }).then((r) => (r.status === 200 ? r.blob() : null)).then((blob) => {
+      if (latestLine === key) lineInFlight = false;
+      if (!blob || blob.size < 128 || latestLine !== key || !room || !phoneMaySpeak()) return;
+      // In step with the TV picture: wait out whatever is left of the hold.
+      setTimeout(() => {
+        if (latestLine !== key || !room || !phoneMaySpeak()) return; // the game moved on, or ended
+        stopLine();
+        const url = URL.createObjectURL(blob);
+        const el = currentAudio = new Audio(url);
+        el.__url = url;
+        music.duck(true);
+        el.onended = el.onerror = () => {
+          music.duck(false);
+          try { URL.revokeObjectURL(url); } catch (_) {}
+          if (currentAudio === el) currentAudio = null;
+        };
+        el.play().catch(() => music.duck(false));
+      }, Math.max(0, holdUntil - Date.now()));
+    }).catch(() => { if (latestLine === key) lineInFlight = false; });
+  }
+  /* ================= game-show music (only where the announcer plays) ================= */
+  const music = (() => {
+    let cues = null, loadedAt = 0, bed = null, bedName = "", ducked = false, lastKey = "", timer = 0;
+    const ready = (n) => cues && cues[n] && cues[n].ready;
+    const level = () => ((cues && cues[bedName]) ? cues[bedName].volume : 0.3) * (ducked ? 0.22 : 1);
+    function fade(el, to, ms, done) {
+      if (el.__fade) clearInterval(el.__fade); // one fade per element, or duck and fade-in fight
+      const from = el.volume, t0 = Date.now();
+      const iv = el.__fade = setInterval(() => {
+        const k = Math.min(1, (Date.now() - t0) / ms);
+        try { el.volume = Math.max(0, Math.min(1, from + (to - from) * k)); } catch (_) {}
+        if (k >= 1) { clearInterval(iv); if (done) done(); }
+      }, 50);
+    }
+    function load() {
+      if (loadedAt && Date.now() - loadedAt < 60000) return;
+      loadedAt = Date.now();
+      fetch("/api/party/music").then((r) => r.json()).then((d) => { if (d && d.cues) { cues = d.cues; if (room) apply(room, true); } }).catch(() => {});
+    }
+    function setBed(name) {
+      if (!ready(name)) name = "";
+      if (name === bedName) return;
+      const old = bed;
+      if (old) fade(old, 0, 900, () => { try { old.pause(); } catch (_) {} });
+      bed = null; bedName = name;
+      if (!name) return;
+      bed = new Audio(cues[name].url);
+      bed.loop = true; bed.volume = 0;
+      bed.play().catch(() => {});
+      fade(bed, level(), 1200);
+    }
+    function sting(name) {
+      if (!ready(name)) return;
+      const el = new Audio(cues[name].url);
+      el.volume = cues[name].volume;
+      stings.add(el);
+      duck(true);
+      el.onended = el.onerror = () => { duck(false); stings.delete(el); };
+      el.play().catch(() => duck(false));
+    }
+    const stings = new Set();
+    function duck(on) { ducked = on; if (bed) fade(bed, level(), 300); }
+    const BEDS = { lobby: "lobby", writing: "think", voting: "vote", reveal: "reveal", racing: "vote" };
+    function apply(r, quiet) {
+      clearTimeout(timer);
+      if (!r || !phoneMaySpeak() || r.music === false || isAutomatedCheck) { setBed(""); return; }
+      load();
+      const key = stepKey(r);
+      const go = () => {
+        if (!quiet && key !== lastKey) {
+          if (r.phase === "writing" && r.round === 1) sting("theme");
+          if (r.phase === "finished") sting("finale");
+        }
+        lastKey = key;
+        setBed(BEDS[r.phase] || "");
+      };
+      // With a streamed TV the music changes when the picture does.
+      const wait = Math.max(0, holdUntil - Date.now());
+      if (wait > 0 && key !== lastKey) timer = setTimeout(go, wait); else go();
+    }
+    function stop() {
+      // The game is over: nothing queued, nothing looping, no fanfare left playing.
+      clearTimeout(timer);
+      stings.forEach((el) => { try { el.pause(); } catch (_) {} });
+      stings.clear();
+      setBed("");
+    }
+    return { apply, duck, stop };
+  })();
+
+  // The host's chatter while players write and vote, where the phone is the speaker.
+  let phaseStartLocal = 0, chatterKey = "";
+  const chatterDone = {};
+  setInterval(() => {
+    if (!room || !room.chatter || !room.chatter.length || !phoneMaySpeak() || isAutomatedCheck) return;
+    if (lineInFlight || (currentAudio && !currentAudio.paused && !currentAudio.ended)) return;
+    const age = (Date.now() - phaseStartLocal) / 1000;
+    room.chatter.forEach((c, i) => {
+      const k = chatterKey + ":c" + i;
+      if (chatterDone[k] || age < c.at) return;
+      chatterDone[k] = true;
+      if (age - c.at < 8) announce(c.text, k);
+    });
+  }, 500);
+
+  // A race moves through clues inside one phase: each clue and answer flash is its own moment.
+  function stepKey(r) { return r.match_id + ":" + r.round + ":" + r.phase + (r.step ? ":" + r.step : ""); }
+  function announceFor(r) {
+    if (r.waiting) return;  // nothing to say until the screen goes (its line is not even sent yet)
+    const k = stepKey(r);
+    // A page opened (or reloaded) well into a screen does not start its line again from the top.
+    if (k !== chatterKey && r.phase !== "lobby" && (r.phase_age_s || 0) > 3) spoken[k] = true;
+    if (k !== chatterKey) { chatterKey = k; phaseStartLocal = Date.now() - (r.phase_age_s || 0) * 1000; }
+    else if (r.phase === "reveal" && Math.abs((Date.now() - phaseStartLocal) / 1000 - (r.phase_age_s || 0)) > 1.5) {
+      phaseStartLocal = Date.now() - (r.phase_age_s || 0) * 1000;  // the host skipped ahead to the scoreboard
+      lastSig = "";
+    }
+    if (r.phase !== "lobby" && r.announce) { announce(r.announce, k); return; }
+    if (r.phase === "writing" && r.prompt) announce(r.prompt.announcer || ("Round " + r.round + "! " + r.prompt.prompt), k);
+    else if (r.phase === "voting") announce("All the scrolls are in! Vote for your favorite!", k);
+    else if (r.phase === "reveal" && r.reveal) announce(r.reveal.announcer, k);
+    else if (r.phase === "finished") {
+      const w = seatsOf(r)[0];
+      if (w) announce(w.name + " wins the Golden Scroll with " + w.score + " points!", k);
+    }
+  }
+
+  /* ================= room lifecycle ================= */
+  function join(targetCode, create) {
+    if (busy) return;
+    const field = $("gw-name");
+    const name = cleanName(field ? field.value : myName);
+    if (!name) { toast("Type your name first!"); if (field) field.focus(); return; }
+    if (!create && !cleanCode(targetCode)) { toast("Type the room code."); return; }
+    myName = name; store.set("name", name); store.set("avatar", myAvatar);
+    busy = true; render();
+    const ask = (more) => api("/api/party/rooms", Object.assign({
+      code: create ? "" : cleanCode(targetCode), player_id: myId, device_id: FamilyKit.phone(), name: myName, initials: myName,
+      avatar: myAvatar, create_if_missing: !!create
+    }, more));
+    const enter = (d) => {
+      busy = false;
+      if (d.player_id && d.player_id !== myId) { myId = d.player_id; store.set("player_id", myId); }  // the seat came back with an id of its own
+      code = d.room.code; store.set("room", code);
+      const me = (d.room.players || []).find((p) => p.id === d.room.you);
+      if (me) { myAvatar = me.avatar; store.set("avatar", myAvatar); }
+      tap();
+      view = "room";
+      setRoom(d.room);
+      startPolling();
+      render(true);
+      try { history.replaceState(null, "", location.pathname + location.search + "#room=" + code); } catch (_) {}
+    };
+    const failed = (e) => {
+      busy = false; render();
+      // The match is on and this phone is not in it: maybe its person was, on another phone.
+      if (FamilyKit.comeBack(e.data, {
+        icon: (picture) => picture,
+        join: (seat) => ask({ take_seat: seat === undefined ? "" : seat }).then((d) => { enter(d); return d; }, (err) => err.data),
+        fresh: () => { newId(); busy = true; render(); ask({ as_new: true }).then(enter).catch(failed); },
+        done: (why) => { if (why) toast(why); }
+      })) return;
+      toast(e.status === 404 ? "No room called " + cleanCode(targetCode) + ". Check the code." : (e.message || "Could not join."));
+    };
+    ask().then(enter).catch(failed);
+  }
+  function leave() {
+    if (code) api(`/api/party/rooms/${encodeURIComponent(code)}/leave`, { player_id: myId }).catch(() => {});
+    closeLocally();
+  }
+  function endForEveryone() {
+    if (!code) return;
+    // Take the game off the TV too, so it doesn't sit on a "thanks" page.
+    tvSheet.release();
+    api(`/api/party/rooms/${encodeURIComponent(code)}/end`, { player_id: myId })
+      .then(() => { toast("Game ended for everyone."); closeLocally(); })
+      .catch((e) => toast(e.message || "Could not end the game."));
+  }
+  function silence() {
+    // A game that is over makes no more sound: no announcer, no music, no chatter.
+    latestLine = "";
+    stopLine();
+    try { music.stop(); } catch (_) {}
+    holdUntil = 0;
+  }
+  function closeLocally() {
+    silence();
+    if (pollTimer) clearTimeout(pollTimer);
+    clearTimeout(goTimer);
+    pollTimer = null; room = null; code = ""; invited = false; store.set("room", ""); view = "join"; lastSig = "";
+    try { history.replaceState(null, "", location.pathname + location.search); } catch (_) {}
+    loadOpenRooms(); render(true);
+  }
+  function startPolling() {
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = setTimeout(pollLoop, 0);
+  }
+  function pollLoop() {
+    if (!code) { pollTimer = null; return; }
+    poll();
+    // Faster while a screen waits to go, so every device picks it up together.
+    pollTimer = setTimeout(pollLoop, (room && room.poll_ms) || 1000);
+  }
+  // The server's clock as seen from this device (see the TV page): offset from the fastest recent
+  // poll, so deadlines and openings land on the same instant on every screen.
+  const clockSamples = [];
+  let clockOffset = null;
+  function noteClock(serverTime, sent, recv) {
+    if (!serverTime) return;
+    clockSamples.push({ rtt: recv - sent, off: serverTime * 1000 - (sent + recv) / 2 });
+    if (clockSamples.length > 30) clockSamples.shift();
+    clockOffset = clockSamples.reduce((a, b) => (b.rtt < a.rtt ? b : a)).off;
+  }
+  function localAt(serverSeconds) { return serverSeconds * 1000 - (clockOffset || 0); }
+  function poll() {
+    if (!code) return;
+    const sent = Date.now();
+    // "ready": the screen this device is on (it has the newest one the room sent it); sent from the
+    // first poll, empty until there is one, so the room knows this device reports.
+    const ready = "&ready=" + (room ? encodeURIComponent(stepKey(room)) : "");
+    fetch(`/api/party/rooms/${encodeURIComponent(code)}?player_id=${encodeURIComponent(myId)}${ready}`)
+      .then((r) => r.json().then((d) => ({ status: r.status, d })))
+      .then(({ status, d }) => {
+        if (status === 404) { toast("This game has ended."); closeLocally(); return; }
+        if (d && d.success && d.room && d.room.moved) { newId(); toast("Your seat is on another phone now."); closeLocally(); return; }
+        if (d && d.success && d.room) { failures = 0; noteClock(d.room.server_time, sent, Date.now()); setRoom(d.room); }
+      })
+      .catch(() => { failures++; if (failures === 4) toast("Reconnecting…"); });
+  }
+  /* Every screen goes everywhere at once (the room decides; see party._gate_unlocked). A new
+     screen arrives "waiting" with nothing on it; this device says it is ready on its next poll,
+     and once the TV and every device are ready the room names the go moment (go_in), when this
+     device fetches the screen. A reply that left before the go moment never takes it back. */
+  const goneKeys = {};
+  let goTimer = null;
+  let seenBuild = "";
+  function setRoom(r) {
+    // A deploy happened while this page was open: reload it (the game lives on the server).
+    if (r.build) { if (!seenBuild) seenBuild = r.build; else if (r.build !== seenBuild) { location.reload(); return; } }
+    if (r.waiting && goneKeys[stepKey(r)]) return;  // an old reply: this screen has already gone
+    if (!r.waiting) goneKeys[stepKey(r)] = true;
+    clearTimeout(goTimer);
+    clearTimeout(setRoom.listenTimer);
+    if (r.listening && r.open_at && clockOffset !== null) {
+      const wait = localAt(r.open_at) - Date.now();
+      if (wait < 3000000) setRoom.listenTimer = setTimeout(() => { lastSig = ""; render(); }, Math.max(0, wait) + 30);
+    }
+    if (r.waiting && r.go_in !== null && r.go_in !== undefined) {
+      const goIn = r.go_at && clockOffset !== null ? localAt(r.go_at) - Date.now() : r.go_in * 1000;
+      goTimer = setTimeout(poll, Math.max(0, goIn) + 30);  // fetch the screen the moment it goes
+    }
+    const prev = room;
+    room = r;
+    if (r.stage_connected) stageEverSeen = true;
+    if (["writing", "voting", "reveal", "racing"].includes(r.phase)) {
+      deadline = r.deadline_at && clockOffset !== null && !r.waiting
+        ? localAt(r.deadline_at)  // the same instant on every screen
+        : Date.now() + (r.seconds_remaining || 0) * 1000;
+      const hold = Math.max(0, (r.stage_delay_s || 0) - (r.phase_age_s || 0));
+      holdUntil = hold > 0.2 ? Date.now() + hold * 1000 : 0;
+      if (holdUntil) {
+        clearTimeout(setRoom.holdTimer);
+        setRoom.holdTimer = setTimeout(() => { lastSig = room ? signature(room) : ""; render(true); }, hold * 1000 + 50);
+      }
+    } else holdUntil = 0;
+    const me = meOf(r);
+    // Points land with the host's result, not before it (the reveal used to show them in the HUD at once).
+    if (me && typeof me.score === "number" && me.score !== kit.score && !(r.phase === "reveal" && !resultCalled(r))) {
+      kit.setScore(me.score, { quiet: true });
+    }
+    if (r.phase === "writing" && draftFor !== r.match_id + ":" + r.round) {
+      draftFor = r.match_id + ":" + r.round;
+      draft = drafts.get(draftFor);  // a reload (iOS drops background tabs) keeps what was typed
+    }
+    const moved = !prev || prev.phase !== r.phase || prev.round !== r.round || prev.match_id !== r.match_id;
+    if (r.phase === "racing" && r.race && !r.race.flash) {
+      const opensIn = Number(r.race.opens_in || 0);
+      const at = opensIn > 0 ? (r.race.open_at && clockOffset !== null ? localAt(r.race.open_at) : Date.now() + opensIn * 1000) : 0;
+      if (!raceOpenAt || Math.abs(at - raceOpenAt) > 600 || !at) raceOpenAt = at;
+      clearTimeout(setRoom.openTimer);
+      if (at) setRoom.openTimer = setTimeout(() => { raceOpenAt = 0; tap(); lastSig = ""; render(); }, Math.max(0, raceOpenAt - Date.now()) + 30);
+    }
+    if (r.phase === "racing" && (!prev || stepKey(prev) !== stepKey(r))) {
+      if (!r.race || !r.race.flash) raceUi = { key: stepKey(r), sel: -1, map: {}, order: [] };
+      else if (r.race.mine) {
+        // Not before a streamed TV shows the answer.
+        const ding = r.race.mine.correct ? "win" : "lose";
+        const wait = holdUntil - Date.now();
+        if (wait > 0) setTimeout(() => sfx(ding), wait); else sfx(ding);
+      }
+      if (prev && !moved) tap();
+    }
+    if (prev && prev.match_id !== r.match_id && kit.state === "over") kit.start();
+    if (prev && moved) {
+      tap();
+      if (r.phase === "reveal") {
+        sfx("win");
+        kit.fx.burst(stage.w / 2, stage.h * 0.3, ["#ffc83d", "#2ed3b7", "#ff6b6b"], 28, { shape: "star" });
+      }
+    }
+    if (r.phase === "finished" && scorePostedFor !== r.match_id && me) {
+      scorePostedFor = r.match_id;
+      store.set("posted", r.match_id);
+      kit.setScore(me.score, { quiet: true });
+      kit.gameOver({ title: "Match complete" }); // the kit posts the score to the family board
+    }
+    announceFor(r);
+    music.apply(r, false);
+    const sig = signature(r);
+    if (sig !== lastSig) { lastSig = sig; render(!!(prev && moved)); }
+    else paintPeople();
+  }
+  function signature(r) {
+    // Only what the current screen shows. While a player is still choosing,
+    // other players' progress must not rebuild the buttons under their thumb.
+    const choosing = (r.phase === "writing" && !r.my_submission) || (r.phase === "voting" && !r.my_vote)
+      || (r.phase === "racing" && r.race && !r.race.mine && !r.race.flash);
+    const people = choosing ? [] : (r.players || []).map((p) => [p.id, p.score, p.submitted, p.voted, p.connected, p.avatar, p.is_host]);
+    const lobbyPeople = r.phase === "lobby" ? (r.players || []).map((p) => [p.id, p.avatar, p.connected, p.is_host, p.name]) : [];
+    return JSON.stringify([r.step || "", !!r.waiting, stillListening(r), r.race && r.race.mine ? 1 : 0, raceClosed(), r.code, r.phase, r.round, r.match_id, r.you_are_host, r.stage_connected, r.stage_delay_s, r.music, r.joke && r.joke.setup, holding(), r.my_vote, !!r.my_submission, r.voice,
+      people, lobbyPeople, choosing ? [] : (r.options || []).map((o) => [o.option_id, (o.voters || []).length]),
+      (r.options || []).map((o) => o.option_id).join(","), tvSheet.active && tvSheet.active.id]);
+  }
+
+  function hostAction(path, extra) {
+    if (busy) return;
+    busy = true; render();
+    // Say which screen the tap was on: if the timer already moved the room on, the server ignores it.
+    const expect = room ? { phase: room.phase, round: room.round, match_id: room.match_id } : undefined;
+    api(`/api/party/rooms/${encodeURIComponent(code)}/${path}`, Object.assign({ player_id: myId, expect }, extra || {}))
+      .then((d) => { busy = false; if (d.room) setRoom(d.room); lastSig = ""; render(true); })
+      .catch((e) => { busy = false; render(); toast(e.message || "That didn't work."); });
+  }
+  function submitAnswer(useDecoy) {
+    const text = (draft || "").trim();
+    if (!useDecoy && !text) { toast("Write something first, or play the Scribe's Decoy!"); return; }
+    if (busy) return;
+    busy = true; render();
+    api(`/api/party/rooms/${encodeURIComponent(code)}/submit`, { player_id: myId, text, use_decoy: !!useDecoy })
+      .then((d) => { busy = false; tap(); lastSig = ""; setRoom(d.room); })
+      .catch((e) => { busy = false; render(); toast(e.message); });
+  }
+  function vote(optionId) {
+    if (busy && room && !room.my_vote) { whenFree(() => vote(optionId)); return; }
+    if (busy || !room || room.my_vote) return;
+    busy = true;
+    api(`/api/party/rooms/${encodeURIComponent(code)}/vote`, { player_id: myId, option_id: optionId })
+      .then((d) => { busy = false; tap(); lastSig = ""; setRoom(d.room); })
+      .catch((e) => { busy = false; render(); toast(e.message); });
+  }
+
+  /* ================= screens ================= */
+  function seatsOf(r) { return (r.players || []).filter((p) => !p.spectator); }
+  function humansOf(r) { return seatsOf(r).filter((p) => !p.is_bot); }
+  // Screens carry public ids; the room tells each phone which one is "you".
+  function meOf(r) { return (r.players || []).find((p) => p.id === r.you); }
+  function ordinal(n) { const s = ["th", "st", "nd", "rd"], v = n % 100; return n + (s[(v - 20) % 10] || s[v] || s[0]); }
+
+  function logo() {
+    return `<div class="gw-logo"><span class="a">Parable</span><br><span class="b">Party</span><br><span class="c">Family Game Show</span></div>`;
+  }
+  function playersGrid(r, flag) {
+    const seats = seatsOf(r);
+    let h = '<div class="gw-players">';
+    seats.forEach((p) => {
+      const cls = ["gw-p", p.id === r.you ? "me" : "", p.connected === false ? "away" : ""].join(" ");
+      const tick = flag && p[flag] ? '<span class="tick">✓</span>' : "";
+      h += `<div class="${cls}"><div class="face">${esc(p.avatar)}</div>${p.is_host ? '<span class="crown">👑</span>' : ""}${tick}` +
+        `<div class="nm">${esc(p.id === r.you ? "You" : p.name)}${p.is_bot ? " 🤖" : ""}</div></div>`;
+    });
+    if (!flag) for (let i = seats.length; i < 8; i++) h += '<div class="gw-p empty"><div class="face">+</div><div class="nm">&nbsp;</div></div>';
+    return h + "</div>";
+  }
+
+  /* The foot of a large screen (a phone does not show it). It is painted by itself, so a tick can
+     appear while somebody types or is about to tap: the buttons above are left alone. */
+  function peopleBar(r) {
+    const flag = r.phase === "voting" ? "voted" : "submitted";
+    const live = ["writing", "voting", "racing"].includes(r.phase) && !(r.race && r.race.flash);
+    return seatsOf(r).map((p) => {
+      const ready = live && !!p[flag];
+      const cls = ["gw-man", p.id === r.you ? "me" : "", ready ? "ready" : "", p.connected === false ? "away" : ""].join(" ");
+      return `<span class="${cls}"><span class="a">${esc(p.avatar)}</span><span>${esc(p.id === r.you ? "You" : p.name)}</span><span class="s">${ready ? "✓" : p.score || 0}</span></span>`;
+    }).join("");
+  }
+  function paintPeople() {
+    const bar = $("gw-people");
+    if (!bar || !room) return;
+    const html = peopleBar(room);
+    if (bar.dataset.html !== html) { bar.dataset.html = html; bar.innerHTML = html; }
+  }
+
+  function viewJoin() {
+    const avatars = AVATARS.map((a) => `<button type="button" class="gw-av ${a === myAvatar ? "on" : ""}" data-av="${a}" aria-label="Avatar ${a}">${a}</button>`).join("");
+    const rooms = openRooms.filter((r) => !(invited && r.code === code)).slice(0, 3)
+      .map((r) => `<button type="button" class="gw-btn small teal" data-open="${esc(r.code)}">Join ${esc(r.code)} · ${esc(r.host_name)} · ${r.player_count} in</button>`).join("");
+    // Everything a player needs is on the first screen of a small phone: who
+    // you are, then the two ways in (host, or join with a code) side by side.
+    return `${logo()}<div class="gw-tag gw-tall-only">Write it, vote for it, laugh about it. All you need is a phone, a tablet or a computer.</div>
+      <div class="gw-card gw-enter gw-front">
+        <div class="gw-you">
+        <label class="gw-label" for="gw-name">Your name</label>
+        <input id="gw-name" class="gw-field" maxlength="20" autocomplete="nickname" placeholder="Name" value="${esc(myName)}">
+        <label class="gw-label" style="margin-top:12px">Pick your look</label>
+        <div class="gw-avatars">${avatars}</div>
+        </div>
+        <div class="gw-ways">
+          ${invited ? `<input type="hidden" id="gw-code" value="${esc(code)}">
+          <button type="button" class="gw-btn coral" id="gw-join" ${busy ? "disabled" : ""}>Join the game</button>
+          <button type="button" class="gw-btn small" id="gw-own">Start my own game instead</button>` :
+          `<button type="button" class="gw-btn violet" id="gw-host" ${busy ? "disabled" : ""}>New game</button>
+          <div class="gw-join-row">
+            <input id="gw-code" class="gw-field gw-code-field" maxlength="8" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="CODE" aria-label="Room code" value="${esc(code)}">
+            <button type="button" class="gw-btn coral" id="gw-join" ${busy ? "disabled" : ""}>Join</button>
+          </div>`}
+        </div>
+      </div>
+      ${rooms ? `<div class="gw-or">ROOMS OPEN NOW</div>${rooms}` : ""}`;
+  }
+
+  function howToCard() {
+    return `<div class="gw-card"><div class="gw-label">How to play</div>
+      <ol style="margin:6px 0 0;padding-left:20px;font-weight:700;line-height:1.45">
+        <li>A Bible-story prompt comes up, on every phone at once.</li>
+        <li>Write a funny or wise answer. Stuck? Play the Scribe's Decoy.</li>
+        <li>Vote for your favourite, not your own. Every vote you get is points!</li>
+        <li>Careful: the Scribe's Trap is hiding in the answers (sometimes two!). Voting for one costs points.</li></ol></div>`;
+  }
+  function viewLobby(r) {
+    const humans = humansOf(r).length;
+    const host = (r.players || []).find((p) => p.is_host);
+    let h = `<div class="gw-two"><div class="gw-half"><div class="gw-roomcode gw-enter"><div class="k">ROOM CODE</div><div class="v">${esc(r.code)}</div></div>
+      <div class="gw-tag">Friends join with this code, or with your invitation.</div>
+      ${playersGrid(r)}</div><div class="gw-half">`;
+    if (r.you_are_host) {
+      const tv = tvSheet.active || (r.stage_connected ? { name: "a TV" } : null);
+      h += `<button type="button" class="gw-btn teal" id="gw-invite">Invite somebody</button>
+        <button type="button" class="gw-btn coral" id="gw-start" ${busy ? "disabled" : ""}>${humans >= 3 ? "Everybody's in, start!" : "Start with AI scribes"}</button>
+        <div class="gw-card">
+          <h2>📺 Got a TV? (optional)</h2>
+          <span class="gw-chip ${tv ? "" : "off"}">${tv ? "Live on " + esc(tv.name) : "Not on a TV yet"}</span>
+          <div class="gw-note">Put the game on a TV so everyone watches together. It plays the sound; answers stay private on phones.</div>
+          <div style="margin-top:12px"><button type="button" class="gw-btn teal small" id="gw-tv-open">${tv ? "Change TV" : "Show on a TV"}</button></div>
+        </div>
+        <div class="gw-card">
+          <h2>⚙️ Settings</h2>
+          <label class="gw-label" for="gw-voice">Announcer voice</label>
+          <select id="gw-voice" class="gw-field">${(voices.length ? voices : [{ id: r.voice, label: r.voice }]).map((v) =>
+            `<option value="${esc(v.id)}" ${v.id === r.voice ? "selected" : ""}>${esc(v.label)}</option>`).join("")}</select>
+          <label class="gw-switch"><span>✨ Fresh AI-written prompts</span><input type="checkbox" id="gw-ai" ${useAiPrompts ? "checked" : ""}></label>
+          <label class="gw-switch"><span>🎵 Game show music</span><input type="checkbox" id="gw-music" ${r.music !== false ? "checked" : ""}></label>
+        </div>` + howToCard();
+    } else {
+      h += `<div class="gw-card gw-wait">Waiting for ${esc(host ? host.name : "the host")} to start<span class="gw-dots"><span>.</span><span>.</span><span>.</span></span>
+        <div class="gw-note" style="font-weight:800">${r.stage_connected ? "📺 The game is on the TV." : "Everything happens right here on this screen."}</div></div>`;
+      h += howToCard();
+      if (r.joke) h += `<div class="gw-card"><div class="gw-label">😄 Dad joke while you wait</div><p style="font-weight:800;margin:6px 0 4px">${esc(r.joke.setup)}</p><p style="font-weight:900;color:var(--teal);margin:0">${esc(r.joke.punch)}</p></div>`;
+    }
+    return h + "</div></div>";
+  }
+
+  // Seconds left; a race clue still being read shows its full time, held, like the TV.
+  function clockLeft() {
+    if (room && room.race && room.race.listening) return room.race.seconds || 0;
+    if (room && room.listening) {
+      // Held at full while the host asks; from the shared opening moment it counts down everywhere at once.
+      const at = room.open_at && clockOffset !== null ? localAt(room.open_at) : 0;
+      if (!at || Date.now() < at) return room.clock_s || 0;
+      return Math.max(0, Math.ceil((at + (room.clock_s || 0) * 1000 - Date.now()) / 1000));
+    }
+    return Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+  }
+  // Writing and voting unlock when the host has finished asking (the shared opening moment).
+  function stillListening(r) {
+    if (!r || !r.listening) return false;
+    const at = r.open_at && clockOffset !== null ? localAt(r.open_at) : 0;
+    return !at || Date.now() < at;
+  }
+  function header(r) {
+    const pr = r.prompt || {};
+    const x2 = pr.multiplier > 1 ? ` <b>· ${pr.multiplier}X</b>` : "";
+    const total = Math.max(1, (r.phase_seconds || (r.phase === "writing" ? 55 : r.phase === "voting" ? 35 : 14)) - (r.stage_delay_s || 0));
+    const left = clockLeft();
+    const frac = Math.max(0, Math.min(1, left / total));
+    return `<div class="gw-head"><div class="gw-badge">Round ${r.round}/${r.total_rounds} · ${esc(pr.icon || "📜")} ${esc(pr.badge || pr.title || "")}${x2}</div>
+      <div class="gw-clock ${left <= 10 ? "low" : ""}" id="gw-clock" data-total="${total}"><svg viewBox="0 0 40 40"><circle cx="20" cy="20" r="17" fill="#1b0f3b" stroke="rgba(255,255,255,.15)" stroke-width="5"/>
+      <circle id="gw-arc" cx="20" cy="20" r="17" fill="none" stroke="#ffc83d" stroke-width="5" stroke-linecap="round" stroke-dasharray="106.8" stroke-dashoffset="${(106.8 * (1 - frac)).toFixed(1)}"/></svg>
+      <div class="n" id="gw-left">${left}</div></div></div>`;
+  }
+  function promptCard(r, compact) {
+    const pr = r.prompt || {};
+    return `<div class="gw-card ${compact ? "" : "gw-enter"}">
+      ${pr.subprompt ? `<div class="gw-scene">🎬 ${esc(String(pr.subprompt).replace(/^SCENE:\s*/i, ""))}</div>` : ""}
+      ${pr.speaker ? `<div class="gw-label">🗣️ ${esc(pr.speaker)} says…</div>` : ""}
+      <div class="gw-prompt">${esc(pr.prompt)}</div>
+      ${compact ? "" : `<div class="gw-instr">${esc(pr.instructions || "")}</div>`}</div>`;
+  }
+
+  // Between screens, while every device (and the TV, if there is one) gets ready for the next one.
+  function viewGetReady(r) {
+    const what = r.phase === "writing" ? "Round " + r.round + " is coming up" : r.phase === "voting" ? "Time to vote"
+      : r.phase === "racing" ? "Next question coming up" : "Here come the results";
+    return `<div class="gw-panel gw-enter" style="text-align:center;padding:34px 18px">
+      <div style="font-size:54px;line-height:1">${r.stage_connected ? "📺" : "⏳"}</div>
+      <h1 style="margin:12px 0 6px">Get ready!</h1>
+      <p class="gw-note" style="font-weight:800;color:#fff3c4">${what}. ${r.stage_connected ? "Watch the TV…" : humansOf(r).length > 1 ? "Waiting for everyone…" : "Here it comes…"}</p></div>`;
+  }
+  function viewHold(r) {
+    // The TV is a video a few seconds behind; nothing here may get ahead of it.
+    const what = r.phase === "writing" ? "Round " + r.round + " is coming up" : r.phase === "voting" ? "Time to vote"
+      : r.phase === "racing" ? "Next question coming up" : "Here come the results";
+    return `<div class="gw-panel gw-enter" style="text-align:center;padding:34px 18px">
+      <div style="font-size:54px;line-height:1">📺</div>
+      <h1 style="margin:12px 0 6px">Get ready!</h1>
+      <p class="gw-note" style="font-weight:800;color:#fff3c4">${what}. Watch the TV…</p></div>`;
+  }
+  function viewWriting(r) {
+    let h = header(r);
+    const me = meOf(r);
+    if (!me || me.spectator) {
+      return h + promptCard(r, true) + `<div class="gw-hero"><div class="big">👀</div><h1>You're watching this round</h1><p>You'll play from the next match.</p></div>`;
+    }
+    if (r.my_submission) {
+      const waiting = seatsOf(r).filter((p) => !p.submitted && !p.is_bot);
+      return h + promptCard(r, true) + `<div class="gw-hero gw-enter"><div class="big">📜</div><h1>Sealed!</h1>
+        <p>${r.my_submission.is_decoy ? "You played the Scribe's Decoy. Sneaky." : "“" + esc(r.my_submission.text) + "”"}</p>
+        <p style="margin-top:10px">${waiting.length ? "Waiting on " + waiting.map((p) => esc(p.name)).join(", ") : "Everyone's in!"}</p></div>` + playersGrid(r, "submitted");
+    }
+    const isBluff = r.prompt && r.prompt.kind === "truth_or_bluff";
+    const hold = stillListening(r);
+    const off = busy || hold ? "disabled" : "";
+    return h + `<div class="gw-two"><div class="gw-half">${promptCard(r)}</div><div class="gw-half"><div class="gw-card">
+        <label class="gw-label" for="gw-answer">${hold ? "🎧 Listen to the question…" : isBluff ? "Your believable FAKE answer" : "Your answer"}</label>
+        <textarea id="gw-answer" class="gw-field" maxlength="120" rows="3" enterkeyhint="done" autocapitalize="sentences" ${hold ? "disabled" : ""} placeholder="${hold ? "You can write when the host is done." : isBluff ? "Make it sound true…" : "Be funny. Be wise. Be quick."}">${esc(draft)}</textarea>
+        <div class="gw-count" id="gw-count">${draft.length}/120</div>
+        <div class="gw-send-row"><button type="button" class="gw-btn coral" id="gw-send" ${off}>Send it!</button></div>
+      </div>
+      <button type="button" class="gw-btn ghost" id="gw-decoy" ${off}>🪤 Stuck? Play the Scribe's Decoy (+500 per vote)</button></div></div>`;
+  }
+
+  /* ---------- race rounds ---------- */
+  let raceUi = { key: "", sel: -1, map: {}, order: [] };
+  let raceOpenAt = 0;  // local time when the current clue takes answers
+  function raceClosed() { return raceOpenAt > Date.now(); }
+  // A tap while an earlier request is still out is sent once that finishes (it used to be dropped,
+  // leaving every button greyed out), unless the screen has moved on by then.
+  function whenFree(send) {
+    const key = room ? stepKey(room) : "";
+    setTimeout(() => { if (room && stepKey(room) === key) send(); else { lastSig = ""; render(); } }, 250);
+  }
+  function raceSend(choice) {
+    if (busy && room && room.race) { whenFree(() => raceSend(choice)); return; }
+    if (busy || !room || !room.race) return;
+    busy = true;
+    api(`/api/party/rooms/${encodeURIComponent(code)}/race`, { player_id: myId, item: room.race.index, choice })
+      .then((d) => { busy = false; tap(); lastSig = ""; setRoom(d.room); })
+      .catch((e) => { busy = false; lastSig = ""; render(); toast(e.message); });
+  }
+  function viewRacing(r) {
+    const race = r.race || {};
+    const item = race.item || {};
+    let h = header(r);
+    const qn = race.count > 1 ? `<div class="gw-label" style="color:#fff3c4;text-align:center">Question ${race.index + 1} of ${race.count}</div>` : "";
+    const me = meOf(r);
+    const clue = `<div class="gw-card gw-enter"><div class="gw-prompt">${esc(item.clue || "")}</div>
+      ${item.type === "pairs" ? `<div class="gw-instr">Tap one on the left, then its match on the right.</div>`
+        : item.type === "order" ? `<div class="gw-instr">Tap them in order: ${esc(item.order_label || "first to last")}.</div>` : ""}</div>`;
+    if (!me || me.spectator) return h + qn + clue + `<div class="gw-hero"><div class="big">👀</div><h1>You're watching this round</h1></div>`;
+    if (race.flash) {
+      const mine = race.mine;
+      const right = race.right || [];
+      const head = !mine ? `<div class="big">⏰</div><h1>Too slow!</h1>`
+        : mine.correct ? `<div class="big">${mine.place === 0 ? "⚡" : "✅"}</div><h1>${mine.place === 0 ? "FASTEST!" : "Correct! " + ordinal(mine.place + 1) + " in"}</h1>`
+          : `<div class="big">❌</div><h1>Not quite!</h1>`;
+      return h + qn + `<div class="gw-hero gw-enter">${head}<p>The answer: <b>${esc(item.answer_text || "")}</b></p>
+        <p style="margin-top:8px">${right.length ? "⚡ " + esc(right[0]) + " got there first" : "Nobody got that one!"}</p></div>` +
+        (item.note ? `<div class="gw-tag">📖 ${esc(item.note)}</div>` : "");
+    }
+    if (race.mine) {
+      const waiting = humansOf(r).filter((p) => !p.submitted).length;
+      return h + qn + clue + `<div class="gw-hero gw-enter"><div class="big">🔒</div><h1>Locked in!</h1>
+        <p>${waiting ? "Waiting on " + waiting + " more…" : "Everyone's in!"}</p></div>`;
+    }
+    const closed = raceClosed();
+    const listen = closed ? `<div class="gw-listen">🎧 Listen to the question…</div>` : "";
+    if (item.type === "pick") {
+      const tf = (item.options || []).length === 2;
+      return h + qn + clue + listen + `<div class="gw-picks${tf ? " tf" : ""}${closed ? " closed" : ""}">` + (item.options || []).map((o, i) =>
+        `<button type="button" class="gw-pick c${i}" data-pick="${i}" ${busy || closed ? "disabled" : ""}>${tf ? "" : `<span class="l">${"ABCD"[i]}</span>`}${esc(o)}</button>`).join("") + "</div>";
+    }
+    if (item.type === "pairs") {
+      const leftOf = {}; Object.keys(raceUi.map).forEach((l) => { leftOf[raceUi.map[l]] = Number(l); });
+      const done = Object.keys(raceUi.map).length === (item.left || []).length;
+      let g = listen + `<div class="gw-board2${closed ? " closed" : ""}"><div class="gw-colhead">${esc(item.left_label || "")}</div><div class="gw-colhead">${esc(item.right_label || "")}</div>`;
+      for (let i = 0; i < (item.left || []).length; i++) {
+        const lm = raceUi.map[i] !== undefined ? " m" + i : raceUi.sel === i ? " sel" : "";
+        const rl = leftOf[i];
+        g += `<button type="button" class="gw-cell${lm}" data-left="${i}" ${closed ? "disabled" : ""}>${esc(item.left[i])}</button>`;
+        g += `<button type="button" class="gw-cell${rl !== undefined ? " m" + rl : ""}" data-right="${i}" ${closed ? "disabled" : ""}>${esc(item.right[i])}</button>`;
+      }
+      return h + qn + clue + g + `</div><div class="gw-row gw-lockrow"><button type="button" class="gw-btn ghost" id="gw-race-reset">Start over</button>
+        <button type="button" class="gw-btn coral" id="gw-race-lock" ${done && !busy ? "" : "disabled"}>Lock it in!</button></div>`;
+    }
+    const items = item.items || [];
+    const done = raceUi.order.length === items.length;
+    let g = `<div class="gw-card gw-order"><div class="gw-label">Your order (${esc(item.order_label || "first → last")})</div>` +
+      (raceUi.order.length ? raceUi.order.map((idx, n) => `<div style="font-weight:900;margin:4px 0">${n + 1}. ${esc(items[idx])}</div>`).join("") : `<div class="gw-note" style="color:#5b4a8a">Tap the first one to start</div>`) + "</div>";
+    g += `</div><div class="gw-half">` + listen + `<div class="gw-board2${closed ? " closed" : ""}" style="grid-template-columns:1fr">` + items.map((t, i) => {
+      const pos = raceUi.order.indexOf(i);
+      return `<button type="button" class="gw-cell${pos >= 0 ? " used" : ""}" data-ord="${i}" ${pos >= 0 || closed ? "disabled" : ""}>${esc(t)}</button>`;
+    }).join("") + "</div>";
+    return h + qn + `<div class="gw-two"><div class="gw-half">` + clue + g + `<div class="gw-row gw-lockrow"><button type="button" class="gw-btn ghost" id="gw-race-reset">Start over</button>
+      <button type="button" class="gw-btn coral" id="gw-race-lock" ${done && !busy ? "" : "disabled"}>Lock it in!</button></div></div></div>`;
+  }
+  function raceSummaryHtml(r) {
+    const list = (r.reveal && r.reveal.race) || [];
+    return list.map((it, i) => `<div class="gw-opt" style="cursor:default">${list.length > 1 ? `<b>${i + 1}.</b> ` : ""}${esc(it.clue)}
+      <span class="meta">✅ ${esc(it.answer_text || "")}${(it.right || []).length ? " · ⚡ " + esc(it.right[0]) : ""}</span></div>`).join("");
+  }
+
+  function viewVoting(r) {
+    const isBluff = r.prompt && r.prompt.kind === "truth_or_bluff";
+    let h = header(r);
+    if ((meOf(r) || {}).spectator) {
+      return h + promptCard(r, true) + `<div class="gw-hero"><div class="big">👀</div><h1>You're watching this round</h1><p>The room is full. You'll get a seat when one opens.</p></div>`;
+    }
+    if (r.my_vote) {
+      const mine = (r.options || []).find((o) => o.option_id === r.my_vote);
+      return h + `<div class="gw-hero gw-enter"><div class="big">🗳️</div><h1>Vote locked!</h1>
+        <p>${mine ? "“" + esc(mine.text) + "”" : ""}</p><p style="margin-top:10px">${r.stage_connected ? "Watch the TV for the reveal." : "Hang tight for the reveal."}</p></div>` + playersGrid(r, "voted");
+    }
+    h += promptCard(r, true) + `<div class="gw-tag" style="color:#fff;font-size:20px;font-weight:900">${stillListening(r) ? "🎧 Listen to the host…" : isBluff ? "Which one is the TRUTH?" : "Tap your favourite!"}</div><div class="gw-opts">`;
+    (r.options || []).forEach((o) => {
+      h += o.is_mine
+        ? `<button type="button" class="gw-opt mine" disabled>${esc(o.text)}<span class="meta">✍️ Yours</span></button>`
+        : `<button type="button" class="gw-opt" data-vote="${esc(o.option_id)}" ${stillListening(r) ? "disabled" : ""}>${esc(o.text)}</button>`;
+    });
+    return h + "</div>";
+  }
+
+  function resultsHtml(r) {
+    const opts = (r.options || []).slice().sort((a, b) => (b.voters || []).length - (a.voters || []).length);
+    let h = '<div class="gw-opts">';
+    opts.forEach((o) => {
+      const cls = o.kind === "decoy" ? "trap" : o.kind === "truth" ? "truth" : o.is_round_winner ? "win" : "";
+      const who = o.kind === "truth" ? "📖 The real answer"
+        : o.kind === "decoy" ? "🪤 The Scribe's Trap"
+        : (o.author_names || []).length ? "✍️ " + esc(o.author_names.join(", "))  // only winners are signed
+        : o.is_mine ? "✍️ Yours" : "";
+      const votes = (o.voters || []).map((v) => esc(typeof v === "string" ? "•" : v.avatar || "•")).join(" ");
+      h += `<div class="gw-opt ${cls}" style="cursor:default">${o.points_awarded ? `<span class="pts">+${o.points_awarded}</span>` : ""}${o.is_round_winner ? "🏆 " : ""}${esc(o.text)}${who || votes ? `<span class="meta">${who}${who && votes ? " · " : ""}${votes}</span>` : ""}</div>`;
+    });
+    return h + "</div>";
+  }
+  function boardHtml(r) {
+    return '<div class="gw-board">' + seatsOf(r).map((p, i) =>
+      `<div class="gw-line ${p.id === r.you ? "me" : ""}"><span class="r">${i + 1}</span><span class="a">${esc(p.avatar)}</span><span class="n">${esc(p.id === r.you ? "You" : p.name)}</span>` +
+      `<span class="s">${p.score}${p.round_delta ? `<span class="d${p.round_delta < 0 ? " neg" : ""}">${p.round_delta > 0 ? "+" : ""}${p.round_delta}</span>` : ""}</span></div>`).join("") + "</div>";
+  }
+  function resultCalled(r) {
+    if (!r || chatterKey !== stepKey(r)) return false;  // this reveal has not started on this phone yet
+    return !!(r && r.phase === "reveal" && (Date.now() - phaseStartLocal) / 1000 >= (r.result_at_s || 0));
+  }
+  function scoresShown(r) {
+    return !!(r && r.phase === "reveal" && r.scores_at_s && (Date.now() - phaseStartLocal) / 1000 >= r.scores_at_s);
+  }
+  // The reveal ends on its own page: the standings and what's coming next, at the top where they can be seen.
+  function viewScores(r) {
+    const mine = meOf(r);
+    const rank = mine ? 1 + seatsOf(r).filter((p) => p.score > mine.score).length : 0;  // ties share a place
+    const last = r.round >= r.total_rounds;
+    const nx = r.up_next;
+    let h = `<div class="gw-hero gw-enter"><div class="big">${rank === 1 && mine.score > 0 ? "👑" : "📊"}</div>
+      <h1>${last ? "Final standings!" : "Scoreboard"}</h1><p>${rank ? "You're in " + ordinal(rank) + " place" : ""}</p></div>` + boardHtml(r);
+    if (nx) h += `<div class="gw-card" style="text-align:center;padding:12px"><div class="gw-label">Up next</div>
+      <div style="font-size:22px;font-weight:900">${esc(nx.icon || "")} ${esc(nx.title || "")}${nx.multiplier > 1 ? " · " + nx.multiplier + "X" : ""}</div>
+      <div class="gw-note" style="color:#5b4a8a">Starts in <b id="gw-next-in">${Math.max(0, Math.ceil((deadline - Date.now()) / 1000))}</b>s</div></div>`;
+    else h += `<div class="gw-tag" style="margin-top:8px">Final scores in <b id="gw-next-in">${Math.max(0, Math.ceil((deadline - Date.now()) / 1000))}</b>s</div>`;
+    if (r.you_are_host) h += `<button type="button" class="gw-btn teal" id="gw-next" ${busy ? "disabled" : ""}>${last ? "Final scores now ▶" : "Start next round now ▶"}</button>`;
+    return h;
+  }
+  function viewReveal(r) {
+    if (scoresShown(r)) return viewScores(r);
+    if (r.stage_connected && !resultCalled(r)) {
+      // The TV is unveiling the answers and the host has not called it yet: no spoilers here.
+      let w = `<div class="gw-hero gw-enter"><div class="big">📺</div><h1>Look at the TV!</h1><p>Here come the answers…</p></div>`;
+      if (r.you_are_host) w += `<button type="button" class="gw-btn teal" id="gw-next" ${busy ? "disabled" : ""}>Show the scores ▶</button>`;
+      return w;
+    }
+    const me = meOf(r) || { round_delta: 0, score: 0 };
+    const rank = seatsOf(r).findIndex((p) => p.id === r.you) + 1;
+    const d = me.round_delta || 0;
+    let h = `<div class="gw-hero gw-enter"><div class="big">${d > 0 ? "🎉" : d < 0 ? "🪤" : "👀"}</div>
+      <h1>${r.stage_connected ? "Look at the TV!" : "Round " + r.round + " results"}</h1>
+      <p>${rank ? "You're in " + ordinal(rank) + " place" : ""}</p>
+      <div class="gw-delta ${d > 0 ? "" : d < 0 ? "neg" : "zero"}">${d > 0 ? "+" : ""}${d} pts</div></div>`;
+    if (!r.stage_connected && r.reveal && r.reveal.race) h += `<div class="gw-opts">${raceSummaryHtml(r)}</div>`;
+    else if (!r.stage_connected) h += resultsHtml(r) + (r.prompt && r.prompt.scripture_note ? `<div class="gw-tag">${esc(r.prompt.scripture_note)}</div>` : "");
+    // The standings get their own page next (viewScores); here it is only the answers.
+    if (r.you_are_host) h += `<button type="button" class="gw-btn teal" id="gw-next" ${busy ? "disabled" : ""}>Show the scores ▶</button>`;
+    return h;
+  }
+  function viewFinished(r) {
+    const seats = seatsOf(r);
+    const rank = seats.findIndex((p) => p.id === r.you) + 1;
+    const winner = seats[0];
+    let h = `<div class="gw-hero gw-enter"><div class="big">${rank === 1 ? "🏆" : rank === 2 ? "🥈" : rank === 3 ? "🥉" : "📜"}</div>
+      <h1>${rank === 1 ? "You won the Golden Scroll!" : winner ? esc(winner.name) + " wins!" : "Match complete!"}</h1>
+      <p>${rank ? "You finished " + ordinal(rank) + " with " + ((meOf(r) || {}).score || 0) + " points" : ""}</p></div>` + boardHtml(r);
+    h += r.you_are_host
+      ? `<button type="button" class="gw-btn coral" id="gw-again" ${busy ? "disabled" : ""}>Play again</button>`
+      : `<div class="gw-card gw-wait">Waiting for the host to start another match<span class="gw-dots"><span>.</span><span>.</span><span>.</span></span></div>`;
+    return h + '<button type="button" class="gw-btn ghost" id="gw-leave">Done for today</button>';
+  }
+
+  /* Leaving, ending and the TV's lag live behind one small button, away from the thumbs that play. */
+  const menuButton = document.createElement("button");
+  menuButton.type = "button"; menuButton.id = "gw-menu"; menuButton.className = "fk-icon-btn"; menuButton.hidden = true;
+  menuButton.setAttribute("aria-label", "Game menu"); menuButton.innerHTML = FamilyKit.sign("menu");
+  document.getElementById("fk-hud").prepend(menuButton);
+  let menuSheet = null;
+  kit.onTap(menuButton, openMenu);
+  function closeMenu() { if (menuSheet) menuSheet.remove(); menuSheet = null; }
+  function openMenu() {
+    const r = room;
+    if (!r) return;
+    closeMenu();
+    const alone = r.you_are_host && humansOf(r).length <= 1;
+    // Only a room whose TV is a video stream has a lag to tune.
+    const lag = r.you_are_host && r.stage_delay_s > 0 ? `<p class="fk-note"><b>The TV's picture is <span data-lag-now>${Number(r.stage_delay_s).toFixed(0)}</span> s late.</b> Phones wait that long. Change it when they get ahead or fall behind.</p>
+      <div class="gw-lag"><button type="button" class="fk-btn fk-ghost" data-lag="-1">Less</button><button type="button" class="fk-btn fk-ghost" data-lag="1">More</button></div>` : "";
+    menuSheet = kit.sheet("Game " + r.code, `<button type="button" class="fk-btn">Keep playing</button>${lag}` + (alone
+      ? '<button type="button" class="fk-btn fk-ghost fk-danger" data-do="end">End the game</button>'
+      : '<button type="button" class="fk-btn fk-ghost" data-do="leave">Leave the game</button><p class="fk-note">The others play on without you.</p>'
+        + (r.you_are_host ? '<button type="button" class="fk-btn fk-ghost fk-danger" data-do="end">End it for everyone</button>' : "")));
+    menuSheet.querySelectorAll("[data-do]").forEach((b) => kit.onTap(b, () => {
+      // Twice, so nobody ends the family's game by a slip of the finger.
+      if (!b.dataset.sure) { b.dataset.sure = "1"; b.textContent = b.dataset.do === "leave" ? "Tap again to leave" : "Tap again to end it"; return; }
+      closeMenu();
+      if (b.dataset.do === "leave") leave(); else endForEveryone();
+    }));
+    menuSheet.querySelectorAll("[data-lag]").forEach((b) => kit.onTap(b, () => {
+      if (!room) return;
+      tap();
+      const seconds = Math.max(0, Math.min(30, (room.stage_delay_s || 0) + Number(b.getAttribute("data-lag"))));
+      api(`/api/party/rooms/${encodeURIComponent(room.code)}/stream_delay`, { player_id: myId, seconds })
+        .then(() => { room.stage_delay_s = seconds; lastSig = ""; render(); const now = document.querySelector("[data-lag-now]"); if (now) now.textContent = seconds.toFixed(0); }).catch(() => {});
+    }));
+  }
+
+  /* ================= render + bind ================= */
+  /* A tap belongs to the screen it started on. When the screen changes under a finger
+     (writing turns into voting, the next race clue arrives), the lifted finger would
+     otherwise press whatever new button is now under it: an answer chosen for you. */
+  let screenId = "", screenAt = 0, touchedAt = 0;
+  ["pointerdown", "touchstart", "mousedown"].forEach((t) =>
+    document.addEventListener(t, () => { touchedAt = Date.now(); }, { capture: true, passive: true }));
+  function freshTap() { return touchedAt >= screenAt; }
+  function screenOf() {
+    if (view !== "room" || !room) return view;
+    return [stepKey(room), !!room.waiting, stillListening(room), holding(), raceClosed(), !!room.my_submission, room.my_vote || "", !!(room.race && room.race.mine)].join("|");
+  }
+  function render(animate) {
+    const screen = $("gw-screen");
+    const focusedId = document.activeElement && document.activeElement.id;
+    const id = screenOf();
+    // Never rebuild the answer box while someone is typing in it: a rebuilt box loses the
+    // keyboard's half-typed word and autocorrect. The same screen has nothing new to show.
+    if (focusedId === "gw-answer" && id === screenId && $("gw-answer")) { paintPeople(); return; }
+    if (id !== screenId) { screenId = id; screenAt = Date.now(); }
+    const caret = focusedId === "gw-answer" ? $("gw-answer").selectionStart : null;
+    let html;
+    if (view === "join" || !room) html = viewJoin();
+    else if (room.phase === "lobby") html = viewLobby(room);
+    else if (room.waiting) html = viewGetReady(room);
+    else if (["writing", "voting", "reveal", "racing"].includes(room.phase) && holding()) html = viewHold(room);
+    else if (room.phase === "racing") html = viewRacing(room);
+    else if (room.phase === "writing") html = viewWriting(room);
+    else if (room.phase === "voting") html = viewVoting(room);
+    else if (room.phase === "reveal") html = viewReveal(room);
+    else html = viewFinished(room);
+    const inRoom = view === "room" && !!room;
+    document.body.classList.toggle("gw-in-room", inRoom);
+    menuButton.hidden = !inRoom;
+    if (!inRoom) closeMenu();
+    if (!animate) html = html.replace(/ gw-enter/g, "");
+    if (inRoom && ["writing", "voting", "racing", "reveal"].includes(room.phase) && !scoresShown(room)) html += '<div class="gw-people" id="gw-people"></div>';
+    screen.innerHTML = html;
+    paintPeople();
+    bind();
+    if (focusedId && ["gw-answer", "gw-name", "gw-code"].includes(focusedId) && $(focusedId)) {
+      const el = $(focusedId);
+      el.focus({ preventScroll: true });
+      if (caret !== null && el.setSelectionRange) el.setSelectionRange(caret, caret);
+    }
+    if (animate) $("gw-app").scrollTop = 0;
+  }
+  function on(id, fn) { const el = $(id); if (el) el.addEventListener("click", (e) => { e.preventDefault(); fn(e); }); }
+  function bind() {
+    on("gw-join", () => join(($("gw-code") || {}).value, false));
+    on("gw-host", () => join("", true));
+    on("gw-own", () => { invited = false; code = ""; lastSig = ""; render(); });
+    on("gw-leave", () => (room && room.you_are_host && humansOf(room).length <= 1 ? endForEveryone() : leave()));
+    on("gw-start", () => hostAction("start", { use_ai_prompt: useAiPrompts }));
+    on("gw-again", () => hostAction("start", { use_ai_prompt: useAiPrompts }));
+    on("gw-next", () => hostAction("next", { use_ai_prompt: useAiPrompts }));
+    on("gw-send", () => { if (freshTap()) submitAnswer(false); });
+    on("gw-decoy", () => { if (freshTap()) submitAnswer(true); });
+    on("gw-tv-open", tvSheet.open);
+    on("gw-invite", async () => {
+      const how = await FamilyKit.share(`${location.origin}/play/family-good-word#room=${room.code}`, "Parable Party");
+      if (how === "copied") toast("Invitation link copied.");
+      else if (how === "failed") toast("Tell them the code " + room.code + ".");
+    });
+    const codeEl = $("gw-code");
+    if (codeEl) codeEl.addEventListener("input", () => { codeEl.value = cleanCode(codeEl.value); });
+    const nameEl = $("gw-name");
+    if (nameEl) nameEl.addEventListener("input", () => { myName = cleanName(nameEl.value); });
+    document.querySelectorAll("[data-av]").forEach((b) => b.addEventListener("click", () => {
+      myAvatar = b.getAttribute("data-av"); store.set("avatar", myAvatar); tap();
+      document.querySelectorAll("[data-av]").forEach((x) => x.classList.toggle("on", x === b));
+    }));
+    document.querySelectorAll("[data-open]").forEach((b) => b.addEventListener("click", () => join(b.getAttribute("data-open"), false)));
+    document.querySelectorAll("[data-pick]").forEach((b) => b.addEventListener("click", () => {
+      if (!freshTap()) return;
+      document.querySelectorAll("[data-pick]").forEach((x) => { x.disabled = true; x.classList.toggle("dim", x !== b); });
+      raceSend(Number(b.getAttribute("data-pick")));
+    }));
+    document.querySelectorAll("[data-left]").forEach((b) => b.addEventListener("click", () => {
+      if (!freshTap()) return;
+      const i = Number(b.getAttribute("data-left"));
+      if (raceUi.map[i] !== undefined) delete raceUi.map[i]; else raceUi.sel = raceUi.sel === i ? -1 : i;
+      tap(); lastSig = ""; render();
+    }));
+    document.querySelectorAll("[data-right]").forEach((b) => b.addEventListener("click", () => {
+      if (!freshTap()) return;
+      const j = Number(b.getAttribute("data-right"));
+      Object.keys(raceUi.map).forEach((l) => { if (raceUi.map[l] === j) delete raceUi.map[l]; });
+      if (raceUi.sel >= 0) { raceUi.map[raceUi.sel] = j; raceUi.sel = -1; }
+      else { const free = (room.race.item.left || []).findIndex((_, i) => raceUi.map[i] === undefined); if (free >= 0) raceUi.map[free] = j; }
+      tap(); lastSig = ""; render();
+    }));
+    document.querySelectorAll("[data-ord]").forEach((b) => b.addEventListener("click", () => {
+      if (!freshTap()) return;
+      raceUi.order.push(Number(b.getAttribute("data-ord"))); tap(); lastSig = ""; render();
+    }));
+    on("gw-race-reset", () => { raceUi.map = {}; raceUi.sel = -1; raceUi.order = []; lastSig = ""; render(); });
+    on("gw-race-lock", () => {
+      if (!freshTap()) return;
+      const item = room && room.race && room.race.item;
+      if (!item) return;
+      if (item.type === "pairs") raceSend((item.left || []).map((_, i) => raceUi.map[i]));
+      else raceSend(raceUi.order.slice());
+    });
+    document.querySelectorAll("[data-vote]").forEach((b) => b.addEventListener("click", () => {
+      if (!freshTap()) return;
+      document.querySelectorAll("[data-vote]").forEach((x) => { x.disabled = true; });
+      b.classList.add("picked");
+      vote(b.getAttribute("data-vote"));
+    }));
+    const ans = $("gw-answer");
+    if (ans) {
+      ans.addEventListener("input", () => {
+        draft = ans.value.slice(0, 120);
+        drafts.set(draftFor, draft);
+        const c = $("gw-count"); if (c) c.textContent = draft.length + "/120";
+      });
+      // keep the box above the on-screen keyboard
+      ans.addEventListener("focus", () => setTimeout(() => ans.scrollIntoView({ block: "center", behavior: "smooth" }), 250));
+      // Return closes the keyboard; only the Send button sends. Return was sending half-written
+      // answers (it is where a thumb lands to accept autocorrect or start a new line).
+      ans.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ans.blur(); } });
+    }
+    const voiceEl = $("gw-voice");
+    if (voiceEl) voiceEl.addEventListener("change", () => {
+      api(`/api/party/rooms/${encodeURIComponent(code)}/voice`, { voice: voiceEl.value, player_id: myId }).catch(() => {});
+    });
+    const mu = $("gw-music");
+    if (mu) mu.addEventListener("change", () => {
+      api(`/api/party/rooms/${encodeURIComponent(code)}/music`, { on: mu.checked, player_id: myId })
+        .then((d) => { if (d && d.room) setRoom(d.room); }).catch(() => {});
+    });
+    const ai = $("gw-ai");
+    if (ai) ai.addEventListener("change", () => { useAiPrompts = ai.checked; });
+  }
+
+  // the countdown ring ticks between polls without re-rendering the screen
+  let scoresWasShown = false, resultWasCalled = false;
+  setInterval(() => {
+    const rc = resultCalled(room);
+    if (rc !== resultWasCalled) { resultWasCalled = rc; if (rc && view === "room") { lastSig = ""; render(true); } }
+    const sc = scoresShown(room);
+    if (sc !== scoresWasShown) { scoresWasShown = sc; if (sc && view === "room") { lastSig = ""; render(true); } }
+  }, 250);
+  setInterval(() => {
+    const ni = $("gw-next-in");
+    if (ni && deadline) ni.textContent = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+  }, 250);
+  setInterval(() => {
+    const n = $("gw-left"), arc = $("gw-arc"), clock = $("gw-clock");
+    if (!n || !arc || !clock || !deadline) return;
+    const left = clockLeft();
+    const total = Number(clock.getAttribute("data-total")) || 55;
+    n.textContent = left;
+    arc.setAttribute("stroke-dashoffset", (106.8 * (1 - Math.min(1, left / total))).toFixed(1));
+    // Time's up with words in the box: send them rather than lose them to a house answer.
+    if (room && room.phase === "writing" && !room.my_submission && (draft || "").trim() && left <= 1) {
+      const k = room.match_id + ":" + room.round;
+      if (autoSentFor !== k) { autoSentFor = k; submitAnswer(false); }
+    }
+    clock.classList.toggle("low", left <= 10);
+  }, 250);
+
+  /* ================= show on a TV (shared by the games, _kit/tv.js) ================= */
+  const tvSheet = window.FamilyKit.tvSheet({
+    game: "party", slug: "family-good-word", stage: "/tv/", what: "game",
+    about: "The TV shows the questions and plays the sound. Everyone answers on their phone.",
+    code: () => code, player: () => myId,
+    changed: () => { lastSig = ""; if (room) render(); },
+  });
+
+  /* ================= boot ================= */
+  function loadOpenRooms() {
+    fetch("/api/party/rooms").then((r) => r.json()).then((d) => { openRooms = (d && d.rooms) || []; if (view === "join") render(); }).catch(() => {});
+  }
+  fetch("/api/party/voices").then((r) => r.json()).then((d) => {
+    voices = (d && d.voices) || [];
+    if (room && room.you_are_host) { lastSig = ""; render(); }
+  }).catch(() => {});
+  render(true);
+  const remembered = store.get("room");
+  if (code && myName) join(code, false);
+  else if (!code && remembered && myName) {
+    // Back after a reload or a locked screen: rejoin if the room still has us.
+    fetch(`/api/party/rooms/${encodeURIComponent(remembered)}?player_id=${encodeURIComponent(myId)}`).then((r) => r.json()).then((d) => {
+      if (d && d.success && d.room && d.room.you) join(remembered, false);  // "you" is set only if we're still in it
+      else loadOpenRooms();
+    }).catch(loadOpenRooms);
+  } else loadOpenRooms();
+})();
+</script>
+</body>
+</html>

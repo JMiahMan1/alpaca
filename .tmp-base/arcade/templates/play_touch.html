@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>{{ card.title }}</title>
+{% if og %}
+<meta property="og:title" content="{{ og['og:title'] }}">
+<meta property="og:description" content="{{ og['og:description'] }}">
+<meta property="og:image" content="{{ og['og:image'] }}">
+<meta property="og:image:width" content="{{ og['og:image:width'] }}">
+<meta property="og:image:height" content="{{ og['og:image:height'] }}">
+<meta property="og:image:alt" content="{{ og['og:image:alt'] }}">
+<meta name="twitter:card" content="{{ og['twitter:card'] }}">
+{% endif %}
+<meta name="theme-color" content="#120a2e">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/play/{{ card.slug }}/app.webmanifest">
+<link rel="icon" href="/play/{{ card.slug }}/icon.svg" type="image/svg+xml">
+{#- The player page for a touch-native game inside the family app. Nothing
+    else loads: no arcade stylesheet or script (74 KB the cabinet needs and
+    a phone game does not), just the game and the score bridge. The player's
+    details go in the game URL's #fragment, so the game page itself stays
+    one cacheable URL. -#}
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; overscroll-behavior: none; }
+  iframe { display: block; width: 100%; height: 100%; border: 0; }
+</style>
+</head>
+<body>
+<iframe id="game-frame" src="/game/{{ card.slug }}/index.html#{{ fragment }}" title="{{ card.title }}"
+  sandbox="allow-scripts allow-same-origin allow-pointer-lock" allow="autoplay; screen-wake-lock; web-share; clipboard-write; fullscreen"></iframe>
+<script>
+(function () {
+  "use strict";
+  var slug = {{ card.slug|tojson }};
+  var standalone = {{ 'true' if standalone else 'false' }};
+  var frame = document.getElementById("game-frame");
+  // The URL fragment never reaches the server: an invite link's #room=CODE is
+  // handed on to the game here, with the player's details the server added.
+  var fragment = {{ fragment|tojson }};
+  var extra = window.location.hash.length > 1 ? window.location.hash.slice(1) : "";
+  if (extra) frame.src = "/game/" + slug + "/index.html#" + [fragment, extra].filter(Boolean).join("&");
+  // Outside the family app nobody saves the score for us: save it under the
+  // arcade initials this browser already uses, quietly skipping without them.
+  function saveScore(score, runId) {
+    var initials = "";
+    try { initials = (localStorage.getItem("arcade_callsign") || "").toUpperCase(); } catch (e) {}
+    if (!initials) return;
+    fetch("/api/games/" + slug + "/scores", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ initials: initials, score: score, capture_id: slug + ":" + String(runId).slice(0, 80) })
+    }).then(function (r) { return r.json(); }).then(function (d) {
+      toGame({ source: "arcade-host", type: d && d.success ? "saved" : "error", slug: slug, rank: (d && d.rank) || null });
+    }).catch(function () {});
+  }
+  var toGame = function (msg) { if (frame.contentWindow) frame.contentWindow.postMessage(msg, "*"); };
+  window.addEventListener("message", function (event) {
+    var msg = event.data;
+    if (event.source === frame.contentWindow) {
+      if (!msg || msg.source !== "arcade-game") return;
+      if (msg.type === "exit" && standalone) { window.location.replace("/games"); return; }
+      if (msg.type === "ready" || msg.type === "exit" || msg.type === "haptic" || msg.type === "cast" || msg.type === "list-tvs") {
+        var ms = Math.max(1, Math.min(400, Number(msg.ms) || 12));
+        window.parent.postMessage({ source: "arcade-relay", slug: slug, type: msg.type, ms: ms, payload: msg.payload || null }, "*");
+        return;
+      }
+      if (msg.type !== "score") return;
+      var score = Math.trunc(Number(msg.score));
+      if (!isFinite(score) || score < 0 || !msg.run_id) return;
+      if (standalone) { saveScore(score, msg.run_id); return; }
+      // The family app saves it under the signed-in member and answers with
+      // the rank, which goes back into the game's result card.
+      window.parent.postMessage(
+        { source: "arcade-score", slug: slug, score: score, capture_id: slug + ":" + String(msg.run_id).slice(0, 80) },
+        "*"
+      );
+      return;
+    }
+    if (event.source === window.parent && msg && msg.source === "arcade-host" && msg.slug === slug) toGame(msg);
+  });
+})();
+</script>
+</body>
+</html>

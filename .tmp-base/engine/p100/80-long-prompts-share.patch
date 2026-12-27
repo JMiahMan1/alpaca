@@ -1,0 +1,59 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -3956,6 +3956,38 @@
+         auto & alora_scale       = batch.alora_scale;
+         auto & alora_disabled_id = batch.alora_disabled_id;
+ 
++        // a long prompt fills whole batches, and everybody else waits for each of them. With LLAMA_PROMPT_SHARE=N
++        // it takes N tokens per step while another request is being answered or has less left to read.
++        static const int32_t prompt_share = [] {
++            const char * v = getenv("LLAMA_PROMPT_SHARE");
++            return v ? atoi(v) : 0;
++        }();
++
++        auto prompt_left = [](const server_slot & slot) -> int32_t {
++            if (slot.state == SLOT_STATE_STARTED) {
++                return slot.task->n_tokens() - (int32_t) slot.prompt.tokens.get_common_prefix(slot.task->tokens);
++            }
++            return slot.state == SLOT_STATE_PROCESSING_PROMPT ? slot.task->n_tokens() - slot.prompt.n_tokens() : 0;
++        };
++
++        auto must_share = [&](const server_slot & slot) {
++            if (prompt_share <= 0 || slot.task->type != SERVER_TASK_TYPE_COMPLETION) {
++                return false;
++            }
++            const int32_t left = prompt_left(slot);
++            for (const auto & other : slots) {
++                if (other.id == slot.id || !other.is_processing()) {
++                    continue;
++                }
++                // a short prompt goes first even when somebody is being answered: it is over in a few steps
++                const bool answering = other.state == SLOT_STATE_GENERATING || other.state == SLOT_STATE_DONE_PROMPT;
++                if (answering ? left > 4 * n_batch : prompt_left(other) > 0 && prompt_left(other) < left) {
++                    return true;
++                }
++            }
++            return false;
++        };
++
+         // next, batch any pending prompts without exceeding n_batch
+         if (params_base.cont_batching || batch.size() == 0) {
+             bool add_ok = true; // false means the batch is full, skip remaining slots
+@@ -3993,6 +4025,8 @@
+                     // used to determine the number of tokens added to the batch for the current slot
+                     const auto n_tokens_prev = batch.size();
+ 
++                    const int32_t n_batch_slot = must_share(slot) ? std::min(n_batch, n_tokens_prev + prompt_share) : n_batch;
++
+                     // TODO: maybe move branch to outside of this loop in the future
+                     if (slot.state == SLOT_STATE_STARTED) {
+                         slot.stats.update_prompt_start();
+@@ -4420,7 +4454,7 @@
+                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+ 
+                     // add prompt tokens for processing in the current batch
+-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
++                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_slot) {
+                         // get next token to process
+                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
+                         if (cur_tok == LLAMA_TOKEN_NULL) {

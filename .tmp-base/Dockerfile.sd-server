@@ -1,0 +1,77 @@
+# Multi-stage build for compiling stable-diffusion.cpp with CUDA locally
+FROM nvidia/cuda:12.2.0-devel-ubuntu22.04 AS builder
+
+# Avoid prompts
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install build dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    git \
+    cmake \
+    ca-certificates \
+    curl \
+    gnupg \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Node.js & pnpm to embed Web UI
+RUN mkdir -p /etc/apt/keyrings && \
+    curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg && \
+    echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_20.x nodistro main" > /etc/apt/sources.list.d/nodesource.list && \
+    apt-get update && apt-get install -y --no-install-recommends nodejs && \
+    npm install -g pnpm@10.15.1 && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+# Clone the repository, pinned to one commit so a rebuild cannot change the version
+# Not older than November 2026 (change 2262): before that, drawing on two cards at once crashed.
+ARG SD_CPP_COMMIT=9e162c72a1556fcfa98e91a4b4344b4a9def43d0
+WORKDIR /sd.cpp
+RUN git clone https://github.com/leejet/stable-diffusion.cpp.git . && git checkout "$SD_CPP_COMMIT" && git submodule update --init --recursive
+
+# 60 = Tesla P100, 89 = RTX 40xx: the image must run on every card fitted
+ARG SD_CUDA_ARCHS="60;89"
+
+# Configure and compile with CUDA enabled
+RUN cmake . -B ./build \
+    -DSD_CUDA=ON \
+    -DGGML_CUDA=ON \
+    -DCMAKE_CUDA_ARCHITECTURES="${SD_CUDA_ARCHS}" \
+    -DSD_BUILD_SHARED_LIBS=ON \
+    -DGGML_NATIVE=OFF \
+    -DSD_BUILD_SHARED_GGML_LIB=ON \
+    -DGGML_BACKEND_DL=ON \
+    -DGGML_CPU_ALL_VARIANTS=ON \
+    -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+    -DCMAKE_INSTALL_RPATH='$ORIGIN'
+
+# Building with every core would stop the language model that answers the household.
+ARG BUILD_JOBS=6
+RUN cmake --build ./build --config Release --parallel "${BUILD_JOBS}"
+
+# Our own changes come after the long compile, so changing one takes minutes.
+# The fast card is filled first (SD_FIRST_CARD_FILL); the engine's own way leaves half of it empty.
+COPY patches/sdcpp-fill-the-fast-card.patch /tmp/
+RUN git apply /tmp/sdcpp-fill-the-fast-card.patch && cmake --build ./build --config Release --parallel "${BUILD_JOBS}"
+
+# Runtime stage
+FROM nvidia/cuda:12.2.0-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install dependencies needed by entrypoint and runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 \
+    pciutils \
+    curl \
+    ca-certificates \
+    coreutils \
+    findutils \
+    libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy built binaries from builder stage
+COPY --from=builder /sd.cpp/build/bin /sd.cpp/bin
+
+# Set entrypoint
+ENTRYPOINT ["/bin/bash", "/scripts/sd-entrypoint.sh"]

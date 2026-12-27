@@ -1,0 +1,117 @@
+# alpaca-sandbox: minimal, locked-down runtime for executing benchmark-produced
+# text-based code (Python / Node / C++ / Go / Rust / Java / BASIC / Pascal /
+# TypeScript / shell / SQL) inside the Test Browser terminal.
+FROM python:3.11-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    NODE_MAJOR=20 \
+    CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup \
+    PATH="/usr/local/cargo/bin:${PATH}"
+
+# System deps + Node.js (needed for running JS/Node model outputs).
+# build-essential provides g++ (C++), xvfb+scrot let us render a UI headlessly
+# and screenshot it for benchmark verification. The Mesa/llvmpipe packages
+# (libgl1-mesa-dri, libglu1-mesa, mesa-utils, libosmesa6) provide a SOFTWARE
+# OpenGL implementation so 3D games (pygame + PyOpenGL) can render headlessly
+# under Xvfb and be screenshotted.
+# fpc = Free Pascal, bwbasic+yabasic = BASIC interpreters (yabasic supports
+# X11 graphics windows for UI benchmarks), typescript via npm = tsc compiler,
+# rpm = rpmspec/rpmbuild for RPM spec validation, gambas3-runtime+scripter =
+# Gambas (GUI-capable BASIC) interpreter gbr3.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl ca-certificates gnupg build-essential xvfb scrot imagemagick \
+        default-jdk-headless sqlite3 golang-go chromium \
+        libgl1-mesa-dri libglu1-mesa mesa-utils libosmesa6 \
+        x11vnc novnc websockify xdotool \
+        fpc bwbasic yabasic rpm git libsdl2-dev \
+        gambas3-runtime gambas3-scripter \
+    && mkdir -p /etc/apt/keyrings \
+    && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+        | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
+    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main" \
+        > /etc/apt/sources.list.d/nodesource.list \
+    && apt-get update && apt-get install -y --no-install-recommends nodejs \
+    && npm install -g typescript@5 \
+    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+        | sh -s -- -y --profile minimal --default-toolchain stable \
+    && chmod -R a+rX /usr/local/cargo /usr/local/rustup \
+    && rm -rf /var/lib/apt/lists/*
+
+# Bundled three.js (MIT) so benchmark HTML games can reference it locally as
+# <script src="three.min.js"> without a network at runtime.
+COPY three.min.js /usr/local/share/three.min.js
+
+# LVGL v9 static library + SDL2 display driver, plus a generic SDL main that
+# calls the benchmark's lvgl_ui_create() entry point. Built once here so the
+# no-network sandbox can compile and render LVGL C programs under Xvfb.
+COPY scripts/lvgl_main.c /usr/local/share/lvgl_main.c
+COPY scripts/lv_conf.h /tmp/lv_conf.h
+RUN set -e; \
+    git clone --depth 1 --branch v9.2.2 https://github.com/lvgl/lvgl.git /opt/lvgl; \
+    cp /tmp/lv_conf.h /opt/lvgl/lv_conf.h; \
+    cd /opt/lvgl; \
+    find src -name '*.c' | while read -r f; do \
+        o="build_objs/${f#src/}"; o="${o%.c}.o"; mkdir -p "$(dirname "$o")"; \
+        gcc -O2 -DLV_CONF_INCLUDE_SIMPLE -I. -Isrc -I/usr/include/SDL2 -c "$f" -o "$o"; \
+    done; \
+    ar rcs /usr/local/lib/liblvgl.a $(find build_objs -name '*.o'); \
+    mkdir -p /usr/local/include/lvgl; \
+    cp -r src /usr/local/include/lvgl/src; \
+    cp lvgl.h lv_version.h lv_conf.h /usr/local/include/lvgl/; \
+    ldconfig; \
+    rm -rf /opt/lvgl/build_objs /tmp/lv_conf.h
+
+# Common Python packages useful for testing/troubleshooting model code.
+# pygame enables headless 2D UI rendering; PyOpenGL enables headless 3D
+# rendering (paired with the Mesa/llvmpipe software GL above) for gamedev
+# and retrogames benchmarks. pyyaml validates GH-Actions/RPM-spec YAML output.
+RUN pip install --no-cache-dir --break-system-packages \
+        numpy requests pillow pytest pygame PyOpenGL PyOpenGL-accelerate pyyaml
+
+# Native GUI/audio toolchain for compiled-language benchmarks (Go/Rust/C++
+# retro games run as real X11 programs, not served HTML):
+# - libasound2-dev: ALSA headers so C++/Rust (rodio) audio builds link
+# - pulseaudio + pulseaudio-utils: virtual null sink so game audio can be
+#   captured (parec/pactl) and streamed to the browser alongside the noVNC
+#   video (sandbox has no sound card)
+# - libasound2-plugins: ALSA->Pulse redirect so ALSA clients (Go oto, Rust
+#   rodio) land on the null sink instead of a nonexistent sound card
+# - ffmpeg: encodes the sink monitor to MP3 and serves it on port 8090
+#   (MP3 plays in every desktop/mobile browser, incl. Safari which lacks Ogg)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libasound2-dev libasound2-plugins pulseaudio pulseaudio-utils ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+# Go module cache: pure-Go X11 (xgb/xgbutil) + audio (oto) pre-seeded because
+# sandbox containers run WITHOUT network (GOPROXY=off enforces cache-only).
+# Cargo registry cache: x11rb (pure-Rust X11) + rodio (audio) pre-fetched
+# because sandbox containers run WITHOUT network (CARGO_NET_OFFLINE=true).
+# Pin exact versions below into the go/rust benchmark prompts.
+
+ENV GOMODCACHE=/usr/local/go-mod-cache \
+    GOFLAGS=-mod=mod \
+    GOSUMDB=off \
+    GOPROXY=off \
+    CARGO_NET_OFFLINE=true
+RUN mkdir -p /tmp/goseed && cd /tmp/goseed && go mod init seed \
+    && export GOPROXY=https://proxy.golang.org,direct GOSUMDB=sum.golang.org \
+    && go get \
+        github.com/BurntSushi/xgb@latest \
+        github.com/BurntSushi/xgbutil@latest \
+        github.com/hajimehoshi/oto/v2@latest \
+    && go list -m all > /usr/local/go-mod-cache/SEED_VERSIONS.txt \
+    && go mod tidy \
+    && chmod -R a+rX /usr/local/go-mod-cache && rm -rf /tmp/goseed
+RUN mkdir -p /tmp/rsseed/src && cd /tmp/rsseed && echo 'fn main(){}' > src/main.rs \
+    && printf '[package]\nname = "seed"\nversion = "0.0.0"\nedition = "2021"\n[dependencies]\nx11rb = "0.13"\nrodio = "0.20"\n' > Cargo.toml \
+    && CARGO_NET_OFFLINE=false cargo fetch \
+    && (cargo tree --prefix none 2>/dev/null | sort -u > /usr/local/cargo/SEED_VERSIONS.txt || true) \
+    && chmod -R a+rX /usr/local/cargo && rm -rf /tmp/rsseed
+
+# Non-root sandbox user (no network, low privileges enforced at container run time)
+RUN useradd -m -s /bin/sh sandbox
+
+WORKDIR /sandbox
+USER sandbox
+CMD ["/bin/sh"]

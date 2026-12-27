@@ -1,0 +1,14 @@
+# Prism llama.cpp engine, separate from Dockerfile.llama-server. Pinned to one
+# release tarball: the moving URLs can change flags or layout under a rebuild.
+FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgomp1 curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG LLAMA_PRISM_TARBALL_URL=https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12232-f702476/llama-prism-b12232-f702476-bin-linux-cuda-12.4-x64.tar.gz
+RUN mkdir -p /prism && curl -fsSL "${LLAMA_PRISM_TARBALL_URL}" | tar -xz --strip-components=1 -C /prism
+
+ENV LD_LIBRARY_PATH=/prism
+WORKDIR /prism
+RUN test -x /prism/llama-server

@@ -1,0 +1,7 @@
+[Unit]
+Description=Reload the graphics driver when the P100 loses its clock control
+After=docker.service p100-power-limit.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gpu-watch
+TimeoutStartSec=240

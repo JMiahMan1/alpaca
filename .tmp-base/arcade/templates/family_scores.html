@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Our scores</title>
+<meta name="theme-color" content="#140b30">
+<link rel="icon" href="/games/icon.svg" type="image/svg+xml">
+{#- The games this phone played in and the people it played with (see results.scores). -#}
+<style>
+  @font-face { font-family: "Baloo"; font-weight: 100 700; src: url("/static/fonts/baloo2-600.woff2") format("woff2"); font-display: swap; }
+  @font-face { font-family: "Baloo"; font-weight: 800 900; src: url("/static/fonts/baloo2-800.woff2") format("woff2"); font-display: swap; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html { background: #140b30; }
+  body { margin: 0; min-height: 100vh; color: #fff; font: 600 1rem/1.3 "Baloo", "Trebuchet MS", system-ui, sans-serif;
+    background: radial-gradient(120% 60vh at 50% -10vh, #5b34b8 0%, rgba(91,52,184,0) 70%), linear-gradient(#22124d, #140b30 60vh);
+    padding: calc(1rem + env(safe-area-inset-top)) calc(1rem + env(safe-area-inset-right)) calc(1.5rem + env(safe-area-inset-bottom)) calc(1rem + env(safe-area-inset-left)); }
+  main { max-width: 60rem; margin: 0 auto; }
+  header { display: flex; align-items: center; gap: .7rem; margin-bottom: 1rem; }
+  h1 { font-size: 1.9rem; font-weight: 800; line-height: 1.05; margin: 0; }
+  h2 { font-size: 1.2rem; font-weight: 800; margin: 1.5rem 0 .6rem; }
+  .back { flex: none; width: 3rem; height: 3rem; border-radius: 1rem; background: rgba(255,255,255,.14); display: grid; place-items: center; }
+  .back svg { width: 1.5rem; height: 1.5rem; }
+  :focus-visible { outline: 3px solid #ffd84a; outline-offset: 3px; }
+  #games { display: flex; flex-wrap: wrap; gap: .5rem; }
+  #games button { min-height: 2.8rem; padding: 0 1rem; border: 0; border-radius: 1rem; background: rgba(255,255,255,.12); color: #fff; font: 800 1rem "Baloo", system-ui, sans-serif; }
+  #games button[aria-pressed="true"] { background: #ffd84a; color: #2a1650; }
+  #desk { display: grid; gap: 0 1.5rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); align-items: start; }
+  ol, ul { list-style: none; margin: 0; padding: 0; display: grid; gap: .6rem; }
+  .person { display: flex; align-items: center; gap: .8rem; padding: .7rem .9rem; border-radius: 1.2rem; background: rgba(255,255,255,.1); }
+  .person.you { background: rgba(255,216,74,.18); box-shadow: inset 0 0 0 2px #ffd84a; }
+  .rank { flex: none; width: 2.4rem; height: 2.4rem; border-radius: 50%; display: grid; place-items: center; font-weight: 800; font-size: 1.15rem; background: rgba(0,0,0,.35); }
+  .r1 { background: #ffd84a; color: #4a3500; } .r2 { background: #dfe4f2; color: #333a4d; } .r3 { background: #e6a067; color: #4a2508; }
+  .who { flex: 1; min-width: 0; }
+  .name { display: block; font-weight: 800; font-size: 1.15rem; line-height: 1.15; overflow-wrap: anywhere; }
+  .line { display: block; font-size: .95rem; color: #dcd3fa; }
+  .wins { flex: none; text-align: center; font-size: .95rem; line-height: 1.05; }
+  .wins b { display: block; font-size: 1.6rem; font-weight: 800; color: #ffd84a; }
+  .match { padding: .8rem .9rem; border-radius: 1.2rem; background: rgba(255,255,255,.1); }
+  .match h3 { margin: 0; font-size: 1.1rem; font-weight: 800; line-height: 1.15; }
+  .match dl { margin: .5rem 0 0; }
+  .match div { display: flex; gap: .8rem; padding: .25rem 0; border-top: 1px solid rgba(255,255,255,.14); }
+  .match dt { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .match dd { margin: 0; font-weight: 800; }
+  .match .won { color: #ffd84a; }
+  .none { padding: 1.4rem 1rem; border-radius: 1.2rem; background: rgba(255,255,255,.1); text-align: center; font-size: 1.1rem; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <a class="back" href="/games" aria-label="All games"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></a>
+    <h1>Our scores</h1>
+  </header>
+  <p id="none" class="none" role="status">Looking for your games...</p>
+  <div id="all" hidden>
+    <div id="games" role="group" aria-label="Which game"></div>
+    <div id="desk">
+      <section><h2>Who won most</h2><ol id="people"></ol></section>
+      <section><h2>Last games</h2><ul id="last"></ul></section>
+    </div>
+  </div>
+</main>
+<script>
+(function () {
+  "use strict";
+  var TITLES = { jubilee: "Jubilee", checkers: "Checkers", party: "Parable Party" };
+  var UNITS = { jubilee: "worth", checkers: "pieces taken", party: "points" };
+  var data = null, only = "";
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+  function number(n) { return n == null ? "" : Number(n).toLocaleString(); }
+  function some(n, one, more) { return number(n) + " " + (n === 1 ? one : more); }
+  function day(at) {
+    var d = new Date(at * 1000), now = new Date(), y = new Date(now.getTime() - 864e5);
+    var name = d.toDateString() === now.toDateString() ? "Today" : d.toDateString() === y.toDateString() ? "Yesterday"
+      : d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+    return name + ", " + d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+  function counts(p) { return only ? p.by_game[only] : p; }
+  function draw() {
+    var played = Object.keys(TITLES).filter(function (g) { return data.people.some(function (p) { return p.by_game[g]; }); });
+    var box = document.getElementById("games"), people = document.getElementById("people"), last = document.getElementById("last");
+    box.textContent = people.textContent = last.textContent = "";
+    box.hidden = played.length < 2;
+    [""].concat(played).forEach(function (g) {
+      var b = el("button", "", g ? TITLES[g] : "All games");
+      b.setAttribute("aria-pressed", String(only === g));
+      b.onclick = function () { only = g; draw(); };
+      box.appendChild(b);
+    });
+    var rank = 0, before = null;
+    data.people.filter(counts).sort(function (a, b) { return counts(b).wins - counts(a).wins || counts(b).games - counts(a).games; })
+      .forEach(function (p, i) {
+        var c = counts(p), row = el("li", "person" + (p.you ? " you" : "")), who = el("span", "who"), wins = el("span", "wins");
+        if (!before || before.wins !== c.wins || before.games !== c.games) rank = i + 1;
+        before = c;
+        row.appendChild(el("span", "rank r" + rank, rank));
+        who.appendChild(el("span", "name", p.name + (p.you ? " (you)" : "")));
+        who.appendChild(el("span", "line", some(c.games, "game", "games") + (only && c.best != null ? ", best: " + number(c.best) + " " + UNITS[only] : "")));
+        row.appendChild(who);
+        wins.appendChild(el("b", "", number(c.wins)));
+        wins.appendChild(document.createTextNode(c.wins === 1 ? "win" : "wins"));
+        row.appendChild(wins);
+        people.appendChild(row);
+      });
+    data.results.forEach(function (m) {
+      if (only && m.game !== only) return;
+      var card = el("li", "match"), list = el("dl");
+      card.appendChild(el("h3", "", TITLES[m.game]));
+      card.appendChild(el("span", "line", day(m.ended_at)));
+      m.players.forEach(function (p) {
+        var row = el("div", p.won ? "won" : "");
+        row.appendChild(el("dt", "", p.name + (p.computer && !/computer/i.test(p.name) ? " (computer)" : "") + (p.won ? " won" : "")));
+        row.appendChild(el("dd", "", number(p.score)));
+        list.appendChild(row);
+      });
+      card.appendChild(list);
+      last.appendChild(card);
+    });
+  }
+  function load() {
+    var ids = ["phone", "ck:device", "jl:device"].map(function (k) { try { return localStorage.getItem(k); } catch (e) { return ""; } }).filter(Boolean);
+    fetch("/api/family/scores", { headers: { "X-Device-Id": ids.join(",") } }).then(function (r) { return r.json(); }).then(function (d) {
+      data = d;
+      var any = d.results.length > 0;
+      document.getElementById("all").hidden = !any;
+      document.getElementById("none").hidden = any;
+      document.getElementById("none").textContent = "Finish a game of Jubilee, Checkers or Parable Party on this phone, and it shows up here.";
+      if (any) draw();
+    }).catch(function () { if (!data) document.getElementById("none").textContent = "No connection. Trying again..."; });
+  }
+  load();
+  window.addEventListener("pageshow", function (e) { if (e.persisted) load(); });
+  setInterval(function () { if (!document.hidden) load(); }, 20000);
+})();
+</script>
+</body>
+</html>
