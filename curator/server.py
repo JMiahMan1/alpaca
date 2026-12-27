@@ -1984,7 +1984,8 @@ def create_app(
             if is_drain_active():
                 continue
             try:
-                hints = watch_running_jobs(curator.store, getattr(curator.supervisor, "_default_harness", None))
+                watch_harness = curator.harness_for("opencode") or getattr(curator.supervisor, "_default_harness", None)
+                hints = watch_running_jobs(curator.store, watch_harness)
                 for hint in hints:
                     log.info("curator watch: job=%s action=%s cause=%s", hint.get("job_id"), hint.get("action"), hint.get("cause"))
             except Exception:
