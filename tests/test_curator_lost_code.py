@@ -29,6 +29,17 @@ def test_the_brief_can_ask_for_it():
     assert lost_code({PATH: (PAGE, STUB)}, "1. Do not delete anything from AdminPeople.tsx.")
 
 
+def test_explicit_feature_removal_allows_deleting_matching_files_only():
+    brief = "# Alpaca: remove ALL Cline API integrations and references"
+    assert lost_code({"curator/cline_client.py": (PAGE, None)}, brief) == []
+    assert lost_code({"tests/test_curator_cline_client.py": (PAGE, "")}, brief) == []
+    assert lost_code({"src/ClineAdapter.tsx": (PAGE, None)}, brief) == []
+    # Unrelated files are still protected against being gutted.
+    assert lost_code({"curator/supervisor.py": (PAGE, STUB)}, brief)
+    # Negated instructions do not allow deletion.
+    assert lost_code({"curator/cline_client.py": (PAGE, None)}, "Never remove all Cline files.")
+
+
 def test_changed_lines_small_files_and_data_are_left_alone():
     assert lost_code({PATH: (PAGE, PAGE.replace("show", "draw"))}) == []
     assert lost_code({"src/a.ts": (STUB, "")}) == []
