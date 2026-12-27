@@ -32,7 +32,6 @@ from typing import Any
 
 from . import __version__
 from .api import HARNESS_NAMES, HARNESS_REGISTRY, CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher
-from .cline_client import ClineClient
 from .events import event_line, event_payload
 from .harness import OpenCodeClient
 from .harnesses import REMINDER_HARNESSES
@@ -172,7 +171,7 @@ def build_api(
     return CuratorAPI(
         store,
         harness=harness,
-        harnesses={"opencode": PiFirst(harness, pi, store), "pi": pi, "cline": ClineClient()},
+        harnesses={"opencode": PiFirst(harness, pi, store), "pi": pi},
         printer=printer,
         on_event=on_event,
     )
