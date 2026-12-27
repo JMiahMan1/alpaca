@@ -25,17 +25,21 @@ RUN mkdir -p /etc/apt/keyrings && \
 
 # Clone the repository, pinned to one commit so a rebuild cannot change the version
 # Not older than November 2026 (change 2262): before that, drawing on two cards at once crashed.
-ARG SD_CPP_COMMIT=9e162c72a1556fcfa98e91a4b4344b4a9def43d0
+# 400a53052b (Dec 27 2026) adds built-in Opus WebM audio (#2747), MP4/WebM color fix (#2722),
+# unified LTX video templates (#2766), dry-run auto-fit (#2748), and CUDA SM89/VAE video speedups.
+ARG SD_CPP_COMMIT=400a53052b71177602590abfb33f8a39829d7d0a
 WORKDIR /sd.cpp
 RUN git clone https://github.com/leejet/stable-diffusion.cpp.git . && git checkout "$SD_CPP_COMMIT" && git submodule update --init --recursive
 
 # 60 = Tesla P100, 89 = RTX 40xx: the image must run on every card fitted
 ARG SD_CUDA_ARCHS="60;89"
 
-# Configure and compile with CUDA enabled
+# Configure and compile with CUDA, WebM, and built-in Opus audio enabled
 RUN cmake . -B ./build \
     -DSD_CUDA=ON \
     -DGGML_CUDA=ON \
+    -DSD_WEBM=ON \
+    -DSD_OPUS=ON \
     -DCMAKE_CUDA_ARCHITECTURES="${SD_CUDA_ARCHS}" \
     -DSD_BUILD_SHARED_LIBS=ON \
     -DGGML_NATIVE=OFF \
