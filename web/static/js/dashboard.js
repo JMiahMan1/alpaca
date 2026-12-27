@@ -78,6 +78,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const tabBtnSd = document.getElementById('tab-btn-sd');
     const tabBtnAudio = document.getElementById('tab-btn-audio');
     const tabBtnPodcast = document.getElementById('tab-btn-podcast');
+    const tabBtnVideo = document.getElementById('tab-btn-video');
     const tabBtnWhatsNew = document.getElementById('tab-btn-whats-new');
     const tabBtnCurator = document.getElementById('tab-btn-curator');
     const viewMonitor = document.getElementById('view-monitor');
@@ -90,7 +91,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const viewImageStudio = document.getElementById('view-image-studio');
     const viewAudio = document.getElementById('view-audio');
     const viewPodcast = document.getElementById('view-podcast');
-const viewVideo = document.getElementById('view-video');
+    const viewVideo = document.getElementById('view-video');
     const viewWhatsNew = document.getElementById('view-whats-new');
     const viewCurator = document.getElementById('view-curator');
 
@@ -14827,4 +14828,287 @@ async function animRender() {
         if (btn) { btn.textContent = label || '🎞️ Render Animation'; }
         animValidateReadiness();
     }
+}
+
+// ══════════════════════════════ VIDEO STUDIO ═══════════════════════════════
+// Reference images animate a subject; ordered keyframes stitch consecutive
+// motion clips into one continuous video. Everything goes through
+// /api/video/* on the web bridge, which forwards to the proxy's
+// /v1/videos/* routes. One init guard, one generate handler: opening the tab
+// twice must never double-wire the buttons.
+
+function initVideoStudio() {
+    const btn = document.getElementById('video-generate-btn');
+    if (!btn) return;
+    if (btn.dataset.wired) {
+        refreshVideoStatus();
+        return;
+    }
+    btn.dataset.wired = '1';
+    wireVideoStudio();
+    refreshVideoStatus();
+}
+
+function videoEl(id) { return document.getElementById(id); }
+
+function videoSetStatus(text, tone) {
+    const chip = videoEl('video-status-chip');
+    if (!chip) return;
+    chip.textContent = text;
+    if (tone === 'ok') { chip.style.color = '#4ade80'; chip.style.borderColor = 'rgba(74,222,128,0.3)'; }
+    else if (tone === 'bad') { chip.style.color = '#f87171'; chip.style.borderColor = 'rgba(248,113,113,0.3)'; }
+    else { chip.style.color = '#94a3b8'; chip.style.borderColor = 'rgba(255,255,255,0.08)'; }
+}
+
+async function refreshVideoStatus() {
+    try {
+        const resp = await fetch('/api/video/capabilities');
+        const data = await resp.json();
+        if (data && data.native) {
+            const formats = Array.isArray(data.output_formats) ? data.output_formats.join(', ') : 'video';
+            videoSetStatus(`Video engine ready - outputs: ${formats}`, 'ok');
+        } else {
+            videoSetStatus('Video engine offline - start sd-server with a video model', 'bad');
+        }
+    } catch (err) {
+        videoSetStatus('Video services unreachable', 'bad');
+    }
+}
+
+// One ordered list per pane; entries are data URLs so reordering is a splice.
+const videoState = { refs: [], keyframes: [], audio: null, busy: false };
+
+function videoFileToDataURL(file) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error || new Error('Could not read the file'));
+        reader.readAsDataURL(file);
+    });
+}
+
+function videoRenderThumbs(pane, list, onRemove) {
+    const box = videoEl(pane);
+    if (!box) return;
+    box.innerHTML = '';
+    list.forEach((entry, idx) => {
+        const wrap = document.createElement('div');
+        wrap.style.cssText = 'position:relative; width:72px; flex:0 0 auto;';
+        const img = document.createElement('img');
+        img.src = entry;
+        img.alt = `${pane === 'video-ref-thumbnails' ? 'Reference' : 'Keyframe'} ${idx + 1}`;
+        img.style.cssText = 'width:72px; height:72px; object-fit:cover; border-radius:8px; border:1px solid rgba(255,255,255,0.15); display:block;';
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.textContent = '\u00d7';
+        rm.setAttribute('aria-label', `Remove ${idx + 1}`);
+        rm.style.cssText = 'position:absolute; top:-6px; right:-6px; width:24px; height:24px; border-radius:50%; border:none; background:#1e293b; color:#e2e8f0; font-size:0.9rem; cursor:pointer; line-height:1;';
+        rm.addEventListener('click', () => onRemove(idx));
+        wrap.appendChild(img);
+        wrap.appendChild(rm);
+        box.appendChild(wrap);
+    });
+}
+
+function videoRerenderAll() {
+    const removeRef = idx => { videoState.refs.splice(idx, 1); videoRenderThumbs('video-ref-thumbnails', videoState.refs, removeRef); };
+    const removeKey = idx => { videoState.keyframes.splice(idx, 1); videoRenderThumbs('video-keyframe-thumbnails', videoState.keyframes, removeKey); };
+    videoRenderThumbs('video-ref-thumbnails', videoState.refs, removeRef);
+    videoRenderThumbs('video-keyframe-thumbnails', videoState.keyframes, removeKey);
+}
+
+function wireVideoStudio() {
+    const refZone = videoEl('video-ref-dropzone');
+    const refInput = videoEl('video-ref-files');
+    const keyZone = videoEl('video-keyframe-dropzone');
+    const keyInput = videoEl('video-keyframe-files');
+    const audioZone = videoEl('video-audio-dropzone');
+    const audioInput = videoEl('video-audio-files');
+    const audioToggle = videoEl('video-audio-toggle');
+    const audioPane = videoEl('video-audio-pane');
+
+    if (refZone && refInput) {
+        refZone.addEventListener('click', () => refInput.click());
+        refInput.addEventListener('change', async () => {
+            const room = 4 - videoState.refs.length;
+            for (const file of Array.from(refInput.files || []).slice(0, room)) {
+                try { videoState.refs.push(await videoFileToDataURL(file)); } catch (err) { showToast(`Could not read ${file.name}`, 'error'); }
+            }
+            if (videoState.refs.length > 4) videoState.refs.length = 4;
+            refInput.value = '';
+            videoRerenderAll();
+        });
+        refZone.addEventListener('dragover', e => { e.preventDefault(); refZone.style.borderColor = '#fb923c'; });
+        refZone.addEventListener('dragleave', () => { refZone.style.borderColor = 'rgba(255,255,255,0.2)'; });
+        refZone.addEventListener('drop', async e => {
+            e.preventDefault();
+            refZone.style.borderColor = 'rgba(255,255,255,0.2)';
+            const room = 4 - videoState.refs.length;
+            for (const file of Array.from(e.dataTransfer.files || []).slice(0, room)) {
+                if (!file.type.startsWith('image/')) continue;
+                try { videoState.refs.push(await videoFileToDataURL(file)); } catch (err) { showToast(`Could not read ${file.name}`, 'error'); }
+            }
+            if (videoState.refs.length > 4) videoState.refs.length = 4;
+            videoRerenderAll();
+        });
+    }
+
+    if (keyZone && keyInput) {
+        keyZone.addEventListener('click', () => keyInput.click());
+        keyInput.addEventListener('change', async () => {
+            const room = 8 - videoState.keyframes.length;
+            for (const file of Array.from(keyInput.files || []).slice(0, room)) {
+                try { videoState.keyframes.push(await videoFileToDataURL(file)); } catch (err) { showToast(`Could not read ${file.name}`, 'error'); }
+            }
+            if (videoState.keyframes.length > 8) videoState.keyframes.length = 8;
+            keyInput.value = '';
+            videoRerenderAll();
+        });
+        keyZone.addEventListener('dragover', e => { e.preventDefault(); keyZone.style.borderColor = '#a855f7'; });
+        keyZone.addEventListener('dragleave', () => { keyZone.style.borderColor = 'rgba(255,255,255,0.2)'; });
+        keyZone.addEventListener('drop', async e => {
+            e.preventDefault();
+            keyZone.style.borderColor = 'rgba(255,255,255,0.2)';
+            const room = 8 - videoState.keyframes.length;
+            for (const file of Array.from(e.dataTransfer.files || []).slice(0, room)) {
+                if (!file.type.startsWith('image/')) continue;
+                try { videoState.keyframes.push(await videoFileToDataURL(file)); } catch (err) { showToast(`Could not read ${file.name}`, 'error'); }
+            }
+            if (videoState.keyframes.length > 8) videoState.keyframes.length = 8;
+            videoRerenderAll();
+        });
+    }
+
+    videoEl('video-clear-ref')?.addEventListener('click', () => { videoState.refs = []; videoRerenderAll(); });
+    videoEl('video-clear-keyframes')?.addEventListener('click', () => { videoState.keyframes = []; videoRerenderAll(); });
+
+    if (audioToggle && audioPane) {
+        audioToggle.addEventListener('click', () => {
+            const shown = audioPane.style.display !== 'none';
+            audioPane.style.display = shown ? 'none' : '';
+            audioToggle.textContent = shown ? 'Add reference audio' : 'Remove reference audio';
+        });
+    }
+    if (audioZone && audioInput) {
+        audioZone.addEventListener('click', () => audioInput.click());
+        audioInput.addEventListener('change', async () => {
+            const file = (audioInput.files || [])[0];
+            if (!file) return;
+            try { videoState.audio = await videoFileToDataURL(file); } catch (err) { showToast('Could not read the audio file', 'error'); }
+            audioInput.value = '';
+        });
+    }
+
+    videoEl('video-generate-btn')?.addEventListener('click', generateVideo);
+    videoEl('video-download-btn')?.addEventListener('click', downloadVideoResult);
+}
+
+function videoSetProgress(pct) {
+    const bar = videoEl('video-progress');
+    if (!bar) return;
+    bar.style.display = pct === null ? 'none' : '';
+    const fill = bar.firstElementChild;
+    if (fill) fill.style.width = `${pct}%`;
+}
+
+async function generateVideo() {
+    if (videoState.busy) return;
+    const prompt = (videoEl('video-prompt')?.value || '').trim();
+    const outputFormat = videoEl('video-output-gif')?.checked ? 'gif' : 'video';
+    if (!prompt && videoState.refs.length === 0 && videoState.keyframes.length === 0) {
+        showToast('Describe the motion or add reference images first.', 'info');
+        return;
+    }
+    if (videoState.keyframes.length === 1) {
+        showToast('AI motion stitching needs at least 2 keyframes. Add one more or use Reference Images instead.', 'info');
+        return;
+    }
+
+    const body = {
+        prompt,
+        output_format: outputFormat,
+        frames: parseInt(videoEl('video-frames')?.value, 10) || 30,
+        fps: parseInt(videoEl('video-fps')?.value, 10) || 8,
+        resolution: (videoEl('video-resolution')?.value || '').trim() || '512x512',
+        seed: (videoEl('video-seed')?.value || '').trim(),
+        temporal_tiling: parseInt(videoEl('video-temporal-tiling')?.value, 10) || 0,
+        ref_images: videoState.refs,
+        keyframes: videoState.keyframes,
+    };
+    if (videoState.audio) body.ref_audios = [videoState.audio];
+
+    const btn = videoEl('video-generate-btn');
+    videoState.busy = true;
+    if (btn) { btn.disabled = true; btn.textContent = 'Generating...'; }
+    videoSetStatus('Generating - this can take a few minutes', '');
+    // Indeterminate shimmer while the server works: no fake percentages.
+    videoSetProgress(100);
+    const fill = videoEl('video-progress')?.firstElementChild;
+    if (fill) { fill.style.transition = 'none'; fill.style.opacity = '0.4'; }
+
+    const preview = videoEl('video-preview');
+    const result = videoEl('video-result');
+    try {
+        const resp = await fetch('/api/video/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || data.error) throw new Error(data.error || `Video generation failed (HTTP ${resp.status})`);
+
+        const item = (data.data || [])[0] || {};
+        let src = item.url || '';
+        if (item.b64_json) {
+            src = `data:${outputFormat === 'gif' ? 'image/gif' : 'video/mp4'};base64,${item.b64_json}`;
+        }
+        if (!src) throw new Error('The server returned no video data.');
+
+        if (preview) {
+            preview.style.display = '';
+            preview.innerHTML = '';
+            if (outputFormat === 'gif') {
+                const img = document.createElement('img');
+                img.src = src;
+                img.alt = 'Generated GIF preview';
+                img.style.cssText = 'max-width:100%; border-radius:8px; display:block;';
+                preview.appendChild(img);
+            } else {
+                const vid = document.createElement('video');
+                vid.src = src;
+                vid.controls = true;
+                vid.style.cssText = 'width:100%; border-radius:8px; display:block;';
+                preview.appendChild(vid);
+            }
+        }
+        videoState.lastResult = { src, outputFormat };
+        if (result) result.style.display = '';
+        videoSetStatus('Done - preview below', 'ok');
+    } catch (err) {
+        videoSetStatus(err.message || 'Video generation failed', 'bad');
+        if (preview) {
+            preview.style.display = '';
+            preview.innerHTML = '';
+            const msg = document.createElement('div');
+            msg.style.cssText = 'font-size:0.8rem; color:#f87171; padding:1rem;';
+            msg.textContent = err.message || 'Video generation failed. Check that a video-capable model is loaded and try again.';
+            preview.appendChild(msg);
+        }
+    } finally {
+        videoState.busy = false;
+        if (btn) { btn.disabled = false; btn.textContent = 'Generate Video/GIF'; }
+        videoSetProgress(null);
+        if (fill) { fill.style.transition = ''; fill.style.opacity = '1'; }
+    }
+}
+
+function downloadVideoResult() {
+    const last = videoState.lastResult;
+    if (!last || !last.src) return;
+    const a = document.createElement('a');
+    a.href = last.src;
+    a.download = `alpaca-video.${last.outputFormat === 'gif' ? 'gif' : 'mp4'}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
 }

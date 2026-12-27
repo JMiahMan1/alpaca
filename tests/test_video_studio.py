@@ -3,350 +3,422 @@
 Covers:
   - sd-entrypoint.sh video+audio companion flag generation
   - alpaca-proxy.py /v1/videos/* routes (generation, models, capabilities)
-  - web/app.py /api/video/* routes
-  - No live GPU or network sockets - all mocked.
+  - web/app.py /api/video/* routes and Video Studio UI markup
+  - No live GPU or network sockets - the proxy module is loaded from disk and
+    every upstream call is mocked.
+
+The proxy lives in ``alpaca-proxy.py`` (a hyphen, so it is not importable as
+``alpaca_proxy``); it is loaded here with importlib under the alias the tests
+use. The web layer needs flask, which lives in the job worktree's ``.venv``.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
-import os
-from unittest.mock import MagicMock, patch
+import sys
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from pathlib import Path
 
-from web.app import app, PROXY_URL
-
-
-# ---------------------------------------------------------------------------
-# Helper: mock sd-server video capabilities response
-# ---------------------------------------------------------------------------
-
-_VIDEO_CAPS = {
-    "native": True,
-    "codecs": ["h264", "vp8", "vp9", "av1"],
-    "output_formats": ["video", "gif"],
-    "max_frames": 240,
-    "max_fps": 30,
-    "max_width": 2048,
-    "max_height": 2048,
-    "samplers": ["euler", "euler_a", "dpmpp_2m", "ddim"],
-    "schedulers": ["normal", "fast"],
-    "guidance": True,
-    "temporal_tiling": True,
-    "reference_images": True,
-    "keyframe_stitching": True,
-    "audio_vae": True,
-    "audio_encoder": True,
-    "embeddings_connectors": True,
-}
-
-
-def _mock_httpx_client(caps_response=_VIDEO_CAPS, models_response=None, post_response=None):
-    """Build a minimal httpx-A-like client for testing."""
-    http = MagicMock()
-
-    def _request(method, url, **kwargs):
-        # capabilities endpoint
-        if "/v1/videos/capabilities" in url:
-            resp = MagicMock()
-            resp.status_code = 200
-            resp.json.return_value = caps_response
-            return resp
-        # models endpoint
-        if "/v1/videos/models" in url:
-            resp = MagicMock()
-            resp.status_code = 200
-            resp.json.return_value = {"data": []}
-            return resp
-        # generations endpoint
-        if "/v1/videos/generations" in url:
-            resp = MagicMock()
-            resp.status_code = 200 if post_response is not None else 502
-            if post_response is not None:
-                resp.json.return_value = post_response
-            else:
-                resp.json.side_effect = ValueError("sd-server error")
-            return resp
-        # default
-        resp = MagicMock()
-        resp.status_code = 404
-        return resp
-
-    http.request = _request
-    return http
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 # ---------------------------------------------------------------------------
-# 1. sd-entrypoint.sh tests (hermetic: only shell config parsing, no GPU)
+# Load alpaca-proxy.py as a module (hyphenated filename needs importlib)
+# ---------------------------------------------------------------------------
 
 
-def test_sd_entrypoint_video_audio_flags():
-    """Verify sd-entrypoint.sh picks up audio_vae, audio_encoder, embeddings_connectors from profile.
+def _load_proxy_module():
+    spec = importlib.util.spec_from_file_location("alpaca_proxy", REPO_ROOT / "alpaca-proxy.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["alpaca_proxy"] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
-    This is a hermetic parse: we just check the config file fields are read correctly.
-    """
-    # Create a temporary profile with video+audio fields
-    import tempfile
-    with tempfile.TemporaryDirectory() as tmpdir:
-        config_path = os.path.join(tmpdir, "sd_active_model.json")
-        profile = {
-            "model_path": "/models/test.gguf",
-            "vae_path": "/models/vae.gguf",
-            "audio_vae_path": "/models/audio_vae.gguf",
-            "audio_encoder": "musegen",
-            "embeddings_connectors": "qwen2_vl",
-            "threads": "4",
-        }
-        with open(config_path, "w") as f:
-            json.dump(profile, f)
 
-        # Simulate the sd-entrypoint.sh config parsing
-        import subprocess  # noqa: F401  (just to verify the vars are set)
+@pytest.fixture(scope="module")
+def proxy():
+    return _load_proxy_module()
+
+
+@pytest.fixture()
+def proxy_client(proxy):
+    from fastapi.testclient import TestClient
+
+    return TestClient(proxy.app)
+
+
+# ---------------------------------------------------------------------------
+# 1. sd-entrypoint.sh video+audio companion flag generation
+# ---------------------------------------------------------------------------
+
+ENTRYPOINT = (REPO_ROOT / "sd-entrypoint.sh").read_text(encoding="utf-8")
+
+
+def test_sd_entrypoint_reads_video_audio_companion_fields():
+    """The entrypoint reads the video+audio companion fields from the active model config."""
+    for field in ("audio_vae_path", "audio_encoder", "embeddings_connectors"):
+        assert field in ENTRYPOINT, f"sd-entrypoint.sh never reads {field!r} from the model config"
+
+
+def test_sd_entrypoint_passes_video_audio_flags_to_the_binary():
+    """Each companion field becomes its sd-server flag on the command line."""
+    assert 'CMD+=("--audio-vae" "$AUDIO_VAE_PATH")' in ENTRYPOINT
+    assert 'CMD+=("--audio-encoder" "$AUDIO_ENCODER")' in ENTRYPOINT
+    assert 'CMD+=("--embeddings-connectors" "$EMBEDDINGS_CONNECTORS")' in ENTRYPOINT
+
+
+def test_sd_entrypoint_audio_flag_parsing_roundtrip(tmp_path):
+    """The config parsing the entrypoint does yields exactly the companion values."""
+    profile = {
+        "model_path": "/models/test.gguf",
+        "audio_vae_path": "/models/audio_vae.gguf",
+        "audio_encoder": "musegen",
+        "embeddings_connectors": "qwen2_vl",
+    }
+    config_path = tmp_path / "sd_active_model.json"
+    config_path.write_text(json.dumps(profile), encoding="utf-8")
+
+    # The same python3 one-liners sd-entrypoint.sh runs against $CONFIG_FILE.
+    for key, expected in (
+        ("audio_vae_path", profile["audio_vae_path"]),
+        ("audio_encoder", profile["audio_encoder"]),
+        ("embeddings_connectors", profile["embeddings_connectors"]),
+    ):
+        import subprocess
+
         result = subprocess.run(
-            ["python3", "-c", f"""
-import json
-with open("{config_path}") as f:
-    p = json.load(f)
-print(p.get("audio_vae_path", ""))
-print(p.get("audio_encoder", ""))
-print(p.get("embeddings_connectors", ""))
-"""],
+            ["python3", "-c", f"import json; print(json.load(open({str(config_path)!r})).get({key!r}) or '')"],
             capture_output=True,
             text=True,
         )
-        assert result.returncode == 0, f"Failed: {result.stderr}"
-        lines = result.stdout.strip().splitlines()
-        assert lines[0] == profile["audio_vae_path"], f"Expected {profile['audio_vae_path']}, got {lines[0]}"
-        assert lines[1] == profile["audio_encoder"], f"Expected {profile['audio_encoder']}, got {lines[1]}"
-        assert lines[2] == profile["embeddings_connectors"], f"Expected {profile['embeddings_connectors']}, got {lines[2]}"
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == expected
+
+
+def test_sd_entrypoint_keeps_multi_gpu_backend_default():
+    """Video models must not be pinned to one card: the all-devices backend stays."""
+    assert "--backend diffusion=$all,te=$all,vae=$largest" in ENTRYPOINT
 
 
 # ---------------------------------------------------------------------------
-# 2. Proxy route tests (hermetic: all mocked, no real sd-server)
+# 2. Native video parameter handling (pure functions in alpaca-proxy.py)
+# ---------------------------------------------------------------------------
 
 
-class TestVideoProxyRoutes:
-    """Hermetic tests for /v1/videos/* proxy routes."""
+def test_extract_sd_video_native_params_coerces_and_nests(proxy):
+    native = proxy.extract_sd_video_native_params(
+        {
+            "prompt": "a cat walking",
+            "frames": "30",
+            "fps": "8",
+            "seed": "1337",
+            "temporal_tiling": "2",
+            "steps": 25,
+            "sampler": "euler_a",
+            "negative_prompt": "blurry",
+            "output_format": "gif",
+        }
+    )
+    assert native["frames"] == 30
+    assert native["fps"] == 8
+    assert native["seed"] == 1337
+    assert native["temporal_tiling"] == 2
+    assert native["sample_params"]["sample_steps"] == 25
+    assert native["sample_params"]["sample_method"] == "euler_a"
+    assert native["negative_prompt"] == "blurry"
+    assert native["output_format"] == "gif"
 
-    @pytest.fixture(autouse=True)
-    def setup(self, monkeypatch):
-        # Patch httpx to use our mock client
-        from alpaca_proxy import client_sd_httpx, active_sd_requests, sd_execution_lock
 
-        # Reset global state
-        active_sd_requests = 0
-        # We'll patch at the test level instead
+def test_extract_sd_video_native_params_skips_empty_and_bad(proxy):
+    native = proxy.extract_sd_video_native_params({"seed": "", "frames": None, "fps": "abc", "prompt": "x"})
+    assert native == {}
 
-    def test_list_video_models(self, monkeypatch):
-        """GET /v1/videos/models returns available models."""
-        from alpaca_proxy import client_sd_httpx
 
-        # Mock the client
-        mock_http = _mock_httpx_client(models_response={"data": [{"id": "test-model", "object": "model"}]})
-        monkeypatch.setattr("alpaca_proxy.client_sd_httpx", mock_http)
+def test_apply_sd_video_native_params_embeds_and_preserves(proxy):
+    prompt = proxy.apply_sd_video_native_params("a cat walking", {"sample_params": {"sample_steps": 30}})
+    assert prompt.startswith("a cat walking")
+    assert "<sd_cpp_extra_args>" in prompt
+    block = json.loads(prompt.split("<sd_cpp_extra_args>")[1].split("</sd_cpp_extra_args>")[0])
+    assert block["sample_params"]["sample_steps"] == 30
 
-        with app.test_client() as c:
-            resp = c.get("/v1/videos/models")
-            assert resp.status_code == 200
-            data = resp.get_json()
-            assert "data" in data
-
-    def test_get_video_capabilities(self, monkeypatch):
-        """GET /v1/videos/capabilities returns video capabilities."""
-        from alpaca_proxy import client_sd_httpx
-
-        mock_http = _mock_httpx_client()
-        monkeypatch.setattr("alpaca_proxy.client_sd_httpx", mock_http)
-
-        with app.test_client() as c:
-            resp = c.get("/v1/videos/capabilities")
-            assert resp.status_code == 200
-            data = resp.get_json()
-            assert data["native"] is True
-            assert "output_formats" in data
-            assert "video" in data["output_formats"]
-            assert "gif" in data["output_formats"]
-
-    @pytest.mark.parametrize("output_format", ["video", "gif"])
-    def test_generate_video_gif(self, monkeypatch, output_format):
-        """POST /v1/videos/generations with different output formats."""
-        from alpaca_proxy import client_sd_httpx, active_sd_requests, sd_execution_lock
-
-        mock_http = _mock_httpx_client(post_response={
-            "id": "vid-123",
-            "object": "video",
-            "created": 1234567890,
-            "data": [{"b64_json": "fake_base64", "url": "/tmp/fake.mp4"}],
-        })
-        monkeypatch.setattr("alpaca_proxy.client_sd_httpx", mock_http)
-
-        with app.test_client() as c:
-            payload = {
-                "model": "test-model",
-                "prompt": "a person walking",
-                "output_format": output_format,
-                "frames": 30,
-                "fps": 8,
-                "size": "512x512",
-            }
-            resp = c.post("/v1/videos/generations", json=payload)
-            assert resp.status_code == 200
-            data = resp.get_json()
-            assert "data" in data
-            # Verify the payload was forwarded with the right output_format
-            called_args = mock_http.request.call_args
-            assert called_args[1]["json"]["output_format"] == output_format
+    # An existing explicit block wins on conflicts and is not duplicated.
+    prompt2 = proxy.apply_sd_video_native_params("walk<sd_cpp_extra_args>{\"seed\":7}</sd_cpp_extra_args>", {"seed": 9})
+    assert prompt2.count("<sd_cpp_extra_args>") == 1
+    block2 = json.loads(prompt2.split("<sd_cpp_extra_args>")[1].split("</sd_cpp_extra_args>")[0])
+    assert block2["seed"] == 7
 
 
 # ---------------------------------------------------------------------------
-# 3. Web app route tests (hermetic: Flask test client only)
-
-
-class TestVideoWebRoutes:
-    """Hermetic tests for /api/video/* web routes."""
-
-    @pytest.fixture(autouse=True)
-    def setup(self, monkeypatch):
-        from alpaca_proxy import active_sd_requests, sd_execution_lock
-        active_sd_requests = 0
-
-    def test_video_models_api(self, monkeypatch):
-        """GET /api/video/models lists video models."""
-        mock_http = _mock_httpx_client(models_response={"data": [{"id": "qwen3.6-35b-a3b--q4_k_m", "object": "model"}]})
-        monkeypatch.setattr("alpaca_proxy.client_sd_httpx", mock_http)
-
-        with app.test_client() as c:
-            resp = c.get("/api/video/models")
-            assert resp.status_code == 200
-            data = resp.get_json()
-            assert "models" in data or "data" in data
-
-    def test_video_capabilities_api(self, monkeypatch):
-        """GET /api/video/capabilities returns video capabilities."""
-        mock_http = _mock_httpx_client()
-        monkeypatch.setattr("alpaca_proxy.client_sd_httpx", mock_http)
-
-        with app.test_client() as c:
-            resp = c.get("/api/video/capabilities")
-            assert resp.status_code == 200
-            data = resp.get_json()
-            assert data["native"] is True
-
-    def test_video_generate_api_video(self, monkeypatch):
-        """POST /api/video/generate with output_format=video."""
-        from alpaca_proxy import client_sd_httpx, active_sd_requests, sd_execution_lock
-
-        mock_http = _mock_httpx_client(post_response={
-            "id": "vid-123",
-            "object": "video",
-            "created": 1234567890,
-            "data": [{"b64_json": "fake", "url": "/tmp/fake.mp4"}],
-        })
-        monkeypatch.setattr("alpaca_proxy.client_sd_httpx", mock_http)
-
-        with app.test_client() as c:
-            payload = {
-                "model": "test-model",
-                "prompt": "test prompt",
-                "output_format": "video",
-                "frames": 24,
-                "fps": 12,
-                "size": "512x512",
-                "seed": 42,
-            }
-            # Multipart form data simulating the Video Studio upload
-            files = []
-            data = {
-                "model": "test-model",
-                "prompt": "test prompt",
-                "output_format": "video",
-                "frames": "24",
-                "fps": "12",
-                "size": "512x512",
-                "seed": "42",
-            }
-            resp = c.post("/api/video/generate", data=data, content_type="application/x-www-form-urlencoded")
-            # Should get a response (may be 502 if sd-server not reachable, but
-            # the route itself should not error due to bad input)
-            assert resp.status_code in (200, 502, 503)
-
-    def test_video_generate_api_gif(self, monkeypatch):
-        """POST /api/video/generate with output_format=gif."""
-        from alpaca_proxy import client_sd_httpx
-
-        mock_http = _mock_httpx_client(post_response={
-            "id": "gif-123",
-            "object": "image",
-            "created": 1234567890,
-            "data": [{"b64_json": "fake_gif", "url": "/tmp/fake.gif"}],
-        })
-        monkeypatch.setattr("alpaca_proxy.client_sd_httpx", mock_http)
-
-        with app.test_client() as c:
-            payload = {
-                "model": "test-model",
-                "prompt": "test prompt",
-                "output_format": "gif",
-                "frames": 16,
-                "fps": 8,
-                "size": "512x512",
-            }
-            data = {
-                "model": "test-model",
-                "prompt": "test prompt",
-                "output_format": "gif",
-                "frames": "16",
-                "fps": "8",
-                "size": "512x512",
-            }
-            resp = c.post("/api/video/generate", data=data, content_type="application/x-www-form-urlencoded")
-            assert resp.status_code in (200, 502, 503)
-
-
+# 3. Proxy /v1/videos/* routes (hermetic: mocked client_sd_httpx, no sd-server)
 # ---------------------------------------------------------------------------
-# 4. Integration: full request roundtrip (mocked proxy -> web)
 
 
-def test_full_video_generate_roundtrip(monkeypatch):
-    """Full roundtrip: web /api/video/generate -> proxy /v1/videos/generations -> mocked sd-server.
+def _mock_sd_client(proxy, monkeypatch, post_response=None, post_status=200, caps=None):
+    client = MagicMock()
 
-    Verifies the web layer correctly forwards the payload and handles the response.
-    """
-    from alpaca_proxy import client_sd_httpx, active_sd_requests, sd_execution_lock
+    async def _get(url, **kwargs):
+        if url.endswith("/v1/videos/capabilities") and caps is not None:
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = caps
+            return resp
+        raise RuntimeError("no sd-server in tests")
 
-    # Mock sd-server generation response
-    mock_http = _mock_httpx_client(post_response={
-        "id": "roundtrip-456",
-        "object": "video",
-        "created": 1234567890,
-        "data": [{"b64_json": "roundtrip-b64", "url": "/tmp/roundtrip.mp4"}],
-    })
-    monkeypatch.setattr("alpaca_proxy.client_sd_httpx", mock_http)
+    async def _post(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = post_status
+        if post_status >= 400:
+            resp.text = "upstream failure"
+        else:
+            resp.json.return_value = post_response
+        return resp
 
-    with app.test_client() as c:
-        payload = {
-            "model": "test-model",
-            "prompt": "AI motion stitch across keyframes",
-            "output_format": "video",
+    client.get = AsyncMock(side_effect=_get)
+    client.post = AsyncMock(side_effect=_post)
+    monkeypatch.setattr(proxy, "client_sd_httpx", client)
+    return client
+
+
+@pytest.fixture()
+def stub_sd_load(proxy, monkeypatch):
+    """Skip the real model load / request bookkeeping in generation tests."""
+
+    async def _noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(proxy, "ensure_sd_model_loaded", _noop)
+    monkeypatch.setattr(proxy, "let_people_go_first", _noop)
+    monkeypatch.setattr(proxy, "register_active_request", MagicMock())
+    monkeypatch.setattr(proxy, "complete_active_request", MagicMock())
+
+
+def test_list_video_models_returns_data(proxy_client, proxy, monkeypatch):
+    client = _mock_sd_client(proxy, monkeypatch, post_response={"data": [{"id": "test-model"}]})
+
+    async def _get_models(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"data": [{"id": "ltx-2", "object": "model"}]}
+        return resp
+
+    client.get = AsyncMock(side_effect=_get_models)
+    resp = proxy_client.get("/v1/videos/models")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "data" in data
+    assert data["data"][0]["id"] == "ltx-2"
+
+
+def test_get_video_capabilities_native(proxy_client, proxy, monkeypatch):
+    _mock_sd_client(
+        proxy,
+        monkeypatch,
+        caps={"output_formats": ["video", "gif"], "max_frames": 240, "temporal_tiling": True},
+    )
+    resp = proxy_client.get("/v1/videos/capabilities")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["native"] is True
+    assert "video" in data["output_formats"]
+    assert "gif" in data["output_formats"]
+
+
+def test_get_video_capabilities_unavailable_is_503(proxy_client, proxy, monkeypatch):
+    _mock_sd_client(proxy, monkeypatch, caps=None)
+    resp = proxy_client.get("/v1/videos/capabilities")
+    assert resp.status_code == 503
+    assert resp.json()["native"] is False
+
+
+@pytest.mark.parametrize("output_format", ["video", "gif"])
+def test_generate_video_forwards_payload_and_format(proxy_client, proxy, monkeypatch, stub_sd_load, output_format):
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-123", "object": "video", "data": [{"b64_json": "fake"}]},
+    )
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2",
+            "prompt": "a person walking",
+            "output_format": output_format,
             "frames": 30,
             "fps": 8,
             "size": "512x512",
             "seed": 1337,
-            "temporal_tiling": 2,
-        }
-        data = {
-            "model": "test-model",
-            "prompt": "AI motion stitch across keyframes",
-            "output_format": "video",
-            "frames": "30",
-            "fps": "8",
-            "size": "512x512",
-            "seed": "1337",
-            "temporal_tiling": "2",
-        }
-        resp = c.post("/api/video/generate", data=data, content_type="application/x-www-form-urlencoded")
-        # Route should not crash; status depends on mock setup
-        assert resp.status_code in (200, 502, 503)
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.json()["data"][0]["b64_json"] == "fake"
 
+    call = client.post.call_args
+    assert call.args[0].endswith("/v1/videos/generations")
+    forwarded = call.kwargs["json"]
+    assert forwarded["output_format"] == output_format
+    assert forwarded["prompt"] == "a person walking"
+    assert forwarded["model"] == "ltx-2"
+
+
+def test_generate_video_forwards_reference_and_keyframe_inputs(proxy_client, proxy, monkeypatch, stub_sd_load):
+    """ref_images / init_image / end_image / keyframes / ref_audios pass through untouched."""
+    client = _mock_sd_client(proxy, monkeypatch, post_response={"data": [{"url": "/tmp/v.mp4"}]})
+    payload = {
+        "model": "wan2.2-i2v",
+        "prompt": "the subject turns around",
+        "ref_images": ["data:image/png;base64,AAAA"],
+        "init_image": "data:image/png;base64,BBBB",
+        "end_image": "data:image/png;base64,CCCC",
+        "keyframes": ["data:image/png;base64,DDDD", "data:image/png;base64,EEEE"],
+        "ref_audios": ["data:audio/wav;base64,FFFF"],
+        "output_format": "gif",
+    }
+    resp = proxy_client.post("/v1/videos/generations", json=payload)
+    assert resp.status_code == 200
+    forwarded = client.post.call_args.kwargs["json"]
+    assert forwarded["ref_images"] == payload["ref_images"]
+    assert forwarded["init_image"] == payload["init_image"]
+    assert forwarded["end_image"] == payload["end_image"]
+    assert forwarded["keyframes"] == payload["keyframes"]
+    assert forwarded["ref_audios"] == payload["ref_audios"]
+
+
+def test_generate_video_upstream_error_is_502(proxy_client, proxy, monkeypatch, stub_sd_load):
+    _mock_sd_client(proxy, monkeypatch, post_status=500)
+    resp = proxy_client.post("/v1/videos/generations", json={"model": "m", "prompt": "x"})
+    assert resp.status_code == 502
+
+
+def test_generate_video_releases_gpu_slot_afterwards(proxy_client, proxy, monkeypatch, stub_sd_load):
+    """GPU arbitration: the sd execution lock and the request counter are released after a request."""
+    _mock_sd_client(proxy, monkeypatch, post_response={"data": []})
+    resp = proxy_client.post("/v1/videos/generations", json={"model": "m", "prompt": "x"})
+    assert resp.status_code == 200
+    assert not proxy.sd_execution_lock.locked()
+    assert proxy.active_sd_requests == 0
+
+
+# ---------------------------------------------------------------------------
+# 4. Web app /api/video/* bridge routes + Video Studio UI markup
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def web():
+    sys.path.insert(0, str(REPO_ROOT))
+    from web.app import app
+
+    app.config["TESTING"] = True
+    return app
+
+
+class _FakeResp:
+    def __init__(self, status_code=200, payload=None):
+        self.status_code = status_code
+        self._payload = payload or {}
+
+    def json(self):
+        return self._payload
+
+
+def test_video_models_api_forwards_to_proxy(web, monkeypatch):
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        return _FakeResp(200, {"data": [{"id": "ltx-2", "object": "model"}]})
+
+    monkeypatch.setattr("requests.get", fake_get)
+    with web.test_client() as c:
+        resp = c.get("/api/video/models")
+    assert resp.status_code == 200
+    assert resp.get_json()["data"][0]["id"] == "ltx-2"
+    assert calls and calls[0].endswith("/v1/videos/models")
+
+
+def test_video_capabilities_api_forwards_to_proxy(web, monkeypatch):
+    monkeypatch.setattr(
+        "requests.get",
+        lambda url, **kwargs: _FakeResp(200, {"native": True, "output_formats": ["video", "gif"]}),
+    )
+    with web.test_client() as c:
+        resp = c.get("/api/video/capabilities")
+    assert resp.status_code == 200
+    assert resp.get_json()["native"] is True
+
+
+def test_video_generate_api_builds_multipart_payload(web, monkeypatch):
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append((url, kwargs))
+        return _FakeResp(200, {"id": "vid-1", "data": [{"url": "/tmp/v.mp4"}]})
+
+    monkeypatch.setattr("requests.post", fake_post)
+    with web.test_client() as c:
+        resp = c.post(
+            "/api/video/generate",
+            json={
+                "model": "wan2.2-i2v",
+                "prompt": "AI motion stitch across keyframes",
+                "output_format": "gif",
+                "frames": 30,
+                "fps": 8,
+                "resolution": "512x512",
+                "seed": 1337,
+                "temporal_tiling": 2,
+                "ref_images": ["data:image/png;base64,AAAA"],
+                "keyframes": ["data:image/png;base64,BBBB", "data:image/png;base64,CCCC"],
+            },
+        )
+    assert resp.status_code == 200
+    url, kwargs = calls[0]
+    assert url.endswith("/v1/videos/generations")
+    form = kwargs["data"]
+    assert form["output_format"] == "gif"
+    assert form["model"] == "wan2.2-i2v"
+    assert form["frames"] == "30"
+    assert form["fps"] == "8"
+    assert form["size"] == "512x512"
+    assert form["temporal_tiling"] == "2"
+    assert form["keyframes"] == ["data:image/png;base64,BBBB", "data:image/png;base64,CCCC"]
+    files = kwargs["files"]
+    assert files and files[0][0] == "ref_images"
+    assert files[0][1][2] == "image/png"
+
+
+def test_video_generate_api_reports_errors(web, monkeypatch):
+    def boom(url, **kwargs):
+        raise RuntimeError("connection refused")
+
+    monkeypatch.setattr("requests.post", boom)
+    with web.test_client() as c:
+        resp = c.post("/api/video/generate", json={"prompt": "x"})
+    assert resp.status_code == 500
+    assert "error" in resp.get_json()
+
+
+def test_video_studio_tab_and_controls_in_markup():
+    html = (REPO_ROOT / "web" / "templates" / "index.html").read_text(encoding="utf-8")
+    for marker in (
+        'data-tab="video"',
+        'id="view-video"',
+        'id="video-ref-files"',
+        'id="video-keyframe-files"',
+        'id="video-output-video"',
+        'id="video-output-gif"',
+        'id="video-audio-toggle"',
+        'id="video-generate-btn"',
+        'id="video-preview"',
+        'id="video-progress"',
+    ):
+        assert marker in html, f"Video Studio markup missing {marker}"
+
+
+def test_video_studio_javascript_wired_to_api():
+    js = (REPO_ROOT / "web" / "static" / "js" / "dashboard.js").read_text(encoding="utf-8")
+    assert "view-video" in js or "viewVideo" in js
+    assert "/api/video/" in js
