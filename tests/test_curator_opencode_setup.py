@@ -319,6 +319,7 @@ def test_local_models_are_registered_before_opencode_starts(tmp_path, monkeypatc
     monkeypatch.setattr(opencode_setup.Path, "home", staticmethod(lambda: tmp_path))
     monkeypatch.setenv("PROXY_URL", "http://alpaca.example:11434")
     monkeypatch.delenv("CURATOR_OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CURATOR_CONFINE_SHELL", raising=False)
     monkeypatch.setattr(opencode_setup, "prepare_ssh", lambda home: None)
     asked = []
     known = []
