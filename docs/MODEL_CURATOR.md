@@ -1000,7 +1000,7 @@ faults in the logs with those of the day before. Addresses stand only in `~/.cur
 - Red checks on the base, and new faults in the logs after a deploy, become one job of their own that names the failing
   test or the log line. No merged job is blamed, and no second repair starts while one is open.
 - A deploy that fails is tried three times, ten minutes apart; then a person is told. Curator restarts itself for its own
-  new code once no job runs, after three hours at the latest.
+  new code once no job runs, after ten minutes at the latest.
 - What is live is kept in the `going_live` table and shown as a `LIVE` event on the job.
 - The deploy copies no new Android or Windows program: downloading those needs somebody who is signed in to GitHub.
 
