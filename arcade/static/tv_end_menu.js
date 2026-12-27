@@ -26,7 +26,10 @@
     })();
     function count() { return tvKey ? 3 : 2; }
     function endPath() { return typeof cfg.endPath === "function" ? cfg.endPath() : cfg.endPath; }
-    function leave() { if (S.leave) S.leave(); }
+    function leave() {
+      if (typeof cfg.onLeave === "function") { cfg.onLeave(); return; }
+      if (S.leave) S.leave();
+    }
 
     function render() {
       var menu = $("tv-end-menu"), main = $("tv-end-main"), confirmBox = $("tv-end-confirm");

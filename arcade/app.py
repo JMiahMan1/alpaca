@@ -1885,9 +1885,10 @@ def api_checkers_room_end(code):
     except KeyError:
         return jsonify({"success": False, "error": "room not found"}), 404
     except PermissionError as exc:
-        if tv_key and not _tv_key_rate_ok(tv_key):
-            return jsonify({"success": False, "error": "Too many wrong TV key attempts. Wait a minute."}), 429
-        if tv_key:
+        # Only rate-limit/count genuine TV-key mismatch attempts.
+        if tv_key is not None:
+            if not _tv_key_rate_ok(tv_key):
+                return jsonify({"success": False, "error": "Too many wrong TV key attempts. Wait a minute."}), 429
             _tv_key_record_fail(tv_key)
         return jsonify({"success": False, "error": str(exc)}), 403
     return jsonify({"success": True, "ended": checkers._clean_code(code)})
@@ -2032,9 +2033,10 @@ def api_jubilee_room_end(code):
     except KeyError:
         return jsonify({"success": False, "error": "room not found"}), 404
     except PermissionError as exc:
-        if tv_key and not _tv_key_rate_ok(tv_key):
-            return jsonify({"success": False, "error": "Too many wrong TV key attempts. Wait a minute."}), 429
-        if tv_key:
+        # Only rate-limit/count genuine TV-key mismatch attempts.
+        if tv_key is not None:
+            if not _tv_key_rate_ok(tv_key):
+                return jsonify({"success": False, "error": "Too many wrong TV key attempts. Wait a minute."}), 429
             _tv_key_record_fail(tv_key)
         return jsonify({"success": False, "error": str(exc)}), 403
     return jsonify({"success": True, "ended": jubilee._clean_code(code)})
@@ -2636,9 +2638,10 @@ def api_party_room_end(code: str):
     except LookupError as exc:
         return jsonify({"success": False, "error": str(exc)}), 404
     except PermissionError as exc:
-        if tv_key and not _tv_key_rate_ok(tv_key):
-            return jsonify({"success": False, "error": "Too many wrong TV key attempts. Wait a minute."}), 429
-        if tv_key:
+        # Only rate-limit/count genuine TV-key mismatch attempts.
+        if tv_key is not None:
+            if not _tv_key_rate_ok(tv_key):
+                return jsonify({"success": False, "error": "Too many wrong TV key attempts. Wait a minute."}), 429
             _tv_key_record_fail(tv_key)
         return jsonify({"success": False, "error": str(exc)}), 403
     return jsonify({"success": True, "ended": party._clean_code(code)})

@@ -123,7 +123,8 @@
   /* ---------- end-game menu (shared: see /static/tv_end_menu.js) ---------- */
   var menu = TVEndMenu.init({
     stage: S,
-    endPath: function () { return ROOM + "/end"; }
+    endPath: function () { return ROOM + "/end"; },
+    onLeave: function () { out(); }
   });
 
   /* ---------- the board ---------- */

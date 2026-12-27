@@ -271,6 +271,13 @@ def test_tv_end_menu_module_is_imported_by_templates():
                 f"{template} missing TV end-menu script tag"
 
 
+def test_checkers_tv_menu_leave_wires_out():
+    """Checkers TV must route menu leave through out() so it POSTs /leave first."""
+    content = (Path("arcade/templates/checkers_tv.html")).read_text(encoding="utf-8")
+    assert "onLeave" in content, "checkers_tv.html must pass onLeave to TVEndMenu.init"
+    assert "out()" in content, "checkers_tv.html must call out() for leave"
+
+
 def test_no_duplicated_menu_logic_in_templates():
     """The three TV templates must not contain leftover copies of menu logic.
 
@@ -285,6 +292,54 @@ def test_no_duplicated_menu_logic_in_templates():
         for token in forbidden:
             assert token not in content, \
                 f"{template} still contains duplicated menu logic: {token}"
+
+
+def test_tv_end_menu_leave_uses_onleave_callback():
+    """When onLeave is provided, Back-to-games must call it (not S.leave directly).
+
+    This protects the Checkers TV leave path, which must POST /leave before leaving.
+    """
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node required for JS-level tv_end_menu check")
+
+    js = r"""
+"use strict";
+var elements = {};
+function makeEl(id) {
+  return { id:id, hidden:false, innerHTML:"", _list:null,
+    querySelector: function(sel) { if (sel === ".tv-end-list") { if (!this._list) { this._list = makeEl(id+"-list"); } return this._list; } return null; },
+    getAttribute: function(name) { return this._attrs ? this._attrs[name] : undefined; },
+    setAttribute: function(name, val) { if (!this._attrs) this._attrs = {}; this._attrs[name] = val; },
+    _attrs: {}, onclick: null };
+}
+function getEl(id) { if (!elements[id]) elements[id] = makeEl(id); return elements[id]; }
+var menu = getEl("tv-end-menu"); var main = getEl("tv-end-main"); var confirmBox = getEl("tv-end-confirm");
+menu.hidden = true; confirmBox.hidden = true;
+main.querySelector(".tv-end-list"); confirmBox.querySelector(".tv-end-list");
+global.window = global; global._lastOpts = [];
+global.document = { getElementById: getEl, querySelectorAll: function(sel) {
+  var results = []; function parseOpts(container) { var list = container._list; var html = list ? list.innerHTML : ""; var re = /data-act="([^"]+)"/g; var m;
+    while ((m = re.exec(html)) !== null) { (function(act){ var el = makeEl("opt-"+act+"-"+results.length); el._attrs = {"data-act": act}; el.getAttribute = function(name){ return this._attrs[name]; }; results.push(el); })(m[1]); } }
+  parseOpts(main); parseOpts(confirmBox); global._lastOpts = results; return results; } };
+global.location = { search: "?tv_key=testkey123" };
+var stage = { $: function(id){ return getEl(id); }, wake:function(){}, leave:function(){ global._left = true; }, xhr:function(m,u,b,cb){ global._xhr={m:m,u:u,b:b}; if(cb) cb({success:true}); } };
+require(process.argv[1]);
+var api = global.window.TVEndMenu.init({ stage: stage, endPath: function(){ return "/api/test/rooms/ABC123/end"; }, onLeave: function(){ global._onLeave = true; } });
+function assert(cond,msg){ if(!cond){ console.error("FAIL: "+msg); process.exit(1); } }
+api.open();
+api.handleKey("down"); // Back to the games
+api.handleKey("ok");
+assert(global._onLeave === true, "onLeave callback should be called");
+assert(global._left !== true, "S.leave should not be called directly when onLeave is provided");
+console.log("OK");
+"""
+    result = subprocess.run(
+        [node, "-e", js, str(Path("arcade/static/tv_end_menu.js").resolve())],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, f"JS onLeave check failed:\nstdout: {result.stdout}\nstderr: {result.stderr}"
+
 
 
 def test_tv_templates_have_main_and_confirm_ids():
