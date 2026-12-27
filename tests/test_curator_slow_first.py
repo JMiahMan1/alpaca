@@ -13,6 +13,7 @@ from curator.supervisor import (
     Supervisor,
     SupervisorConfig,
     first_word_wait_s,
+    steady_first_word_s,
     steps_slow_first_word,
 )
 from tests.curator_fakes import (
@@ -559,5 +560,94 @@ def test_second_job_skips_cooled_route(tmp_path, monkeypatch):
 
         assert result2["status"] == "awaiting_review"
         assert launcher2.calls[0]["entry"].native_id == MODEL_B
+    finally:
+        store.close()
+
+
+def _steps(now: float, waits: list[float]) -> list[dict[str, Any]]:
+    return [
+        {"type": "assistant", "time": {"created": (now + 1 + i) * 1000, "firstToken": (now + 1 + i + wait) * 1000}}
+        for i, wait in enumerate(waits)
+    ]
+
+
+def test_the_usual_wait_counts_only_this_models_steps() -> None:
+    slow = _steps(1000.0, [60, 55, 70, 60, 58, 62])
+    assert steady_first_word_s(slow, 2000.0) == 60
+    # A few slow steps between quick ones are no reason to leave.
+    assert steady_first_word_s(_steps(1000.0, [60, 3, 2, 70, 4, 2]), 2000.0) < 30
+    # Too few steps to judge, also when the earlier ones were another model's.
+    assert steady_first_word_s(slow[:5], 2000.0) == 0
+    assert steady_first_word_s(slow, 2000.0, since=1003.0) == 0
+
+
+def test_a_model_slow_at_every_step_hands_over_with_its_session(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock(start=10000.0)
+    worktree = init_worktree(tmp_path / "wt")
+    harness = FakeHarness(worktree=worktree)
+    store = Store(tmp_path / "curator.db")
+    try:
+        route_a = route_row(MODEL_A, free=1, privacy_class="hosted", access_type="api")
+        route_b = route_row(MODEL_B, free=1, privacy_class="hosted", access_type="api")
+        _seed_route(store, route_a)
+        _seed_route(store, route_b)
+
+        behaviors = []
+
+        def slow_then_hang(entry, prompt, resume, state):
+            harness.add_session("ses_slow", worktree)
+            harness.chat_history["ses_slow"] = _steps(clock.now, [60, 55, 70, 60, 58, 62])
+            return FakeHandle(exit_after=None)
+
+        def finish(entry, prompt, resume, state):
+            return _finishing(entry, prompt, resume, state, worktree=worktree, report_dir=_job_dir(tmp_path, job_id))
+
+        behaviors.extend([slow_then_hang, finish])
+        launcher = scripted_launcher(behaviors)
+        supervisor = _make_supervisor(store, harness, launcher, clock)
+        job_id = _create_job(supervisor, worktree, tmp_path)
+
+        result = supervisor.run(job_id, _selection(route_a, route_b))
+
+        assert result["status"] == "awaiting_review"
+        # Rotated to the second route.
+        assert launcher.calls[1]["entry"].native_id == MODEL_B
+        # Same session carried over.
+        assert launcher.calls[1]["state"].continue_session_id == "ses_slow"
+        # SLOW_ROUTE event recorded with waits.
+        slow_events = [e for e in store.events(job_id) if e["type"] == "SLOW_ROUTE"]
+        assert len(slow_events) == 1
+        data = slow_events[0]["payload"]
+        assert data["native_id"] == MODEL_A
+        assert data["session_id"] == "ses_slow"
+        assert data["usual_wait_s"] == 60
+        # Route A cooled in memory (plan entry) and in store.
+        assert launcher.calls[0]["entry"].cooldown_until > clock.now
+        row = store.fetchone("SELECT cooldown_until, last_failure_at, updated_at FROM route_health WHERE route_id=?", (route_a["id"],))
+        assert row is not None and row["cooldown_until"]
+        # Cooldown deadline is in the future; timestamps reflect real clock time (not the deadline).
+        from curator.store import iso_to_epoch
+        cooldown_until = iso_to_epoch(row["cooldown_until"])
+        assert cooldown_until is not None and cooldown_until > clock.now
+        assert row["last_failure_at"] is not None
+        last_failure_at = iso_to_epoch(row["last_failure_at"])
+        assert last_failure_at is not None
+        assert abs(last_failure_at - clock.now) < 120
+        assert abs(last_failure_at - cooldown_until) > 800
+        # Slow rotation is not a scored failure: no fallthrough counters and no failed health class.
+        fallthroughs = [e for e in store.events(job_id) if e["type"] == "ROUTE_FALLTHROUGH"]
+        assert fallthroughs == []
+        # Only the two real attempts (one interrupted slow, one successful) recorded as attempts.
+        attempts = store.fetchall("SELECT error_class FROM attempts WHERE job_id=? ORDER BY started_at", (job_id,))
+        assert len(attempts) == 2
+        assert attempts[-1]["error_class"] in (None, "ok")
+        # The slow attempt must not be counted as a scored failure attempt.
+        # It is recorded as slow_first_word but must not increment fallthrough counters.
+        assert attempts[0]["error_class"] == "slow_first_word"
+        # Route health must not mark slow_first_word as a scored failure class.
+        health = store.fetchone("SELECT last_failure_class FROM route_health WHERE route_id=?", (route_a["id"],))
+        assert health is not None
+        assert health["last_failure_class"] != "slow_first_word"
     finally:
         store.close()

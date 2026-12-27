@@ -25,6 +25,15 @@ _LOOP = re.compile(r"\bfor\s*\(\s*const\s+[^;{}]*?\s+of\s+(\[[^;]*?\]|[\w.]+)(?:
 _SKIPS = re.compile(r"\bif\s*\(\s*await\s+[^;{}]*?\.count\(\)[^;{}]*?\)\s*\{?\s*await\s+[^;]*?\.click\(")
 
 
+#: Enlarged text is a style on the open page: the next page starts without it.
+_ENLARGED_TOO_EARLY = re.compile(
+    r"\benlargeText\([^;]*;(?:\s*(?:await\s+)?(?:mock\w*|quietHotReload|page\.(?:route|on|setViewportSize|addInitScript))"
+    r"\([^;]*;)*\s*(?:await\s+)?page\.goto\("
+)
+_EMPTY = re.compile(r"\bevaluate\(\s*(?:findCutText|findCollisions)\s*,\s*(?:''|\"\")\s*\)")
+_WHEN_SEEN = re.compile(r"\bif\s*\(\s*await\s+[\w.]+\.isVisible\([^)]*\)\s*\)\s*\{")
+
+
 def _body(text: str, start: int) -> int:
     """The end of the block whose opening brace is at or after ``start``."""
     depth = 0
@@ -111,6 +120,18 @@ def _only_named(text: str, looks: re.Pattern[str]) -> str:
     return ""
 
 
+def _skips(text: str) -> int:
+    """Clicks that are left out without a word when the button is not there."""
+    found = len(_SKIPS.findall(text))
+    for when in _WHEN_SEEN.finditer(text):
+        end = _body(text, when.end() - 1)
+        body = text[when.end() - 1 : end]
+        # With another way for the other screens (else, or return and then that way) nothing is skipped.
+        if ".click(" in body and not re.search(r"\breturn\b", body) and not text[end:].lstrip().startswith("else"):
+            found += 1
+    return found
+
+
 def unmeasured_steps(files: dict[str, tuple[str | None, str | None]]) -> list[str]:
     """What to tell the worker about each changed layout test that looks away; empty when all is well."""
     found = []
@@ -131,9 +152,16 @@ def unmeasured_steps(files: dict[str, tuple[str | None, str | None]]) -> list[st
                 f"{path} goes through a list as `{named}` but uses it only for the name of the picture, so it measures the"
                 " same screen every time: open each one and expect its own content first"
             )
-        if len(_SKIPS.findall(text)) > len(_SKIPS.findall(before)):
+        if _ENLARGED_TOO_EARLY.search(text) and not _ENLARGED_TOO_EARLY.search(before):
             found.append(
-                f"{path} skips a step without a word when its button is not there (if count(), then click):"
+                f"{path} enlarges the text before it opens the page, which throws the sizes away: open the page, wait for"
+                " its content, then enlargeText, then measure"
+            )
+        if _EMPTY.search(text) and not _EMPTY.search(before):
+            found.append(f"{path} measures an empty selector, which finds nothing: give it 'main' or 'body'")
+        if _skips(text) > _skips(before):
+            found.append(
+                f"{path} skips a step without a word when its button is not there (if count() or isVisible(), then click):"
                 " expect the button to be visible, so that a wrong name fails the test"
             )
     return found
