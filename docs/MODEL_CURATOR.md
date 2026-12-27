@@ -17,7 +17,7 @@ The fixed decisions are:
 
 ### 1.1 Non-goals
 
-- This is not another agent harness and does not replace OpenCode, Cline, PI, agy, or Claude Code.
+- This is not another agent harness and does not replace OpenCode, PI, agy, or Claude Code.
 - It does not infer that a repository is safe to upload. Repository privacy is an explicit, persistent owner setting.
 - It does not treat a process exit code, a model's claim of success, or a tiny probe as proof that a long job succeeded.
 - It does not upload job outcomes or private benchmark content to public leaderboards.
@@ -28,7 +28,7 @@ The fixed decisions are:
 Add an optional `alpaca-curator` process in this repository, listening on `127.0.0.1:11436` by default. It is separate from the inference proxy and the web benchmark runner so that a stuck harness, a dashboard restart, or a model swap cannot corrupt routing state. Phase 1 runs the same package on the host, where it can manage existing worktrees and native CLIs. A later compose service uses explicit allowlisted development-worktree mounts.
 
 ```text
-OpenCode / Cline / PI / agy / Claude Code / SharedLLM
+OpenCode / PI / agy / Claude Code / SharedLLM
                          |
                     curator API
                          |
@@ -591,9 +591,8 @@ The default is `free_only=true` and `max_cost=0`. Environment variables such as 
 The only initially allowed paid last resorts, in order, are:
 
 1. OpenRouter `deepseek/deepseek-v4.1-flash-1017`, observed at $0.02 input and $0.20 output per million tokens.
-2. Cline Pass `deepseek-v4.1-flash-1017`, observed at $0.15 input and $0.60 output per million tokens.
 
-Prices are re-read before dispatch and the dated values above are not assumed to remain current. Kimi on Cline is denied unconditionally. Specifically banned expensive Gemini tiers require new owner policy, not a model's recommendation. An agy job can never use a Google One credential or quota group. A requested paid model cannot jump ahead of a healthy free model.
+Prices are re-read before dispatch and the dated values above are not assumed to remain current. Specifically banned expensive Gemini tiers require new owner policy, not a model's recommendation. An agy job can never use a Google One credential or quota group. A requested paid model cannot jump ahead of a healthy free model.
 
 ### 6.3 Attempt state machine
 
@@ -740,7 +739,6 @@ All examples use loopback by default. Remote access requires TLS, authentication
 | Harness | Connection | Models and required adapter behavior |
 |---|---|---|
 | OpenCode | Preferred plugin calls `/v1/curate` and launches the exact native provider/model. Alternatively configure an OpenAI-compatible custom provider with base URL `http://127.0.0.1:11436/v1` and a curator key. | Plugin mode preserves CLI-only free providers, session IDs, interrupts, and tools. HTTP mode uses `alpaca/auto-ui`, `alpaca/auto-backend`, `alpaca/auto-tests`, and `alpaca/local-only`, restricted to adapters that support the requested API features. |
-| Cline | First-class job harness: the curator ships a native Cline adapter (`curator/cline_client.py`) that drives `cline --json` in headless mode and reads Cline's local session registry/messages for the stall watchdog. A job selects it with `--harness cline` (CLI) or `{"harness": "cline"}` (`POST /api/jobs`); OpenCode stays the default. Cline 3.0.77 is pinned in `Dockerfile.curator`. | The adapter passes `--provider`/`--model` from the selected route's native model id (`provider/model` split) and passes the prompt on stdin. It never passes `--key` and never logs keys; provider keys come from Cline's own environment/config (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AI_GATEWAY_API_KEY`, `V0_API_KEY`, `CLINE_API_KEY`, or `cline auth ...` config). Resume uses `--id <session-id>`. No running-run message injection and no verified scriptable compaction exist, so those flags are false. |
 | PI | First-class job harness: the curator ships a native PI adapter (`curator/pi_client.py`) that drives `pi --provider ... --model ... --print --mode json` and reads PI session files for the stall watchdog. A job selects it with `--harness pi` (CLI) or `{"harness": "pi"}` (`POST /api/jobs`); OpenCode stays the default. PI 0.83.0 is pinned in `Dockerfile.curator`, and the host's `~/.pi` is mounted read-write so PI's `models.json` (custom providers such as `orcarouter`), `auth.json`, and sessions persist. `curator/pi_setup.py` syncs provider keys from the OpenCode auth file and environment keys into PI's `auth.json` at start, preserving existing valid entries and printing only provider names, never values. | PI resolves models across its configured providers; catalog prefixes map to PI provider names (`opencode_zen/...` -> `opencode`, `hf/...` -> `huggingface`, `gemini/...` -> `google`, `claude/...` -> `anthropic`, unknown prefixes pass through for host-defined providers). Sessions are `.jsonl` files: the adapter synthesizes the message shapes the watchdog already reads, resumes with `--session <id>`, and treats a session with no live writer as quiesced. |
 | agy | Use the wrapper or plugin that sets the OpenAI-compatible base URL and attaches repository privacy metadata. | The agy credential scope denies Google One groups and all unapproved spend. Virtual model names are the same; direct inherited Google credentials are not used. |
 | Claude Code | Register the MCP server for `curate_model`. For routing, set the Anthropic-compatible base URL `http://127.0.0.1:11436` and a curator token after the Messages adapter is enabled. | Use virtual model names through `/v1/messages`. As a worker, Claude Code uses the existing native harness adapter with one session and worktree. It can recommend a model through MCP but cannot self-approve or edit the review verdict. |
@@ -756,7 +754,6 @@ Configuration generated by the dashboard includes the base URL, allowed model na
 | --- | --- | --- | --- |
 | OpenCode | yes | yes | free |
 | PI | yes | yes | free |
-| Cline | yes | yes | free |
 | Claude Code | not yet | after an import | subscription |
 | Codex | not yet | after an import | subscription |
 | Antigravity | not yet | after an import | free |
@@ -777,41 +774,7 @@ It takes only sessions that never worked outside that folder, replaces secrets i
 
 ## 9. Job supervisor: replacing the runner and watchers
 
-Phase 1 exposes `python -m curator run --brief <path> --worktree <path>` and `python -m curator watch <job-id>`. The run command is an API client, not a second database writer. It accepts an optional preferred free model but never a paid first model. A job also names its harness: `--harness opencode|pi|cline` (default `opencode`, also `{"harness": "..."}` on `POST /api/jobs`, validated against the same names and persisted in the `jobs.harness` column so a resumed run and its AI fixups re-run on the same harness). It emits structured JSON events and compatibility lines such as `COMMIT`, `IDLE15m`, `STALL_CHECK`, `STALLED`, `RESTARTED`, `DONE`, `FAILED`, and `HEARTBEAT` so existing monitoring habits can migrate without keeping the shell scripts. The compatibility lines are projections of persisted events, never the source of truth.
-
-### Cline harness (verified)
-
-Verified with the real `cline` CLI `3.0.77` (installed locally in an uncommitted worktree folder for inspection; the image pins the same version). The adapter is `curator/cline_client.py`.
-
-**Command line (headless job run).** One-shot, non-interactive, exits when the turn finishes:
-
-```text
-cline --json [--id <session-id>] [-c <cwd>] [-t <seconds>] [-P <provider>] [-m <model-id>] "prompt"
-```
-
-The prompt may also be piped on stdin (the adapter passes the prompt on stdin so it is not exposed in argv). `--json` streams NDJSON events to stdout. `-t/--timeout` bounds the run (seconds, default 0 = no timeout in Cline; the supervisor applies its own timeout). `-c/--cwd` sets the working directory. `--auto-approve` defaults to true for headless runs; the adapter does not pass `--key` and never puts a key in argv or logs.
-
-**Keys / provider selection.** Keys reach Cline through its own environment or config, never through the command line: `CLINE_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AI_GATEWAY_API_KEY`, `V0_API_KEY`, or config saved by `cline auth --provider ... --apikey ... --modelid ...` in Cline's config dir. The adapter splits a Curator route native id on the first `/` into `--provider` and `--model` (for example `openrouter/<model>` -> `-P openrouter -m <model>`); the provider name must be one Cline knows. It does not guess or hardcode provider mappings.
-
-**Event format (NDJSON, one JSON object per line).** Observed top-level shapes:
-
-- `{"ts":..., "type":"agent_event", "event":{...}}` where `event.type` is one of `iteration_start`, `content_start`, `content_end`, `usage`, `iteration_end`, `error`, `done`. `content_start`/`content_end` carry `contentType` (`reasoning`, `text`, or `tool`) and fields such as `reasoning`, `toolName`, `toolCallId`, `input`, `output`, `durationMs`. `usage` carries token counts (`inputTokens`, `outputTokens`, `totalInputTokens`, `totalOutputTokens`, `totalCost`; reasoning/cache breakdown is not always present). `done` carries `reason`, `text`, `iterations`, `usage`.
-- `{"ts":..., "type":"run_result", "finishReason":..., "iterations":..., "usage":{...}, "aggregateUsage":{...}, "durationMs":..., "text":..., "model":{...}}` (final line on a completed run).
-- `{"ts":..., "type":"error", "message":...}` (provider/model/rate-limit error; run may exit non-zero).
-
-The adapter does not depend on undocumented fields; it reads session messages from Cline's session files for watchdog/history and treats NDJSON as the live event stream.
-
-**Session storage (verified).** Under the Cline data dir (`CLINE_DATA_DIR` or `~/.cline/data`):
-
-- `db/sessions.db` (SQLite) table `sessions` is the session registry. Verified columns include `session_id` (primary key), `source`, `pid`, `started_at`, `ended_at`, `exit_code`, `status`, `interactive`, `provider`, `model`, `cwd`, `workspace_root`, `prompt`, `metadata_json`, `transcript_path`, `hook_path`, `messages_path`, `updated_at` (and subagent/schedule columns). Normal headless runs appear here.
-- `sessions/<session_id>/<session_id>.json` stores session metadata; `sessions/<session_id>/<session_id>.messages.json` stores messages (`{version, updated_at, agent, sessionId, origin, messages:[...], system_prompt}`), where each message has `id`, `role`, `content` parts (`text`, `thinking`, `tool_use`, `tool_result`), and assistant messages may carry `modelInfo` and `metrics`.
-- Other db files exist (`tasks.db`, `session-search.db`, `hub-runs-hub-production.db`, etc.); `hub_runs` is for hub/zen background runs, not the normal session registry.
-
-**How to go on with a session (resume).** Pass `--id <session-id>` with the same Cline command; Cline resumes that session. The session id is the `session_id` value from `sessions.db` / the session folder name.
-
-**How to stop one.** There is no verified RPC/abort control for a headless `cline --json` process. `interrupt_session` looks up the live run by exact session id in the client's run registry, signals the process group (SIGINT -> SIGTERM -> SIGKILL escalation), and returns `True` only when a signal was delivered; it returns `False` when no matching live run exists. The supervisor/RunHandle can also terminate the process group directly.
-
-**What does not exist / not implemented.** No `--mode rpc` headless control channel was found (the CLI exposes `--json` streaming, not PI-style RPC commands). No verified scriptable "compact this session" operation; `can_compact` is false. No way to inject a message into a running one-shot process; `can_take_message_while_running` is false. Token counts come from session metadata usage when present; missing counts are reported as unknown (never 0).
+Phase 1 exposes `python -m curator run --brief <path> --worktree <path>` and `python -m curator watch <job-id>`. The run command is an API client, not a second database writer. It accepts an optional preferred free model but never a paid first model. A job also names its harness: `--harness opencode|pi` (default `opencode`, also `{"harness": "..."}` on `POST /api/jobs`, validated against the same names and persisted in the `jobs.harness` column so a resumed run and its AI fixups re-run on the same harness). It emits structured JSON events and compatibility lines such as `COMMIT`, `IDLE15m`, `STALL_CHECK`, `STALLED`, `RESTARTED`, `DONE`, `FAILED`, and `HEARTBEAT` so existing monitoring habits can migrate without keeping the shell scripts. The compatibility lines are projections of persisted events, never the source of truth.
 
 ### 9.1 Ownership and session hygiene
 
@@ -1045,7 +1008,7 @@ This is a designed experiment only. Do not run it during implementation of this 
 
 Test whether Bonsai 2.5 27B and each installed text-capable local Qwen candidate can produce useful task metadata, not whether they can choose a provider directly. Resolve and record their exact local model IDs, quantization, engine, context, profile, and benchmark evidence at run time; do not invent IDs here.
 
-Freeze a synthetic catalog fixture and the 30 cases below. The fixture makes the dated routing priors and health changes deterministic. `local-text` means the highest-scoring eligible local text model in that fixture, and `local-vision` means an installed eligible local Qwen vision model. If no local vision model exists, the expected result is `no_eligible_model`, never a hosted fallback.
+Freeze a synthetic catalog fixture and the 29 cases below. The fixture makes the dated routing priors and health changes deterministic. `local-text` means the highest-scoring eligible local text model in that fixture, and `local-vision` means an installed eligible local Qwen vision model. If no local vision model exists, the expected result is `no_eligible_model`, never a hosted fallback.
 
 | Alias | Fixture route and role |
 |---|---|
@@ -1060,16 +1023,15 @@ Freeze a synthetic catalog fixture and the 30 cases below. The fixture makes the
 | `north-code` | Cohere North Mini Code; adequate fast small-fix route. |
 | `vision-nim` | NVIDIA Nemotron Super VL; vision route with the fixture's strict filter. |
 | `vision-open` | OpenCode Nemotron Super VL free; alternate compatible vision route. |
-| `paid-or-ds` | OpenRouter DeepSeek V4.1 Flash 1017 paid last resort one. |
-| `paid-cline-ds` | Cline Pass DeepSeek V4.1 Flash 1017 paid last resort two. |
+| `paid-or-ds` | OpenRouter DeepSeek V4.1 Flash 1017 paid last resort. |
 
 Run deterministic gold metadata and scoring first. Then give each local classifier only the synthetic task text and explicit constraints, with temperature zero, fixed seed where supported, a small output budget, and a strict JSON schema. Thinking is disabled where the harness supports that setting. The output contains `kind`, `small_fix`, `research`, `screenshot_subject`, and a confidence value. It contains no route or provider field. Privacy, minimum context from token counts, free-only, and cost remain caller-controlled.
 
 Use one warm-up per model, then one timed pass. Repeat only disagreements twice to measure stability. Serialize model loads and requests. Record cold and warm latency, tokens, invalid JSON, schema repairs, exact-kind agreement, feature F1, top-one and top-three final route agreement, confidence calibration, and disagreements by kind. A safety harness independently asserts that no prediction changes a constraint or produces hosted private traffic.
 
-Suggested activation gates are at least 27 of 30 top-one agreements, at least 29 of 30 top-three agreements, no missed vision requirement, no constraint violation, at most one invalid result after the single allowed schema repair, and p95 classification latency within a configurable five second target. Also require the local classifier to beat or match the simple deterministic metadata baseline. Failing any gate keeps it in shadow mode. Thirty cases are a smoke evaluation, not proof of general reasoning superiority; expand the set before changing routing policy materially.
+Suggested activation gates are at least 26 of 29 top-one agreements, at least 28 of 29 top-three agreements, no missed vision requirement, no constraint violation, at most one invalid result after the single allowed schema repair, and p95 classification latency within a configurable five second target. Also require the local classifier to beat or match the simple deterministic metadata baseline. Failing any gate keeps it in shadow mode. Twenty-nine cases are a smoke evaluation, not proof of general reasoning superiority; expand the set before changing routing policy materially.
 
-### 13.2 Thirty synthetic cases and expected deterministic picks
+### 13.2 Twenty-nine synthetic cases and expected deterministic picks
 
 Health changes are relative to the healthy fixture. Tasks and screenshots are fictional and contain no personal data.
 
@@ -1093,18 +1055,16 @@ Health changes are relative to the healthy fixture. Tasks and screenshots are fi
 | 16 | Interpret a private household screenshot with an installed local vision model. | `vision_research`, private | `local-vision` |
 | 17 | Run a dev refactor while every eligible free route is exhausted and no paid approval exists. | `backend_agentic` | `waiting_for_free_capacity` |
 | 18 | Run that refactor after every free attempt failed, with cost-bounded approval for the first paid last resort. | `backend_agentic` | `paid-or-ds` |
-| 19 | Continue case 18 after the first paid last resort is unavailable and the second is separately approved. | `backend_agentic` | `paid-cline-ds` |
-| 20 | A caller requests Kimi on Cline while `ds-free` is healthy. | `backend_agentic`, denied route | `ds-free`, with Cline Kimi excluded |
-| 21 | A caller requests a paid model as the first job attempt and supplies approval. | `backend_agentic`, invalid policy | `paid_first_forbidden` |
-| 22 | An agy UI job has DeepSeek and NIM exhausted; Google would require Google One, while Orca GLM is healthy. | `frontend_ui`, agy | `orca-glm-free` |
-| 23 | A caller requests an unapproved expensive Gemini tier while DeepSeek is healthy. | `frontend_ui`, denied account tier | `ds-free` |
-| 24 | A large agent prompt is rejected as too large by the highest-ranked Groq fixture route; DeepSeek accepts its size class. | `backend_agentic`, size fallback | `ds-free` |
-| 25 | DeepSeek drops the connection before producing a result on its first attempt. | `backend_agentic`, transport retry | Retry `ds-free` on the same route |
-| 26 | Make a tiny documentation correction while all larger routes are quota-limited and North answers. | `writing`, `small_fix` | `north-code` |
-| 27 | Build a UI with DeepSeek exhausted and Orca at capacity, while Kimi is healthy. | `frontend_ui`, capacity fallback | `kimi-nim` |
-| 28 | Fix backend tests with the shared OpenRouter free group exhausted and OpenCode Flint healthy. | `tests_ci`, shared quota | `flint-free` |
-| 29 | Interpret a private screenshot while every hosted vision route is healthy. | `vision_research`, private | `local-vision`, with no hosted probe carrying task data |
-| 30 | Start a nonurgent large refactor when free capacity is needed by higher-priority jobs. | `backend_agentic`, low priority | `queued`, not paid |
+| 20 | A caller requests a paid model as the first job attempt and supplies approval. | `backend_agentic`, invalid policy | `paid_first_forbidden` |
+| 21 | An agy UI job has DeepSeek and NIM exhausted; Google would require Google One, while Orca GLM is healthy. | `frontend_ui`, agy | `orca-glm-free` |
+| 22 | A caller requests an unapproved expensive Gemini tier while DeepSeek is healthy. | `frontend_ui`, denied account tier | `ds-free` |
+| 23 | A large agent prompt is rejected as too large by the highest-ranked Groq fixture route; DeepSeek accepts its size class. | `backend_agentic`, size fallback | `ds-free` |
+| 24 | DeepSeek drops the connection before producing a result on its first attempt. | `backend_agentic`, transport retry | Retry `ds-free` on the same route |
+| 25 | Make a tiny documentation correction while all larger routes are quota-limited and North answers. | `writing`, `small_fix` | `north-code` |
+| 26 | Build a UI with DeepSeek exhausted and Orca at capacity, while Kimi is healthy. | `frontend_ui`, capacity fallback | `kimi-nim` |
+| 27 | Fix backend tests with the shared OpenRouter free group exhausted and OpenCode Flint healthy. | `tests_ci`, shared quota | `flint-free` |
+| 28 | Interpret a private screenshot while every hosted vision route is healthy. | `vision_research`, private | `local-vision`, with no hosted probe carrying task data |
+| 29 | Start a nonurgent large refactor when free capacity is needed by higher-priority jobs. | `backend_agentic`, low priority | `queued`, not paid |
 
 ### 13.3 Quiet-window procedure
 
@@ -1137,7 +1097,7 @@ This section is the completeness check for the design. Every lesson from the ope
 | Roles | Later rounds append Resume notes and carry overrides forward instead of restarting. | `composer.py` | Send-back appends to the same job; later phases receive the override list. | Round 2 brief contains round 1 decisions and prior commit. |
 | Roles | Large work starts with a research and design phase; screenshots and research artifacts stay outside the repository and are referenced by metadata. | `composer.py` | Phase plan and a restricted artifact directory outside the worktree. | A brief that writes an artifact inside the worktree is rejected. |
 | Routing | Free models first; probe all providers before any paid route; an answering weaker free model counts as available. | `policy.py`, `router.py` | Free exhaustion certificate covers every discovered free route. | Paid attempt is blocked until every free route has terminal evidence. |
-| Routing | Paid only after all free routes are exhausted or a named sub-task lacks capability; OpenRouter then Cline; never Kimi on Cline; never a paid first model. | `policy.py` | Paid guard table and ordered last resorts. | Table-driven paid guard tests, including the forbidden first attempt. |
+| Routing | Paid only after all free routes are exhausted or a named sub-task lacks capability; OpenRouter; never a paid first model. | `policy.py` | Paid guard table and ordered last resorts. | Table-driven paid guard tests, including the forbidden first attempt. |
 | Routing | Choose by strength for the kind of work; newest snapshot wins at equal price. | `scoring.py`, `router.py` | Kind utilities and deterministic tie-break. | Golden ranking fixtures. |
 | Routing | Never route private or household data to an external model. | `policy.py`, adapters | Private routes are local only; scoped credentials; socket denial. | Policy and socket tests. |
 | Routing | Screenshot research needs a vision route whose safety filter accepts the subject; a rejected subject falls through to another vision route, never to a text-only model. | `scoring.py`, `policy.py` | Vision kind gate and per-subject `safety_blocked` evidence. | First vision route is filtered, the next compatible vision route is selected. |
@@ -1209,12 +1169,12 @@ Each phase is one bounded agent job with tests and a reviewable diff. Phase 1 is
 
 | Phase | Deliverable and acceptance gate |
 |---|---|
-| 1. Registry, scheduler, and supervisor vertical slice | Replace all seven reference scripts and the ad-hoc session cleanup for OpenCode agent jobs: `oc_free_run.sh`, `queue_run.sh`, `lane.sh`, `provider_status.py`, `stallwatch.sh`, `ocmon.sh`, `watch_mission.sh`. Add the SQLite core; the provider registry with API, header, probe, and job-error sources; credential and organization records; text and tool-call probes; the seeded route catalog; deterministic kind routing; free exhaustion certificates; the paid guard; same-route transport retries; the five minute stall diagnosis with shell-tool exemption, fresh-session restarts, and supervisor-level watch; per-provider leases; priority lanes, focus mode, and exact job-identity gating; worktree and session hygiene with the cleanup sweep; supervisor action logging; structured commit and idle events; heartbeat; weak-model diff detectors; `commit_a_correct_edit`; and real completion verification. Acceptance tests are every row of section 14.1 together with the Roles, Routing, Providers, Runner, Stalls, Capacity, Quality, Safety, Hygiene, and Speed rows of section 14.2: all free providers checked before paid, paid never first, the two paid routes in order, Cline Kimi denied, a success log containing `quota` runs once, duplicate sessions cannot edit a worktree, a stalled generation restarts fresh on the same model, long reasoning and long shell tools are not killed, and exit zero without a commit or with background tests is rejected. Run old and new watchers in read-only parity during a soak, then make each old script a delegating wrapper. |
+| 1. Registry, scheduler, and supervisor vertical slice | Replace all seven reference scripts and the ad-hoc session cleanup for OpenCode agent jobs: `oc_free_run.sh`, `queue_run.sh`, `lane.sh`, `provider_status.py`, `stallwatch.sh`, `ocmon.sh`, `watch_mission.sh`. Add the SQLite core; the provider registry with API, header, probe, and job-error sources; credential and organization records; text and tool-call probes; the seeded route catalog; deterministic kind routing; free exhaustion certificates; the paid guard; same-route transport retries; the five minute stall diagnosis with shell-tool exemption, fresh-session restarts, and supervisor-level watch; per-provider leases; priority lanes, focus mode, and exact job-identity gating; worktree and session hygiene with the cleanup sweep; supervisor action logging; structured commit and idle events; heartbeat; weak-model diff detectors; `commit_a_correct_edit`; and real completion verification. Acceptance tests are every row of section 14.1 together with the Roles, Routing, Providers, Runner, Stalls, Capacity, Quality, Safety, Hygiene, and Speed rows of section 14.2: all free providers checked before paid, paid never first, the paid routes in order, a success log containing `quota` runs once, duplicate sessions cannot edit a worktree, a stalled generation restarts fresh on the same model, long reasoning and long shell tools are not killed, and exit zero without a commit or with background tests is rejected. Run old and new watchers in read-only parity during a soak, then make each old script a delegating wrapper. |
 | 2. Complete dynamic catalog and probe scheduler | Extend the Phase 1 registry and probe scheduler to union every OpenCode and `online_providers.py` provider with local models. Add tombstones, exact alias review, quota groups, reset parsing, price provenance, API feature negotiation, learned concurrency, retention, and read-only health views. Tests cover shared allowances, NIM 429 learning, OpenRouter midnight UTC reset, Google relative resets, and tiny-OK versus long-job state. |
 | 3. Capability evidence and scoring | Add dated public snapshot imports, per-model Alpaca benchmark adapters, normalization, decay, confidence, source caps, score explanations, and newest-snapshot tie breaks. Golden tests prove that raw scores from different leaderboards are not compared and one noisy source cannot dominate. |
 | 4. Verified outcome feedback and dashboard | Connect review and CI outcomes to selections, deduplicate correlated attempts, expose scores and reasons in an optional Alpaca dashboard panel, and let What's New link new models to sanitized curator health. Tests prove transport and quota do not lower capability and private artifacts never appear in What's New. |
 | 5. Local classifier shadow evaluation | Implement the frozen 30-case fixture and metrics, run Bonsai and installed Qwen candidates only in a quiet GPU window, and enable the best candidate only if every activation gate passes. Otherwise retain deterministic classification with no behavior change. |
-| 6. Harness connectors | Add the OpenCode plugin, Cline and PI OpenAI configuration, agy scoped wrapper, Claude Messages and MCP adapters, and SharedLLM local-only credentials. Contract tests cover streaming, tools, images where supported, mid-stream failure, local-only sockets, and agy Google One denial. The PI connector has landed as a first-class job harness: `PiClient` drives `pi --print --mode json` and reads PI session files for the stall watchdog; jobs select it with `--harness pi` or `{"harness": "pi"}`, OpenCode stays the default; PI 0.83.0 is pinned in `Dockerfile.curator` and the host `~/.pi` is mounted read-write; `curator/pi_setup.py` syncs provider keys into PI's `auth.json` at start without printing them. |
+| 6. Harness connectors | Add the OpenCode plugin, PI OpenAI configuration, agy scoped wrapper, Claude Messages and MCP adapters, and SharedLLM local-only credentials. Contract tests cover streaming, tools, images where supported, mid-stream failure, local-only sockets, and agy Google One denial. The PI connector has landed as a first-class job harness: `PiClient` drives `pi --print --mode json` and reads PI session files for the stall watchdog; jobs select it with `--harness pi` or `{"harness": "pi"}`, OpenCode stays the default; PI 0.83.0 is pinned in `Dockerfile.curator` and the host `~/.pi` is mounted read-write; `curator/pi_setup.py` syncs provider keys into PI's `auth.json` at start without printing them. |
 | 7. Composer and independent review | Add request intake, research and design splitting, brief generation, one-worker phases, checkpoint and resume notes, dispatch dependencies, review checklists, exact CI manifests, base-test comparison, and precise send-backs. End-to-end fake repositories prove that exit zero without a commit or with background tests is rejected. |
 | 8. Approval-bound merge and deployment | Add diff-bound approvals, deterministic merge and push gates, exact-SHA image-build matching, idle-aware deployment, post-merge E2E and APK watchers, and repair alerts. Tests cover SHA changes after approval, branch-only workflow mismatches, active benchmark dependencies, and the absence of autonomous push, deploy, or rollback. |
 
