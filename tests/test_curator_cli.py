@@ -281,16 +281,16 @@ def test_the_sweep_command_runs_without_a_job(tmp_path, store, monkeypatch, caps
     out = capsys.readouterr().out
     payloads = [json.loads(line) for line in out.strip().splitlines()]
     assert [payload["event"] for payload in payloads] == ["SWEEP", "SWEEP", "SWEEP"]
-    assert [payload["harness"] for payload in payloads] == ["cline", "opencode", "pi"]
+    assert [payload["harness"] for payload in payloads] == ["opencode", "pi"]
     rows = store.fetchall("SELECT * FROM sweep_log ORDER BY created_at, id")
-    assert len(rows) == 3
+    assert len(rows) == 2
     assert all(row["job_id"] is None and row["dry_run"] == 0 for row in rows)
 
     assert curator_main.main(["sweep", "--dry-run"], store=store) == 0
     capsys.readouterr()
     rows = store.fetchall("SELECT * FROM sweep_log")
-    assert len(rows) == 6
-    assert sum(1 for row in rows if row["dry_run"] == 1) == 3
+    assert len(rows) == 4
+    assert sum(1 for row in rows if row["dry_run"] == 1) == 2
 
 
 def test_watch_ends_on_a_cancelled_job(store):

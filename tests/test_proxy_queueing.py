@@ -254,7 +254,7 @@ async def test_high_priority_voice_jumps_ahead_of_low_priority_coding_queue(monk
                 "/v1/chat/completions",
                 {"model": "kat", "messages": [{"role": "user", "content": "low-2"}], "stream": False},
                 headers={"X-Priority": "low"},
-                source="cline",
+                source="eval",
             )
         )
     )

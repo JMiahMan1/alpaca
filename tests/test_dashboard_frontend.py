@@ -146,8 +146,6 @@ ONLINE_PREFIXES = [
     "groq",
     "orcarouter",
     "gemini",
-    "cline_pass",
-    "cline",
     "claude",
     "codex",
     "deepseek",
@@ -182,7 +180,7 @@ def test_online_detection_is_case_insensitive():
         SLICE_ONLINE_MODEL
         + """
 assert.equal(isOnlineModelName('OpenRouter:meta/llama'), true);
-assert.equal(isOnlineModelName('Cline:sonnet'), true);
+assert.equal(isOnlineModelName('Claude:sonnet'), true);
 log.push('ok');
 """
     )

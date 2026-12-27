@@ -205,14 +205,14 @@ def test_online_decode_preserves_json_and_malformed_body():
 def test_online_decode_unwraps_nested_completion_envelope():
     import httpx
 
-    # ClinePass nests the completion under "data": {"choices": [...]}.
+    # A gateway may nest the completion under "data": {"choices": [...]}.
     enveloped = {"data": {"choices": [{"message": {"content": "PONG"}}]}, "success": True}
-    data, error = OnlineModelProvider._decode_json_response(httpx.Response(200, json=enveloped), "Cline API")
+    data, error = OnlineModelProvider._decode_json_response(httpx.Response(200, json=enveloped), "Gateway API")
     assert error is None
     assert data == {"choices": [{"message": {"content": "PONG"}}]}
     # A "data" key that is not a completion envelope (e.g. a models list) is left alone.
     models = {"data": [{"id": "a"}]}
-    data, error = OnlineModelProvider._decode_json_response(httpx.Response(200, json=models), "Cline API")
+    data, error = OnlineModelProvider._decode_json_response(httpx.Response(200, json=models), "Gateway API")
     assert data == {"data": [{"id": "a"}]}
 
 
@@ -2416,120 +2416,6 @@ async def test_shared_llm_run_records_provenance(tmp_path):
     assert per_model["provenance"]["run_id"] == results["run_id"]
 
 
-def test_cline_model_identifier_detection_and_parsing():
-    provider = OnlineModelProvider()
-    assert provider.is_online_model("cline_pass:cline-pass/qwen3.7-max") is True
-    assert provider.is_online_model("cline:cline-pass/qwen3.7-max") is True
-    assert provider.is_online_model("cline-pass:glm-5.3") is True
-
-    provider_name, model_name = provider.parse_model_identifier("cline_pass:cline-pass/qwen3.7-max")
-    assert provider_name == "cline_pass"
-    assert model_name == "cline-pass/qwen3.7-max"
-
-    provider_name, model_name = provider.parse_model_identifier("cline:cline-pass/qwen3.7-max")
-    assert provider_name == "cline"
-    assert model_name == "cline-pass/qwen3.7-max"
-
-    provider_name, model_name = provider.parse_model_identifier("cline-pass:glm-5.3")
-    assert provider_name == "cline_pass"
-    assert model_name == "glm-5.3"
-
-
-@pytest.mark.asyncio
-async def test_online_model_query_cline_pass_mock():
-    provider = OnlineModelProvider()
-    provider.cline_api_key = "test-key"
-
-    mock_resp = MagicMock()
-    mock_resp.status_code = 200
-    mock_resp.json.return_value = {
-        "choices": [{"message": {"content": "66"}}],
-        "usage": {"completion_tokens": 3},
-    }
-
-    with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp):
-        res = await provider.query_online_model("cline_pass:cline-pass/qwen3.7-max", prompt="What is 6*11?")
-        assert res["success"] is True
-        assert res["response"] == "66"
-        assert res["tokens_generated"] == 3
-
-
-@pytest.mark.asyncio
-async def test_online_model_query_cline_pass_no_key():
-    provider = OnlineModelProvider()
-    provider.cline_api_key = ""
-
-    res = await provider.query_online_model("cline_pass:cline-pass/qwen3.7-max", prompt="hi")
-    assert res["success"] is False
-    assert "CLINE_API_KEY" in res.get("error", "")
-
-
-@pytest.mark.asyncio
-async def test_cline_test_connection_mock():
-    provider = OnlineModelProvider()
-
-    mock_resp = MagicMock()
-    mock_resp.status_code = 200
-    mock_resp.json.return_value = {"data": [{"id": "cline-pass/glm-5.3"}, {"id": "cline-pass/kimi-k3"}]}
-
-    with patch("httpx.AsyncClient.get", new_callable=AsyncMock, return_value=mock_resp):
-        res = await provider.test_connection("cline_pass", {"cline_api_key": "test-key"})
-        assert res["success"] is True
-        assert "2 models" in res.get("message", "")
-
-
-@pytest.mark.asyncio
-async def test_cline_test_connection_no_key():
-    provider = OnlineModelProvider()
-    provider.cline_api_key = ""
-
-    res = await provider.test_connection("cline_pass", {})
-    assert res["success"] is False
-    assert "not provided" in res.get("error", "")
-
-
-@pytest.mark.asyncio
-async def test_cline_fetch_live_models_mock(monkeypatch):
-    provider = OnlineModelProvider()
-    provider.cline_api_key = "test-key"
-    monkeypatch.setattr("online_providers._cline_cli_available", lambda: True)
-
-    mock_resp = MagicMock()
-    mock_resp.status_code = 200
-    mock_resp.json.return_value = {
-        "data": [
-            {"id": "cline-pass/glm-5.3", "context_length": 200000},
-            {"id": "cline-pass/kimi-k3"},
-        ]
-    }
-
-    with patch("httpx.AsyncClient.get", new_callable=AsyncMock, return_value=mock_resp):
-        results = await provider.fetch_live_models(provider="cline_pass")
-        ids = [r["id"] for r in results]
-        assert "cline_pass:cline-pass/glm-5.3" in ids
-        assert "cline_pass:cline-pass/kimi-k3" in ids
-        assert all(r["provider"] == "cline_pass" for r in results)
-
-        harness_results = await provider.fetch_live_models(provider="cline")
-        harness_ids = [r["id"] for r in harness_results]
-        assert "cline:default" in harness_ids
-        assert "cline:cline-pass/glm-5.3" in harness_ids
-        assert all(r["provider"] == "cline" for r in harness_results)
-
-
-@pytest.mark.asyncio
-async def test_cline_harness_missing_binary(monkeypatch):
-    provider = OnlineModelProvider()
-    monkeypatch.delenv("CLINE_DOCKER_IMAGE", raising=False)
-    provider.cline_bin = ""
-
-    with patch("shutil.which", return_value=None):
-        res = await provider.query_online_model("cline:cline-pass/qwen3.7-max", prompt="hi")
-        assert res["success"] is False
-        assert "not found" in res.get("error", "").lower()
-        assert "CLINE_DOCKER_IMAGE" in res.get("error", "")
-
-
 def test_agent_harness_identifier_detection_and_parsing():
     provider = OnlineModelProvider()
     for harness in ("claude", "codex", "deepseek", "pi"):
@@ -2868,7 +2754,6 @@ def test_usable_chat_model_filter_excludes_non_chat_models():
         "gemma-4-26b-a4b-it",
         "@cf/openai/gpt-oss-20b",
         "@cf/meta/llama-4-scout-17b-16e-instruct",
-        "cline-pass/deepseek-v4.1-flash",
         "mimo-v2.6-flash-free",
     ]
     for mid in allowed:
@@ -2878,61 +2763,6 @@ def test_usable_chat_model_filter_excludes_non_chat_models():
     assert OnlineModelProvider._is_usable_chat_model("foo", model_type="video") is False
     assert OnlineModelProvider._is_usable_chat_model("foo", architecture={"output_modalities": ["image"]}) is False
     assert OnlineModelProvider._is_usable_chat_model("foo", active=False) is False
-
-
-@pytest.mark.asyncio
-async def test_cline_pass_discovery_merges_live_subscription_models_and_drops_unusable():
-    """ClinePass merges active cline-pass/* subscription models first and drops broken :free/@preset entries."""
-    provider = OnlineModelProvider()
-    provider.cline_api_key = "test-key"
-
-    api_resp = MagicMock(status_code=200)
-    api_resp.json.return_value = {
-        "data": [
-            {"id": "inclusionai/ling-3.2-flash:free"},
-            {"id": "@preset/cline-new27-20261022-opus55"},
-            {"id": "anthropic/claude-sonnet-4-6"},
-        ]
-    }
-    models_dev_resp = MagicMock(status_code=200)
-    models_dev_resp.json.return_value = {
-        "cline-pass": {
-            "models": {
-                "cline-pass/deepseek-v4.1-flash": {
-                    "name": "DeepSeek V4.1 Flash",
-                    "reasoning": True,
-                    "limit": {"context": 1000000},
-                    "modalities": {"input": ["text"], "output": ["text"]},
-                },
-                "cline-pass/mimo-v2.5": {
-                    "name": "MiMo V2.5",
-                    "status": "deprecated",
-                    "modalities": {"input": ["text"], "output": ["text"]},
-                },
-            }
-        }
-    }
-
-    async def fake_get(self_client, url, **kwargs):
-        if "models.dev" in url:
-            return models_dev_resp
-        return api_resp
-
-    with patch("httpx.AsyncClient.get", new=fake_get):
-        all_models = await provider.fetch_live_models(provider="cline_pass", free_only=False)
-        free_models = await provider.fetch_live_models(provider="cline_pass", free_only=True)
-
-    ids = [m["id"] for m in all_models]
-    assert ids == ["cline_pass:cline-pass/deepseek-v4.1-flash"]
-    assert all_models[0]["free"] is True
-    assert all_models[0]["context_length"] == 1000000
-    # Pay-as-you-go Cline API, deprecated, broken :free, and @preset entries must all be excluded
-    assert "cline_pass:anthropic/claude-sonnet-4-6" not in ids
-    assert "cline_pass:cline-pass/mimo-v2.5" not in ids
-    assert "cline_pass:inclusionai/ling-3.2-flash:free" not in ids
-    assert "cline_pass:@preset/cline-new27-20261022-opus55" not in ids
-    # Free-only filter returns subscription-included models
-    assert [m["id"] for m in free_models] == ["cline_pass:cline-pass/deepseek-v4.1-flash"]
 
 
 @pytest.mark.asyncio
