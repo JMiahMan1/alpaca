@@ -144,6 +144,11 @@ def _setup_fake(monkeypatch, tmp_path: Path, behavior: str, *, session_id: str =
     fake = _write_fake_codex(tmp_path)
     sessions_dir = tmp_path / "codex-sessions"
     sessions_dir.mkdir(exist_ok=True)
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / ".codex").mkdir(parents=True, exist_ok=True)
+    (home / ".codex" / "auth.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("CODEX_BIN", str(fake))
     monkeypatch.setenv("CODEX_SESSIONS_DIR", str(sessions_dir))
     monkeypatch.setenv("CODEX_TEST_BEHAVIOR", behavior)
@@ -323,6 +328,11 @@ def test_interrupt_session_ends_the_real_sleeping_child(monkeypatch, tmp_path):
 
 def test_probe_returns_recorded_output(monkeypatch, tmp_path):
     argv_file = _setup_fake(monkeypatch, tmp_path, "good")
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / ".codex").mkdir(parents=True, exist_ok=True)
+    (home / ".codex" / "auth.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
     client = CodexClient()
     result = client.probe(
         "gpt-5",
