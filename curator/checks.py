@@ -290,6 +290,9 @@ def _sanitized_check_env() -> dict[str, str]:
         if upper == "CURATOR_TOKEN" or upper.endswith(("_TOKEN", "_KEY", "_SECRET", "_PASSWORD")):
             env.pop(key, None)
     env["HERMETIC_PORT"] = _free_hermetic_port()
+    # A check may run a job's copy of Curator's tests. With only HOME they put their own shell in the
+    # place of the one that confines every job (Dec 2026), and it went with the job's folder.
+    env["CURATOR_CONFINE_SHELL"] = "/tmp/curator-confine-of-a-check"
     return env
 
 
