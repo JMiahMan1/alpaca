@@ -620,19 +620,22 @@ def test_tv_key_ends_checkers_room(client):
 
 
 def test_host_ends_phone_created_checkers_room(client):
-    """A host calling end_room for a phone-created room succeeds; only the creator's id can end."""
-    rv = client.post("/api/tv-home/tables", json={"game": "checkers"})
-    data = rv.get_json()
-    code = data["code"]
-    assert data["tv_key"], "table response must carry a tv_key"
+    """A host calling end_room for a phone-created room succeeds; a joined guest cannot."""
+    # Phone-created room (no TV table): Ann is the creator (RED seat).
+    created = client.post("/api/checkers/rooms", json={"mode": "friend", "name": "Ann", "device_id": "dev-a"})
+    assert created.status_code == 200
+    body = created.get_json()
+    code = body["room"]["code"]
+    host_id = body["player_id"]
 
-    # First phone joins: room gets the tv_key.
-    first = client.post("/api/checkers/rooms", json={"code": code, "name": "Ann", "device_id": "dev-a"})
-    host_id = first.get_json()["player_id"]
+    # Bob joins as the guest (BLACK seat).
+    joined = client.post("/api/checkers/rooms", json={"code": code, "name": "Bob", "device_id": "dev-b"})
+    assert joined.status_code == 200
+    guest_id = joined.get_json()["player_id"]
 
-    # Guest Bob cannot end it without the key -> 403.
-    assert client.post(f"/api/checkers/rooms/{code}/end", json={"player_id": "no-such-player"}).status_code == 403
-    # Host (Ann) ends the room with her player_id -> 200.
+    # A joined guest cannot end the room.
+    assert client.post(f"/api/checkers/rooms/{code}/end", json={"player_id": guest_id}).status_code == 403
+    # The host (creator) ends the room successfully.
     assert client.post(f"/api/checkers/rooms/{code}/end", json={"player_id": host_id}).status_code == 200
     assert client.get(f"/api/checkers/rooms/{code}").status_code == 404
 

@@ -882,8 +882,8 @@ def end_room(code: str, *, tv_key: str | None = None, player_id: str | None = No
             except (AttributeError, UnicodeEncodeError):
                 raise PermissionError("Invalid TV key.") from None
         elif player_id is not None:
-            seat = _find_seat(room, player_id)
-            if seat is None or room["seats"].get(seat) is None:
+            red = room["seats"].get(RED)
+            if red is None or red.get("is_ai") or red.get("id") != player_id:
                 raise PermissionError("Only the host can end the game.")
         else:
             raise PermissionError("Only the host can end the game.")
