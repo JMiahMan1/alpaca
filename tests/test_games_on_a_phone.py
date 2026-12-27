@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip("flask", reason="flask required for arcade.app imports")
+
 import arcade.app as arcade_app
 from arcade import family
 
