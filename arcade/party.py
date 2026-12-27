@@ -3180,7 +3180,7 @@ def end_room(code: str, *, player_id: str | None = None, admin: bool = False,
                 if not hmac.compare_digest(tv_key.encode("utf-8"), expected.encode("utf-8")):
                     raise PermissionError("Invalid TV key.")
             except (AttributeError, UnicodeEncodeError):
-                raise PermissionError("Invalid TV key.")
+                raise PermissionError("Invalid TV key.") from None
         elif player_id is not None:
             pid = _clean_text(player_id, 64)
             if not pid or pid != room.get("host_id"):

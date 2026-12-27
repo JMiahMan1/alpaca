@@ -880,7 +880,7 @@ def end_room(code: str, *, tv_key: str | None = None, player_id: str | None = No
                 if not hmac.compare_digest(tv_key.encode("utf-8"), expected.encode("utf-8")):
                     raise PermissionError("Invalid TV key.")
             except (AttributeError, UnicodeEncodeError):
-                raise PermissionError("Invalid TV key.")
+                raise PermissionError("Invalid TV key.") from None
         elif player_id is not None:
             seat = _find_seat(room, player_id)
             if seat is None or room["seats"].get(seat) is None \
