@@ -8875,12 +8875,6 @@ async def generate_videos(request: Request) -> JSONResponse:
                     completion_tokens=0,
                 )
 
-
-async def _leave_picture_server() -> None:
-    """Callback executed after a picture-generation request completes."""
-    pass
-
-
 # --------------------------------------------------------------------------- video models listing
 @app.get("/v1/videos/models")
 async def list_video_models() -> JSONResponse:
