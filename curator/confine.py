@@ -25,6 +25,7 @@ import ctypes
 import os
 import struct
 import sys
+import zlib
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -383,6 +384,15 @@ def _note_program(job_folder: Path) -> str:
     return str(notes)
 
 
+def own_test_port(job_folder: Path) -> str:
+    """The port of this job's browser tests, always the same one for a folder.
+
+    With one port for all, a job tested the page another job was serving there, or cleared the port and
+    ended the other's server. Below the ports that Linux hands out by itself.
+    """
+    return str(20000 + zlib.crc32(str(job_folder).encode()) % 12000)
+
+
 def main() -> int:
     """Entry point: confine then exec bash, or --check to report."""
     args = sys.argv[1:]
@@ -417,6 +427,7 @@ def main() -> int:
         # they interrupted every review at work (Dec 2026). Here for the folders whose tests do not know yet.
         os.environ["OPENCODE_BIN"] = "/nonexistent/opencode"
         os.environ["CURATOR_CONFINE_SHELL"] = "/tmp/curator-confine-of-a-job"
+        os.environ.setdefault("HERMETIC_PORT", own_test_port(job_folder))
         # pgrep and pkill see this job's programs only, see own_programs/pgrep.
         os.environ["CURATOR_JOB_PROGRAMS"] = _note_program(job_folder)
         own = str(Path(__file__).resolve().with_name("own_programs"))
