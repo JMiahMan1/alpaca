@@ -22,10 +22,14 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from ._brief_utils import extract_numbered_points
+from .catalog import Catalog
 from .harness import _tool_signature, _tool_started_ms, message_parts
+from .policy import is_chat_model
+from .roster import create_roster
 from .store import Store, iso_to_epoch
 
 log = logging.getLogger("curator.watching")
@@ -514,8 +518,10 @@ def hints_for_job_page(store: Store, job_id: str) -> list[dict[str, Any]]:
 def may_hint(store: Store, job_id: str, now: float) -> tuple[bool, str]:
     """Whether another hint is allowed, and why not when it is not."""
     said = hints_so_far(store, job_id)
-    if len(said) >= MAX_HINTS:
-        return False, f"already {len(said)} hints for this job"
+    # When no model could be asked, the job was not helped: that does not use up one of its hints.
+    given = [hint for hint in said if hint.get("kind") != "no_model"]
+    if len(given) >= MAX_HINTS:
+        return False, f"already {len(given)} hints for this job"
     last = iso_to_epoch(said[-1].get("at")) if said else None
     if last is not None and now - last < HINT_INTERVAL_S:
         return False, f"the last hint was {int(now - last)} seconds ago"
@@ -543,38 +549,24 @@ def tell_job(harness: Any, session_id: str, worktree: str, verdict: Verdict, *, 
 
 
 # ----------------------------------------------------------- the orchestrator
-def assigned_orchestrator(store: Store) -> dict[str, Any] | None:
-    """The route that watches jobs: another job may provide ``curator.orchestrator``.
+def assigned_orchestrator(store: Store, *, private: bool = False) -> dict[str, Any] | None:
+    """The model that is asked about a stuck job: free, available now, online before local.
 
-    Until then the roster gives the best usable model; a small local model is fine.
+    A private job is asked about at home only.
     """
     try:
-        from . import orchestrator as _orch  # type: ignore[attr-defined]
-        picked = getattr(_orch, "assigned", None)
-        if callable(picked):
-            got = picked(store)
-            if isinstance(got, dict) and got.get("model"):
-                return got
-            if isinstance(got, str) and got:
-                row = store.fetchone(
-                    "SELECT id, native_id FROM routes WHERE id=? AND enabled=1 AND tombstoned=0", (got,)
-                )
-                if row:
-                    return {"route_id": str(row["id"]), "model": str(row["native_id"]), "stand_in": False}
+        cards = create_roster(store, SimpleNamespace(catalog=Catalog(store))).get_all_cards().values()
     except Exception:
-        pass
-    try:
-        from .roster import create_roster
-        roster = create_roster(store, None)
-        card = roster.get_orchestrator_card()
-        if card and card.route_id and card.model_id and card.model_id not in ("none", "not set"):
-            return {"route_id": card.route_id, "model": card.model_id, "stand_in": False}
-        for candidate in roster.get_all_cards().values():
-            if candidate.is_usable() and candidate.route_id and candidate.model_id:
-                return {"route_id": candidate.route_id, "model": candidate.model_id, "stand_in": True}
-    except Exception:
-        log.debug("no orchestrator route available", exc_info=True)
-    return None
+        log.warning("no model could be chosen to look at stuck jobs", exc_info=True)
+        return None
+    able = [card for card in cards
+            if card.free and card.is_available_now() and (card.probe_state or {}).get("text_state") == "ok"
+            and card.native_id and is_chat_model({"native_id": card.native_id})
+            and (card.privacy_class == "local" or not private)]
+    if not able:
+        return None
+    best = max(able, key=lambda card: (card.privacy_class != "local", card.get_rating("review") or 0.0))
+    return {"route_id": best.route_id, "model": best.native_id}
 
 
 def ask_orchestrator(harness: Any, facts: Facts, working: str, earlier: list[dict[str, Any]],
@@ -671,7 +663,7 @@ def watch_job(store: Store, harness: Any, job: dict[str, Any], *, now: float | N
     facts = collect_facts(job, signal, messages, worktree, session_id=session_id)
     earlier = hints_so_far(store, job_id)
     working = _working_summary(str(job.get("brief_path") or ""), messages)
-    orch = assigned_orchestrator(store)
+    orch = None if model else assigned_orchestrator(store, private=str(job.get("privacy") or "private") == "private")
     route_id = str((orch or {}).get("route_id") or "")
     resolved_model = model or str((orch or {}).get("model") or "")
     model = resolved_model
