@@ -962,3 +962,38 @@ def test_group_spent_evidence_keeps_the_real_classification(store):
     assert skips[0]["classification"] == "auth_error"
     assert "auth_error" in skips[0]["detail"]
     assert "quota spent" not in skips[0]["detail"]
+
+
+def test_rotate_after_throttle_skips_siblings_on_account_wide_exhaustion():
+    from curator.router import PlanEntry, is_account_wide_exhaustion, rotate_after_throttle
+
+    def entry(native, group):
+        r = route_row(native)
+        r["concurrency_group"] = group
+        return PlanEntry(route=r, provider=native.split("/")[0])
+
+    cf_a = entry("cloudflare-workers-ai/@cf/a", "account:cloudflare")
+    cf_b = entry("cloudflare-workers-ai/@cf/b", "account:cloudflare")
+    nv_c = entry("nvidia/c", "account:nvidia")
+
+    cf_msg = "AiError: you have used up your daily free allocation of 10,000 neurons"
+    assert is_account_wide_exhaustion(cf_msg)
+    kept, skipped = rotate_after_throttle([cf_b, nv_c], cf_a, "quota_exhausted", detail=cf_msg)
+    assert [e.native_id for e in kept] == ["nvidia/c"]
+    assert [e.native_id for e in skipped] == ["cloudflare-workers-ai/@cf/b"]
+    assert skipped[0].status == "skipped_account_wide"
+
+    or_a = entry("openrouter/a:free", "account:openrouter-free-daily")
+    or_b = entry("openrouter/b:free", "account:openrouter-free-daily")
+    or_msg = 'Error: 429: {"message":"Rate limit exceeded: free-models-per-day-high-balance."}'
+    assert is_account_wide_exhaustion(or_msg)
+    kept2, skipped2 = rotate_after_throttle([or_b, nv_c], or_a, "credit_error", detail=or_msg)
+    assert [e.native_id for e in kept2] == ["nvidia/c"]
+    assert [e.native_id for e in skipped2] == ["openrouter/b:free"]
+
+    # Generic per-model 429 still keeps sibling routes in the same provider.
+    assert not is_account_wide_exhaustion("Error: 429 Too Many Requests")
+    kept3, skipped3 = rotate_after_throttle([cf_b, nv_c], cf_a, "quota_exhausted", detail="per-model limit")
+    assert [e.native_id for e in kept3] == ["cloudflare-workers-ai/@cf/b", "nvidia/c"]
+    assert skipped3 == []
+

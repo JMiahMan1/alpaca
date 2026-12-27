@@ -3619,17 +3619,30 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
 
     def _rest_the_route(self, route: dict[str, Any], state: str, detail: str) -> None:
         """Let no job ask this route again before its provider said."""
+        from .router import is_account_wide_exhaustion
+
         route_id = str(route.get("id") or "")
         if state not in ROUTE_COOLDOWN_STATES or not self.store.fetchone("SELECT 1 FROM routes WHERE id=?", (route_id,)):
             return
-        try:
-            record_route_failure(
-                self.store, route_id, str(route.get("model_id") or ""),
-                str(route.get("provider_id") or route.get("provider") or ""), route.get("account_id"),
-                state, time.time(), detail=detail,
-            )
-        except sqlite3.Error:
-            log.warning("could not note that %s rests", route_id, exc_info=True)
+        now = time.time()
+        to_rest = [route]
+        if state in {"quota_exhausted", "credit_error"} and is_account_wide_exhaustion(detail):
+            group = str(route.get("concurrency_group") or "")
+            if group:
+                for sibling in self.catalog.routes():
+                    sid = str(sibling.get("id") or "")
+                    if sid and sid != route_id and str(sibling.get("concurrency_group") or "") == group:
+                        to_rest.append(dict(sibling))
+        for item in to_rest:
+            rid = str(item.get("id") or "")
+            try:
+                record_route_failure(
+                    self.store, rid, str(item.get("model_id") or ""),
+                    str(item.get("provider_id") or item.get("provider") or ""), item.get("account_id"),
+                    state, now, detail=detail,
+                )
+            except sqlite3.Error:
+                log.warning("could not note that %s rests", rid, exc_info=True)
 
     def _review_size(self, session_id: str, cwd: str) -> int | None:
         size = getattr(self.harness, "session_tokens", None)
@@ -4401,6 +4414,21 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                             verdict = again
                     self.lessons.record_broken(job_id, verdict.get("lessons_broken"))
                     verdict["seconds"] = round(time.monotonic() - review_started, 1)
+                    if (
+                        verdict["verdict"] == "needs_fixes"
+                        and not (verdict.get("issues") or [])
+                        and not (verdict.get("lessons_broken") or [])
+                    ):
+                        # A reviewer that says needs_fixes without naming a single issue or broken
+                        # lesson (for example refusing an excerpt) gives the author nothing to repair.
+                        self._emit_ai_review_fallback(
+                            job_id,
+                            reviewer_model,
+                            "empty_findings",
+                            str(verdict.get("summary") or "reviewer returned needs_fixes with no issues"),
+                        )
+                        tried.append({"model": reviewer_model, "error": "empty_findings"})
+                        continue
                     if (verdict["verdict"] in {"needs_fixes", "rejected"} and objection is None
                             and not approval_counts(self, job, candidate)):
                         # A weak reviewer's "looks fine" decides nothing, so neither does its complaint alone: the five
