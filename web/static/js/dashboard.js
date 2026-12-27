@@ -15061,7 +15061,8 @@ async function generateVideo() {
         const item = (data.data || [])[0] || {};
         let src = item.url || '';
         if (item.b64_json) {
-            src = `data:${outputFormat === 'gif' ? 'image/gif' : 'video/mp4'};base64,${item.b64_json}`;
+            const mime = (item.mime || (outputFormat === 'gif' ? 'image/gif' : 'video/mp4'));
+            src = `data:${mime};base64,${item.b64_json}`;
         }
         if (!src) throw new Error('The server returned no video data.');
 
