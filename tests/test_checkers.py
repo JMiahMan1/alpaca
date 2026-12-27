@@ -598,6 +598,45 @@ def test_http_leave_returns_404_when_the_room_is_dropped(client):
     assert r.status_code == 404
 
 
+def test_tv_key_ends_checkers_room(client):
+    """A TV holding the room's TV key can end it; wrong or missing key gets 403."""
+    rv = client.post("/api/tv-home/tables", json={"game": "checkers"})
+    assert rv.status_code == 200
+    data = rv.get_json()
+    code = data["code"]
+    tv_key = data["tv_key"]
+
+    # First phone joins: room gets the tv_key.
+    client.post("/api/checkers/rooms", json={"code": code, "name": "Ann", "device_id": "dev-a"})
+
+    # Wrong key: 403.
+    assert client.post(f"/api/checkers/rooms/{code}/end", json={"tv_key": "wrong"}).status_code == 403
+    # No key: 403.
+    assert client.post(f"/api/checkers/rooms/{code}/end", json={}).status_code == 403
+    # Right key: 200, room is gone.
+    assert client.post(f"/api/checkers/rooms/{code}/end", json={"tv_key": tv_key}).status_code == 200
+    assert client.get(f"/api/checkers/rooms/{code}").status_code == 404
+
+
+def test_guest_phone_cannot_end_checkers_room_with_tv_key(client):
+    """A guest phone that knows the room code but not the TV key cannot end it."""
+    r = client.post("/api/checkers/rooms", json={"mode": "friend", "name": "Ann", "device_id": "dev-a"})
+    code = r.get_json()["room"]["code"]
+    client.post("/api/checkers/rooms", json={"code": code, "name": "Bob", "device_id": "dev-b"})
+    assert client.post(f"/api/checkers/rooms/{code}/end", json={"tv_key": "anything"}).status_code == 403
+
+
+def test_tv_key_is_not_in_checkers_public_answer(client):
+    """The TV key is never listed in any public room answer."""
+    rv = client.post("/api/tv-home/tables", json={"game": "checkers"})
+    data = rv.get_json()
+    code = data["code"]
+    _tv_key = data["tv_key"]  # fetched but not asserted on: confirms it exists in the table response
+    client.post("/api/checkers/rooms", json={"code": code, "name": "Ann", "device_id": "dev-a"})
+    out = client.get(f"/api/checkers/rooms/{code}").get_json()
+    assert "tv_key" not in str(out)
+
+
 def test_a_snapshot_never_carries_a_device_marker():
     out = checkers.create_room(mode="friend", name="Ann", device_id="dev-secret-marker")
     snap = checkers.get_room(out["room"]["code"], out["player_id"])

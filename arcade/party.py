@@ -35,6 +35,7 @@ import base64
 import collections
 import contextlib
 import hashlib
+import hmac
 import importlib
 import json
 import logging
@@ -3004,8 +3005,8 @@ def create_or_join_room(
         _prune_expired_unlocked(now)
         room = _rooms.get(clean_code) if clean_code else None
         if room is None:
-            waiting_on_tv = bool(clean_code) and presence.take_table(clean_code, "family-good-word")
-            if not create_if_missing and clean_code and not waiting_on_tv:
+            tv_key = presence.take_table(clean_code, "family-good-word")
+            if not create_if_missing and clean_code and tv_key is None:
                 raise LookupError(f"Room '{clean_code}' not found.")
             if clean_code and clean_code in presence.codes_in_use():
                 # Another game's room (a Jubilee code typed into Parable Party):
@@ -3027,6 +3028,7 @@ def create_or_join_room(
                 "reveal": None,
                 "match_id": f"{room_code}-{int(now)}",
                 "voice": _clean_text(voice, 64) or DEFAULT_ANNOUNCER_VOICE,
+                "tv_key": tv_key,
                 "created_at": now,
                 "updated_at": now,
             }
@@ -3157,17 +3159,29 @@ def leave_room(code: str, *, player_id: str) -> dict[str, Any]:
         return {"closed": False, "room": serialize_room(room)}
 
 
-def end_room(code: str, *, player_id: str | None = None, admin: bool = False) -> None:
-    """Close a room for everyone: its host, or an arcade admin."""
+def end_room(code: str, *, player_id: str | None = None, admin: bool = False,
+             tv_key: str | None = None) -> None:
+    """Close a room for everyone: its host, an arcade admin, or a TV holding the room's TV key.
+
+    The TV key is compared in constant time and is never returned in any public answer.
+    """
     clean_code = _clean_code(code)
     with _lock:
         room = _rooms.get(clean_code)
         if room is None:
             raise LookupError(f"Room '{clean_code}' not found.")
-        if not admin:
+        if admin:
+            pass
+        elif tv_key is not None:
+            expected = room.get("tv_key")
+            if not expected or not hmac.compare_digest(tv_key, expected):
+                raise PermissionError("Invalid TV key.")
+        elif player_id is not None:
             pid = _clean_text(player_id, 64)
             if not pid or pid != room.get("host_id"):
                 raise PermissionError("Only the host or an admin can end the game.")
+        else:
+            raise PermissionError("Only the host or an admin can end the game.")
         _release_screen_async(_rooms.pop(clean_code, None))
 
 

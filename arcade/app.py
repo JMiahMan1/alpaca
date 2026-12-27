@@ -1844,6 +1844,20 @@ def api_checkers_leave(code):
     return jsonify({"success": True, "room": _checkers_room(room)})
 
 
+@app.route("/api/checkers/rooms/<code>/end", methods=["POST"])
+def api_checkers_room_end(code):
+    """End a Checkers room for everyone: the host, an admin, or a TV holding the TV key."""
+    body = request.get_json(silent=True) or {}
+    try:
+        checkers.end_room(code, tv_key=body.get("tv_key"), player_id=body.get("player_id"),
+                          admin=_admin_ok())
+    except KeyError:
+        return jsonify({"success": False, "error": "room not found"}), 404
+    except PermissionError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 403
+    return jsonify({"success": True, "ended": checkers._clean_code(code)})
+
+
 # --- Jubilee!: the Bible-story property game ---
 #
 # Server-authoritative so every phone and the TV stage agree on the board.
@@ -1970,6 +1984,20 @@ def api_jubilee_jail_card(code):
 def api_jubilee_end_turn(code):
     body = request.get_json(silent=True) or {}
     return _jubilee_call(lambda: jubilee.end_turn(code, body.get("player_id")))
+
+
+@app.route("/api/jubilee/rooms/<code>/end", methods=["POST"])
+def api_jubilee_room_end(code):
+    """End a Jubilee! room for everyone: the host, an admin, or a TV holding the TV key."""
+    body = request.get_json(silent=True) or {}
+    try:
+        jubilee.end_room(code, tv_key=body.get("tv_key"), player_id=body.get("player_id"),
+                         admin=_admin_ok())
+    except KeyError:
+        return jsonify({"success": False, "error": "room not found"}), 404
+    except PermissionError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 403
+    return jsonify({"success": True, "ended": jubilee._clean_code(code)})
 
 @app.route("/api/jubilee/rooms/<code>/buy", methods=["POST"])
 def api_jubilee_buy(code):
@@ -2305,8 +2333,8 @@ def api_tv_home_open_table():
     tv = _tv_game(str((request.get_json(silent=True) or {}).get("game") or ""))
     if not _tv_rate_ok("table", 30):
         return jsonify({"error": "Too many tries. Wait a minute."}), 429
-    code = party.presence.open_table(tv.slug, party.ROOM_WORDS)
-    return jsonify({"code": code, "game": tv.key, "join_url": tv.join_url(_public_base_url(), code),
+    code, tv_key = party.presence.open_table(tv.slug, party.ROOM_WORDS)
+    return jsonify({"code": code, "tv_key": tv_key, "game": tv.key, "join_url": tv.join_url(_public_base_url(), code),
                     "qr": f"/api/{tv.key}/rooms/{code}/join.svg", "qr_png": f"/api/{tv.key}/rooms/{code}/join.png"})
 
 
@@ -2558,10 +2586,12 @@ def api_party_room_leave(code: str):
 
 @app.route("/api/party/rooms/<code>/end", methods=["POST"])
 def api_party_room_end(code: str):
-    """End a room for everyone: the host (``player_id``) or an admin (``X-Arcade-Token``)."""
+    """End a room for everyone: the host (``player_id``), an admin (``X-Arcade-Token``),
+    or a TV holding the room's TV key (``tv_key``)."""
     body = request.get_json(silent=True) or {}
     try:
-        party.end_room(code, player_id=body.get("player_id"), admin=_admin_ok())
+        party.end_room(code, player_id=body.get("player_id"), admin=_admin_ok(),
+                       tv_key=body.get("tv_key"))
     except LookupError as exc:
         return jsonify({"success": False, "error": str(exc)}), 404
     except PermissionError as exc:

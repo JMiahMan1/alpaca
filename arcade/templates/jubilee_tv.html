@@ -390,6 +390,16 @@
   html.lowfx .tvHd, html.lowfx .tvDr { box-shadow: 0 .08rem 0 #1b0f3b; }
   html.lowfx .tvRx { animation-duration: 2.4s; }
   @media (prefers-reduced-motion: reduce) { #tv-jubilee .rays { animation: none; } .tvRx { display: none; } }
+  /* End-game menu: opened with Back during a game. */
+  #tv-end-menu { position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: flex; align-items: center; justify-content: center;
+    background: rgba(8,4,24,.7); z-index: 40; }
+  .tv-end-card { max-width: 11rem; padding: .5rem .8rem; border-radius: .4rem; text-align: center; background: #160b33; border: .07rem solid #ffc83d; }
+  .tv-end-card h2 { font-size: .85rem; margin: 0 0 .35rem; line-height: 1.12; overflow-wrap: break-word; word-wrap: break-word; color: #ffc83d; }
+  .tv-end-list { display: flex; flex-direction: column; align-items: center; }
+  .tv-end-opt { width: 100%; padding: .25rem .5rem; margin: .1rem 0; border-radius: .28rem; background: rgba(255,255,255,.07); border: .06rem solid rgba(255,255,255,.12);
+    color: #fff; font-size: .5rem; font-weight: bold; cursor: pointer; }
+  .tv-end-opt.selected { border-color: #ffd24a; background: rgba(255,200,61,.16); }
+  .tv-end-opt:hover { border-color: #ffd84a; background: rgba(255,200,61,.1); }
 </style>
 </head>
 <body>
@@ -1917,8 +1927,78 @@
   var pollTimer = null;
   function schedule(ms) { if (pollTimer) clearTimeout(pollTimer); pollTimer = setTimeout(poll, ms); }
   function reconnecting(on) { var el = $("tv-reconnect"); if (el) el.className = on ? "on" : ""; }
+
+  /* ---------- end-game menu ---------- */
+  var jbTvKey = "", jbMenuOpen = false, jbMenuSel = 0, jbMenuConfirm = false;
+  (function readJbTvKey() {
+    var m = /[?&]tv_key=([^&]*)/.exec(location.search);
+    jbTvKey = m ? decodeURIComponent(m[1]) : "";
+  })();
+  var jbMenuOpts = [
+    { label: "Keep playing", act: "keep" },
+    { label: "Back to the games", act: "leave" },
+    { label: "End the game", act: "end" }
+  ];
+  function jbMenuCount() { return jbTvKey ? 3 : 2; }
+  function jbMenuRender() {
+    var list = $("tv-end-menu").querySelector(".tv-end-list"), html = "", i, n = jbMenuCount();
+    for (i = 0; i < n; i++) html += '<div class="tv-end-opt' + (i === jbMenuSel ? " selected" : "") + '" data-act="' + jbMenuOpts[i].act + '">' + jbMenuOpts[i].label + '</div>';
+    list.innerHTML = html;
+    $("tv-end-menu").hidden = !jbMenuOpen;
+    $("tv-end-confirm").hidden = !jbMenuConfirm || !jbMenuOpen;
+  }
+  function jbMenuOpenClose(open) {
+    jbMenuOpen = open; jbMenuSel = 0; jbMenuConfirm = false;
+    if (open) { TV.wake && TV.wake(); }
+    jbMenuRender();
+  }
+  function jbMenuKey(key) {
+    if (!jbMenuOpen) return false;
+    if (jbMenuConfirm) {
+      if (key === "back") { jbMenuConfirm = false; jbMenuRender(); return true; }
+      if (key === "ok") {
+        if (jbMenuSel === 1) {
+          xhr("POST", "/api/jubilee/rooms/" + encodeURIComponent(PINNED) + "/end", { tv_key: jbTvKey }, function (d, status) {
+            jbMenuOpenClose(false);
+            if (d && d.success) TV.leave && TV.leave();
+          });
+        } else { jbMenuConfirm = false; }
+        jbMenuRender();
+        return true;
+      }
+      if (key === "left" || key === "right") { jbMenuSel = 1 - jbMenuSel; jbMenuRender(); return true; }
+      return true;
+    }
+    if (key === "back") { jbMenuOpenClose(false); return true; }
+    if (key === "ok") {
+      var act = jbMenuOpts[jbMenuSel].act;
+      if (act === "keep") { jbMenuOpenClose(false); return true; }
+      if (act === "leave") { jbMenuOpenClose(false); TV.leave && TV.leave(); return true; }
+      if (act === "end") { jbMenuConfirm = true; jbMenuSel = 0; jbMenuRender(); return true; }
+    }
+    if (key === "up" || key === "down") { jbMenuSel = (jbMenuSel + 1) % jbMenuCount(); jbMenuRender(); return true; }
+    return true;
+  }
+
+  TV.onKey(function (key) {
+    if (jbMenuKey(key)) return true;
+    if (key === "back") { jbMenuOpenClose(true); return true; }
+  });
+
   poll();
 })();
 </script>
+<div id="tv-end-menu" hidden>
+  <div class="tv-end-card">
+    <h2 class="tv-end-title">End the game?</h2>
+    <div class="tv-end-list"></div>
+  </div>
+  <div id="tv-end-confirm" hidden>
+    <div class="tv-end-card">
+      <h2 class="tv-end-title">End the game for everybody?</h2>
+      <div class="tv-end-list"></div>
+    </div>
+  </div>
+</div>
 </body>
 </html>

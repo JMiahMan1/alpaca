@@ -571,6 +571,46 @@ def test_a_bid_buys_everyone_more_time(monkeypatch):
     assert snap["auction"] is None and snap["board"][1]["owner"] == 0
 
 
+def test_tv_key_ends_jubilee_room(client):
+    """A TV holding the room's TV key can end it; wrong or missing key gets 403."""
+    rv = client.post("/api/tv-home/tables", json={"game": "jubilee"})
+    assert rv.status_code == 200
+    data = rv.get_json()
+    code = data["code"]
+    tv_key = data["tv_key"]
+
+    # First phone joins: room gets the tv_key.
+    client.post("/api/jubilee/rooms", json={"code": code, "name": "Host", "token": "dove", "device_id": "a"})
+
+    # Wrong key: 403.
+    assert client.post(f"/api/jubilee/rooms/{code}/end", json={"tv_key": "wrong"}).status_code == 403
+    # No key: 403.
+    assert client.post(f"/api/jubilee/rooms/{code}/end", json={}).status_code == 403
+    # Right key: 200, room is gone.
+    assert client.post(f"/api/jubilee/rooms/{code}/end", json={"tv_key": tv_key}).status_code == 200
+    assert client.get(f"/api/jubilee/rooms/{code}").status_code == 404
+
+
+def test_guest_phone_cannot_end_jubilee_room_with_tv_key(client):
+    """A guest phone that knows the room code but not the TV key cannot end it."""
+    r = client.post("/api/jubilee/rooms", json={"name": "Host", "token": "dove", "device_id": "a"})
+    code = r.get_json()["room"]["code"]
+    client.post("/api/jubilee/rooms", json={"code": code, "name": "Guest", "token": "ark", "device_id": "b"})
+    # No tv_key on a phone-created room: TV-key auth fails.
+    assert client.post(f"/api/jubilee/rooms/{code}/end", json={"tv_key": "anything"}).status_code == 403
+
+
+def test_tv_key_is_not_in_jubilee_public_answer(client):
+    """The TV key is never listed in any public room answer."""
+    rv = client.post("/api/tv-home/tables", json={"game": "jubilee"})
+    data = rv.get_json()
+    code = data["code"]
+    _tv_key = data["tv_key"]  # fetched but not asserted on: confirms it exists in the table response
+    client.post("/api/jubilee/rooms", json={"code": code, "name": "Host", "token": "dove", "device_id": "a"})
+    out = client.get(f"/api/jubilee/rooms/{code}").get_json()
+    assert "tv_key" not in str(out)
+
+
 def test_every_action_the_phone_sends_has_a_route():
     """The phone posted trades to /trade_propose while the server listened on
     /trade/propose: every trade from a phone failed, and nobody saw offers."""

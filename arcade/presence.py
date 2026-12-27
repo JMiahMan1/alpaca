@@ -279,16 +279,21 @@ _table_lock = threading.Lock()
 _tables: dict[str, dict[str, Any]] = {}
 
 
-def open_table(game: str, words: Iterable[str]) -> str:
+def open_table(game: str, words: Iterable[str]) -> tuple[str, str]:
     """A room code for ``game`` that a TV shows before anybody is in the room.
 
     There is no room yet: the first phone that joins with the code opens it and is its host
     (:func:`take_table`), so a TV nobody plays on never leaves an empty room behind.
+
+    Returns ``(code, tv_key)``: the room code shown on screen, and a random TV key that only
+    the TV that opened the table (or a "Show on a TV" link) receives. The TV key authorises
+    ending the game from the TV.
     """
     code = pick_code(words, "ABCDEFGHJKLMNPQRSTUVWXYZ23456789", "TV")
+    tv_key = secrets.token_hex(16)
     with _table_lock:
-        _tables[code] = {"game": game, "seen_at": time.time()}
-    return code
+        _tables[code] = {"game": game, "seen_at": time.time(), "tv_key": tv_key}
+    return code, tv_key
 
 
 def table_game(code: str, *, seen: bool = False) -> str | None:
@@ -303,12 +308,14 @@ def table_game(code: str, *, seen: bool = False) -> str | None:
         return table["game"] if table else None
 
 
-def take_table(code: str, game: str) -> bool:
-    """The first phone sits down: True once, and only for the game the table was opened for."""
+def take_table(code: str, game: str) -> str | None:
+    """The first phone sits down: returns the table's TV key once, and only for the game the
+    table was opened for. Returns None when there is no such table."""
     if table_game(code) != game:
-        return False
+        return None
     with _table_lock:
-        return _tables.pop(str(code).upper(), None) is not None
+        entry = _tables.pop(str(code).upper(), None)
+        return entry.get("tv_key") if entry else None
 
 
 register_rooms(lambda: tuple(_tables))
