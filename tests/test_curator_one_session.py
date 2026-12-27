@@ -137,7 +137,7 @@ def test_a_follow_up_job_goes_on_in_the_session_of_the_job_before_it(run, harnes
 
 
 def test_models_that_hold_the_whole_session_go_first(run, worktree):  # noqa: F811
-    client = SizedHarness(worktree, 200_000)
+    client = SizedHarness(worktree, 140_000)
     ran = run(client, [failing(client, worktree, "ses_long", "429 Too Many Requests")],
               route_row(BIG, context_tokens=1_000_000), route_row(SMALL, context_tokens=128_000),
               route_row(BIG2, context_tokens=1_000_000))
@@ -146,8 +146,27 @@ def test_models_that_hold_the_whole_session_go_first(run, worktree):  # noqa: F8
     assert client.compactions == []
 
 
+def test_a_very_long_history_goes_to_the_next_model_as_a_compacted_copy(run, worktree):  # noqa: F811
+    """Its size must not leave a job with only the few models that hold it: those were the slow ones."""
+    client = SizedHarness(worktree, 340_000)
+    ran = run(client, [failing(client, worktree, "ses_long", "429 Too Many Requests")],
+              route_row(BIG, context_tokens=1_000_000), route_row(SMALL, context_tokens=128_000),
+              route_row(BIG2, context_tokens=1_000_000))
+    assert [call["entry"].native_id for call in ran.calls] == [BIG, SMALL]
+    assert ran.calls[-1]["state"].continue_session_id == "ses_copy"
+    assert [session for session, _model in client.compactions] == ["ses_long"]
+
+
+@pytest.mark.parametrize(("copy", "expected"), [("ses_copy", "ses_copy"), ("", "ses_long")])
+def test_a_large_model_gets_the_copy_too_or_the_full_session_when_that_fails(run, worktree, copy, expected):  # noqa: F811
+    client = SizedHarness(worktree, 340_000, copy=copy)
+    ran = run(client, [failing(client, worktree, "ses_long", "429 Too Many Requests")],
+              route_row(BIG, context_tokens=1_000_000), route_row(BIG2, context_tokens=1_000_000))
+    assert ran.calls[1]["state"].continue_session_id == expected
+
+
 def test_a_small_model_works_in_a_compacted_copy_and_can_read_the_full_session(run, worktree):  # noqa: F811
-    client = SizedHarness(worktree, 200_000)
+    client = SizedHarness(worktree, 140_000)
 
     def before(job_id: str) -> None:
         client.add_session("ses_long", worktree)
@@ -158,7 +177,7 @@ def test_a_small_model_works_in_a_compacted_copy_and_can_read_the_full_session(r
     # The larger model took over; now only the small one is left.
     assert ran.calls[-1]["entry"].native_id == BIG2
 
-    client2 = SizedHarness(worktree, 200_000)
+    client2 = SizedHarness(worktree, 140_000)
     entry = SimpleNamespace(route_id="route_small", native_id=SMALL, route={"context_tokens": 128_000})
     helper = SimpleNamespace(route_id="route_big", native_id=BIG, route={"context_tokens": 1_000_000},
                              is_cooling=lambda now: False)
