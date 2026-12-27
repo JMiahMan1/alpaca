@@ -1844,6 +1844,19 @@ def api_checkers_leave(code):
     return jsonify({"success": True, "room": _checkers_room(room)})
 
 
+@app.route("/api/checkers/rooms/<code>/join.svg", methods=["GET"])
+def api_checkers_join_qr(code):
+    """QR code pointing at the checkers room join page."""
+    try:
+        import segno
+    except ImportError:
+        return Response(status=404)
+    url = f"{_public_base_url()}/play/family-checkers#room={checkers._clean_code(code)}"
+    buf = io.BytesIO()
+    segno.make(url, error="m").save(buf, kind="svg", scale=10, border=2, dark="#120a26", light="#ffffff", xmldecl=False)
+    return Response(buf.getvalue(), mimetype="image/svg+xml", headers={"Cache-Control": "no-store"})
+
+
 # Rate limiting for wrong TV key attempts: track per-room, 10 per minute max.
 _tv_key_fails: dict[str, list[float]] = {}
 _tv_key_lock = threading.Lock()
@@ -2040,6 +2053,19 @@ def api_jubilee_room_end(code):
             _tv_key_record_fail(tv_key)
         return jsonify({"success": False, "error": str(exc)}), 403
     return jsonify({"success": True, "ended": jubilee._clean_code(code)})
+
+
+@app.route("/api/jubilee/rooms/<code>/join.svg", methods=["GET"])
+def api_jubilee_join_qr(code):
+    """QR code pointing at the jubilee room join page."""
+    try:
+        import segno
+    except ImportError:
+        return Response(status=404)
+    url = f"{_public_base_url()}/play/family-jubilee#room={jubilee._clean_code(code)}"
+    buf = io.BytesIO()
+    segno.make(url, error="m").save(buf, kind="svg", scale=10, border=2, dark="#120a26", light="#ffffff", xmldecl=False)
+    return Response(buf.getvalue(), mimetype="image/svg+xml", headers={"Cache-Control": "no-store"})
 
 @app.route("/api/jubilee/rooms/<code>/buy", methods=["POST"])
 def api_jubilee_buy(code):
