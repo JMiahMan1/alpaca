@@ -1347,7 +1347,7 @@ def test_a_looping_worker_is_told_what_it_repeats_in_its_own_session(store, work
     assert "Do not run it again" in second["prompt"]
 
 
-def test_a_worker_still_looping_after_two_warnings_falls_through(store, worktree, tmp_path, monkeypatch):
+def test_a_worker_doing_the_same_thing_after_a_warning_gives_way_to_the_next_model(store, worktree, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     clock = Clock()
     harness = LoopingHarness(worktree, clock)
@@ -1359,9 +1359,45 @@ def test_a_worker_still_looping_after_two_warnings_falls_through(store, worktree
 
     assert result["status"] == "failed"
     types = event_types(store, job_id)
-    assert types.count("LOOP_DETECTED") == 3
-    assert types.count("LOOP_STEERED") == 2
+    assert types.count("LOOP_DETECTED") == 2
+    assert types.count("LOOP_STEERED") == 1
     assert result["fallthroughs"][0]["classification"] == "looping"
+    classes = [row["error_class"] for row in store.fetchall("SELECT error_class FROM attempts WHERE job_id=?", (job_id,))]
+    assert classes and set(classes) == {"looping"}
+
+
+def test_a_second_warning_is_only_for_another_repeated_step(store, worktree, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+
+    class NewLoopEachTime(LoopingHarness):
+        def recent_messages(self, session_id: str, *, cwd: str, limit: int = 40) -> list[dict[str, Any]]:
+            command = f"npm run build:{len(self.interrupted)}"
+            start = self.clock() - 30
+            return [{"parts": [bash_part(command, "failed", start + i)]} for i in range(4)]
+
+    harness = NewLoopEachTime(worktree, clock)
+    supervisor = make_supervisor(store, harness, scripted_launcher([looping_worker(harness, worktree)] * 3), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    supervisor.run(job_id, selection(local_route_row(MODEL)))
+    assert event_types(store, job_id).count("LOOP_STEERED") == 2
+
+
+def test_finished_work_is_not_sent_back_because_a_log_speaks_of_compression(
+    store, worktree, harness, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    supervisor = make_supervisor(store, harness, lambda *a, **k: FakeHandle(exit_after=1), Clock())
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    job = {**(supervisor.job(job_id) or {}), "base_sha": GitRepo(worktree, subprocess_runner).head()}
+    talk = "tests/test_images.py: checks that compression failed is reported"
+    # Nothing committed yet: the same words still count.
+    _, reasons = supervisor.verify_completion(job, None, talk)
+    assert any("context limit" in reason for reason in reasons)
+    sha = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+    report = WorkerReport.load(write_worker_report(job_dir(tmp_path, job_id), commit_sha=sha))
+    _, reasons = supervisor.verify_completion(job, report, talk)
+    assert not any("context limit" in reason for reason in reasons)
 
 
 # ------------------------------------------------------------ no-progress nudge

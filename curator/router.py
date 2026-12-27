@@ -173,6 +173,7 @@ class PlanEntry:
     status: str = "pending"  # pending | leased | skipped_capacity | done | fallthrough | stopped
     attempt_numbers: int = 0
     loop_steers: int = 0
+    looping_call: str = ""  #: what it was last warned about
     nudges: int = 0
     # Route health tracking for cooldown and failure classification.
     cooldown_until: float = 0.0

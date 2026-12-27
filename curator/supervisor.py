@@ -164,7 +164,7 @@ SLOW_MEMORY_S = 3600
 #: and that finishes fewer than half of what it starts, is tried last.
 UNFINISHED_STREAK = 3
 #: How often a running attempt's tool calls are checked for a loop.
-LOOP_CHECK_S = 120
+LOOP_CHECK_S = 60
 #: How many times one route is told it is looping before the job moves on.
 MAX_LOOP_STEERS = 2
 
@@ -1457,6 +1457,8 @@ class AttemptState:
     continue_session_id: str = ""
     #: Set when the watch loop stops the attempt for repeating itself.
     loop_note: str = ""
+    #: The attempt was ended by the time cap, not by the model or its provider.
+    hit_runtime_cap: bool = False
     #: Set when the watch loop stops the attempt for making no progress.
     nudge_note: str = ""
     #: Set when the watch loop terminates the attempt for no progress (no file change and no commit).
@@ -3456,6 +3458,10 @@ class Supervisor:
             error_class = outcome.terminal.error_class or ("ok" if outcome.terminal.ok else "unknown")
             if stall_exhausted and state.slow_route:
                 error_class = "slow_first_word"
+            elif restart and state.loop_note:
+                error_class = "looping"
+            elif state.hit_runtime_cap:
+                error_class = "runtime_cap"
             self._close_attempt(job, state, exit_code, error_class)
             if restart and state.nudge_note:
                 entry.nudges += 1
@@ -3466,7 +3472,11 @@ class Supervisor:
                 watchdog.reset()
                 continue
             if restart and state.loop_note:
-                if entry.loop_steers < MAX_LOOP_STEERS:
+                looping_call = state.loop_note.rsplit(" (run ", 1)[0]
+                # Told once and doing the very same thing again: another warning only costs
+                # more time (Dec 2026: 56 loops, nine hours), the next model goes on.
+                if entry.loop_steers < MAX_LOOP_STEERS and looping_call != entry.looping_call:
+                    entry.looping_call = looping_call
                     # Tell the same session what it keeps doing, and go on there.
                     entry.loop_steers += 1
                     self.emit(job["id"], "LOOP_STEERED",
@@ -3480,7 +3490,7 @@ class Supervisor:
                     terminal=TerminalResult(
                         ok=False,
                         error_class="looping",
-                        detail=f"still looping after {MAX_LOOP_STEERS} warnings: {state.loop_note}",
+                        detail=f"still looping after {entry.loop_steers} warnings: {state.loop_note}",
                         evidence={"session_id": state.session_id},
                     ),
                 )
@@ -3716,6 +3726,7 @@ class Supervisor:
                     last_progress_at=last_progress,
                     now=now,
                 )
+                state.hit_runtime_cap = True
                 if not self._halt_attempt(job, state, handle):
                     raise WriterSurvived(job_id)
                 return False, True
@@ -4484,7 +4495,11 @@ class Supervisor:
         # A log tail that stopped on a context limit or a failed compaction.
         # Matched precisely: a healthy log that merely mentions compressing
         # something is not evidence of a context failure.
-        if CONTEXT_LIMIT_RE.search(log_tail or ""):
+        # Dec 2026: 35 finished jobs were sent back because a tool or a changed
+        # file merely spoke of compression. A worker that committed and reported
+        # its end was not stopped by its context.
+        ended_well = bool(commits) and report is not None and report.ended_because == "complete"
+        if not ended_well and CONTEXT_LIMIT_RE.search(log_tail or ""):
             reasons.append("worker stopped on a context limit or compression")
 
         # Run project-defined checks from .curator/checks.json at BASE commit
