@@ -273,7 +273,26 @@ def _free_hermetic_port() -> str:
         return str(sock.getsockname()[1])
 
 
-def _sanitized_check_env() -> dict[str, str]:
+def _worktree_venv_site_packages(root: Path, cwd: Path) -> list[str]:
+    """Return existing ``.venv`` site-packages folders inside the job worktree.
+
+    Jobs install missing test dependencies (e.g. Flask for Alpaca web/arcade tests)
+    into ``.venv`` inside their own worktree as instructed. Appending those
+    site-packages folders to ``PYTHONPATH`` lets the container's own trusted
+    ``python3`` import them without executing job-writable binaries from ``.venv/bin``.
+    """
+    found: list[str] = []
+    for base in dict.fromkeys((cwd, root)):
+        venv = base / ".venv"
+        if not (venv / "pyvenv.cfg").is_file():
+            continue
+        for sp in sorted(venv.glob("lib/python*/site-packages")):
+            if sp.is_dir():
+                found.append(str(sp))
+    return found
+
+
+def _sanitized_check_env(worktree_root: Path | None = None, check_cwd: Path | None = None) -> dict[str, str]:
     """Build env for a check: only the names the tools need, plus a real free port.
 
     Live addresses and settings (e.g. gateway URLs) are not passed. Secret names
@@ -289,6 +308,11 @@ def _sanitized_check_env() -> dict[str, str]:
         upper = key.upper()
         if upper == "CURATOR_TOKEN" or upper.endswith(("_TOKEN", "_KEY", "_SECRET", "_PASSWORD")):
             env.pop(key, None)
+    if worktree_root is not None:
+        venv_paths = _worktree_venv_site_packages(worktree_root, check_cwd or worktree_root)
+        if venv_paths:
+            existing = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+            env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys([*existing, *venv_paths]))
     env["HERMETIC_PORT"] = _free_hermetic_port()
     # A check may run a job's copy of Curator's tests. With only HOME they put their own shell in the
     # place of the one that confines every job (Dec 2026), and it went with the job's folder.
@@ -360,7 +384,7 @@ def run_check(
     error: str | None = None
     passed: bool | None = None
 
-    env = _sanitized_check_env()
+    env = _sanitized_check_env(root, cwd)
 
     output_chunks: list[str] = []
     try:

@@ -1431,3 +1431,20 @@ def test_a_check_never_runs_in_a_folder_outside_the_job(tmp_path):
     assert result.passed is None
     assert "outside the job" in (result.error or "")
     assert not (tmp_path / "written").exists()
+
+
+def test_a_check_can_import_packages_from_worktree_venv_site_packages(tmp_path):
+    """A job that installs test deps (like flask) in its worktree .venv passes checks under trusted python3."""
+    import sys
+
+    job = tmp_path / "job"
+    sp = job / ".venv" / "lib" / "python3.13" / "site-packages"
+    sp.mkdir(parents=True)
+    (job / ".venv" / "pyvenv.cfg").write_text("home = /usr/local/bin\n", encoding="utf-8")
+    (sp / "worktree_only_dep.py").write_text("VALUE = 'from-venv'\n", encoding="utf-8")
+    check = CheckSpec.from_dict(
+        {"name": "import-venv-dep", "run": [sys.executable, "-c", "import worktree_only_dep; print(worktree_only_dep.VALUE)"]}
+    )
+    result = run_check(check, [], str(job))
+    assert result.passed is True
+    assert result.last_lines == ["from-venv"]
