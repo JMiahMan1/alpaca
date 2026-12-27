@@ -285,3 +285,18 @@ def test_no_duplicated_menu_logic_in_templates():
         for token in forbidden:
             assert token not in content, \
                 f"{template} still contains duplicated menu logic: {token}"
+
+
+def test_tv_templates_have_main_and_confirm_ids():
+    """Each TV template must contain both #tv-end-main and #tv-end-confirm.
+
+    These ids are referenced by tv_end_menu.js render(); a template that
+    loses one would throw at runtime while still passing text-only checks.
+    """
+    required = ["id=\"tv-end-main\"", "id=\"tv-end-confirm\""]
+    for template in TEMPLATES:
+        path = Path("arcade") / "templates" / template
+        with open(path, encoding="utf-8") as f:
+            content = f.read()
+        for rid in required:
+            assert rid in content, f"{template} missing {rid}"

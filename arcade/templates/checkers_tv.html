@@ -115,7 +115,7 @@
   var S = window.TVStage, $ = S.$, esc = S.esc;
   var CODE = "__ROOM_CODE__", ROOM = "/api/checkers/rooms/" + encodeURIComponent(CODE), SQ = 1.05;
   var room = null, chips = {}, seen = -1, match = 0, queue = [], moving = false, fails = 0, gone = 0, sent = false;
-  var pid = "", picked = -1, cursor = -1, leaving = false, over = "", shown = "";
+  var pid = "", picked = -1, cursor = -1, over = "", shown = "";
   var board = $("board"), squares = [], cursorBox = document.createElement("div");
   S.volume = 0.8;
   S.silent = S.streamed;
@@ -253,8 +253,7 @@
     if (!full && !$("join").firstChild) {
       $("join").innerHTML = '<img alt="Scan to join" src="' + ROOM + '/join.svg"><div>Scan to play<b>' + esc(CODE) + "</b></div>";
     }
-    if (leaving) cover("Leave this game?", "Press Back again to leave, or OK to keep playing.");
-    else if (room.status === "finished") {
+    if (room.status === "finished") {
       win = room.winner && room.players[room.winner];
       cover(room.winner ? (you && room.winner === you.color ? "You win!" : ((win && win.name) || "The winner") + " wins!") : "It's a draw",
         (room.result === "forfeit" ? "The other player left the game. " : "") + (you ? "Press OK to play again." : "Play again from your phone."));
@@ -311,11 +310,6 @@
     S.wake();
     if (!room) return false;
     if (menu.handleKey(key)) return true;
-    if (leaving) {
-      if (key === "back") out();
-      if (key === "ok") { leaving = false; show(); }
-      return true;
-    }
     if (key === "back") {
       if (picked >= 0) { cursor = picked; picked = -1; show(); return true; }
       menu.open(); return true;
