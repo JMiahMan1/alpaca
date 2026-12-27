@@ -156,14 +156,19 @@ def test_apply_sd_video_native_params_embeds_and_preserves(proxy):
 # ---------------------------------------------------------------------------
 
 
-def _mock_sd_client(proxy, monkeypatch, post_response=None, post_status=200, caps=None):
+def _mock_sd_client(proxy, monkeypatch, post_response=None, post_status=200, caps=None, job_response=None):
     client = MagicMock()
 
     async def _get(url, **kwargs):
-        if url.endswith("/v1/videos/capabilities") and caps is not None:
+        if url.endswith("/sdcpp/v1/capabilities") and caps is not None:
             resp = MagicMock()
             resp.status_code = 200
             resp.json.return_value = caps
+            return resp
+        if "/sdcpp/v1/jobs/" in url:
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = job_response if job_response is not None else post_response
             return resp
         raise RuntimeError("no sd-server in tests")
 
@@ -238,7 +243,7 @@ def test_generate_video_forwards_payload_and_format(proxy_client, proxy, monkeyp
     client = _mock_sd_client(
         proxy,
         monkeypatch,
-        post_response={"id": "vid-123", "object": "video", "data": [{"b64_json": "fake"}]},
+        post_response={"id": "vid-123", "object": "video", "status": "completed", "data": [{"b64_json": "fake"}]},
     )
     resp = proxy_client.post(
         "/v1/videos/generations",
@@ -256,33 +261,93 @@ def test_generate_video_forwards_payload_and_format(proxy_client, proxy, monkeyp
     assert resp.json()["data"][0]["b64_json"] == "fake"
 
     call = client.post.call_args
-    assert call.args[0].endswith("/v1/videos/generations")
+    # The native sd.cpp job endpoint; sd-server has no OpenAI-shaped video route.
+    assert call.args[0].endswith("/sdcpp/v1/vid_gen")
     forwarded = call.kwargs["json"]
     assert forwarded["output_format"] == output_format
-    assert forwarded["prompt"] == "a person walking"
     assert forwarded["model"] == "ltx-2"
+    # Quality fields travel inside the prompt's native block sd-server reads.
+    assert forwarded["prompt"].startswith("a person walking")
+    assert "<sd_cpp_extra_args>" in forwarded["prompt"]
+    block = json.loads(forwarded["prompt"].split("<sd_cpp_extra_args>")[1].split("</sd_cpp_extra_args>")[0])
+    assert block["seed"] == 1337
+    assert block["frames"] == 30
+
+
+def test_generate_video_polls_native_job(proxy_client, proxy, monkeypatch, stub_sd_load):
+    """A queued job is followed at /sdcpp/v1/jobs/{id} until it completes."""
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "job-9", "status": "queued"},
+        job_response={"id": "job-9", "status": "completed", "data": [{"b64_json": "fake"}]},
+    )
+    resp = proxy_client.post("/v1/videos/generations", json={"model": "m", "prompt": "x"})
+    assert resp.status_code == 200
+    assert resp.json()["data"][0]["b64_json"] == "fake"
+    # The submit went to vid_gen and the job was polled by id.
+    assert client.post.call_args.args[0].endswith("/sdcpp/v1/vid_gen")
+    polled = [call.args[0] for call in client.get.call_args_list if "/sdcpp/v1/jobs/" in call.args[0]]
+    assert polled and polled[0].endswith("/sdcpp/v1/jobs/job-9")
 
 
 def test_generate_video_forwards_reference_and_keyframe_inputs(proxy_client, proxy, monkeypatch, stub_sd_load):
-    """ref_images / init_image / end_image / keyframes / ref_audios pass through untouched."""
-    client = _mock_sd_client(proxy, monkeypatch, post_response={"data": [{"url": "/tmp/v.mp4"}]})
+    """Ordered keyframes become adjacent init_image/end_image pairs; refs and audio pass through."""
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-1", "status": "completed", "data": [{"b64_json": "fake"}]},
+    )
+    keyframes = [
+        "data:image/png;base64,AAAA",
+        "data:image/png;base64,BBBB",
+        "data:image/png;base64,CCCC",
+    ]
     payload = {
         "model": "wan2.2-i2v",
         "prompt": "the subject turns around",
-        "ref_images": ["data:image/png;base64,AAAA"],
-        "init_image": "data:image/png;base64,BBBB",
-        "end_image": "data:image/png;base64,CCCC",
-        "keyframes": ["data:image/png;base64,DDDD", "data:image/png;base64,EEEE"],
-        "ref_audios": ["data:audio/wav;base64,FFFF"],
+        "ref_images": ["data:image/png;base64,DDDD"],
+        "ref_audios": ["data:audio/wav;base64,EEEE"],
+        "keyframes": keyframes,
         "output_format": "gif",
     }
     resp = proxy_client.post("/v1/videos/generations", json=payload)
     assert resp.status_code == 200
+    # Three keyframes stitch into two adjacent-pair segments, one job each.
+    assert client.post.call_count == 2
+    first, second = (call.kwargs["json"] for call in client.post.call_args_list)
+    assert first["init_image"] == keyframes[0]
+    assert first["end_image"] == keyframes[1]
+    assert second["init_image"] == keyframes[1]
+    assert second["end_image"] == keyframes[2]
+    # Identity references and reference audio ride along on every segment.
+    for forwarded in (first, second):
+        assert forwarded["ref_images"] == payload["ref_images"]
+        assert forwarded["ref_audios"] == payload["ref_audios"]
+        # The keyframe list itself is the stitch plan, never a native field.
+        assert "keyframes" not in forwarded
+
+
+def test_generate_video_single_init_end_pair_is_one_take(proxy_client, proxy, monkeypatch, stub_sd_load):
+    """Without keyframes the init/end pair goes out as one job, untouched."""
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-1", "status": "completed", "data": [{"url": "/tmp/v.mp4"}]},
+    )
+    payload = {
+        "model": "wan2.2-flf2v",
+        "prompt": "the subject turns around",
+        "init_image": "data:image/png;base64,AAAA",
+        "end_image": "data:image/png;base64,BBBB",
+        "ref_audios": ["data:audio/wav;base64,CCCC"],
+    }
+    resp = proxy_client.post("/v1/videos/generations", json=payload)
+    assert resp.status_code == 200
+    assert client.post.call_count == 1
     forwarded = client.post.call_args.kwargs["json"]
-    assert forwarded["ref_images"] == payload["ref_images"]
     assert forwarded["init_image"] == payload["init_image"]
     assert forwarded["end_image"] == payload["end_image"]
-    assert forwarded["keyframes"] == payload["keyframes"]
     assert forwarded["ref_audios"] == payload["ref_audios"]
 
 
@@ -294,11 +359,37 @@ def test_generate_video_upstream_error_is_502(proxy_client, proxy, monkeypatch, 
 
 def test_generate_video_releases_gpu_slot_afterwards(proxy_client, proxy, monkeypatch, stub_sd_load):
     """GPU arbitration: the sd execution lock and the request counter are released after a request."""
-    _mock_sd_client(proxy, monkeypatch, post_response={"data": []})
+    _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-1", "status": "completed", "data": [{"b64_json": "fake"}]},
+    )
     resp = proxy_client.post("/v1/videos/generations", json={"model": "m", "prompt": "x"})
     assert resp.status_code == 200
     assert not proxy.sd_execution_lock.locked()
     assert proxy.active_sd_requests == 0
+
+
+def test_plan_motion_stitch_pairs_adjacent_keyframes(proxy):
+    """N ordered keyframes become N-1 start->end segments, in order."""
+    segments = proxy.plan_motion_stitch(["data:image/png;base64,AAAA", "data:image/png;base64,BBBB", "data:image/png;base64,CCCC"])
+    assert len(segments) == 2
+    assert segments[0]["init_image"] == "data:image/png;base64,AAAA"
+    assert segments[0]["end_image"] == "data:image/png;base64,BBBB"
+    assert segments[1]["init_image"] == "data:image/png;base64,BBBB"
+    assert segments[1]["end_image"] == "data:image/png;base64,CCCC"
+    # One keyframe (or none) is not a stitch: the caller falls back to init/end.
+    assert proxy.plan_motion_stitch(["data:image/png;base64,AAAA"]) == []
+    assert proxy.plan_motion_stitch([]) == []
+
+
+def test_stitch_frame_lists_drops_boundary_duplicates(proxy):
+    """Each clip repeats the previous clip's last frame; the seam frame is emitted once."""
+    stitched = proxy.stitch_frame_lists([[1, 2, 3], [3, 4, 5], [5, 6]])
+    assert stitched == [1, 2, 3, 4, 5, 6]
+    # Empty and None clips contribute nothing and never break the chain.
+    assert proxy.stitch_frame_lists([[], None, [1, 2]]) == [1, 2]
+    assert proxy.stitch_frame_lists([]) == []
 
 
 # ---------------------------------------------------------------------------
@@ -415,6 +506,40 @@ def test_video_generate_api_reports_errors(web, monkeypatch):
         resp = c.post("/api/video/generate", json={"prompt": "x"})
     assert resp.status_code == 500
     assert "error" in resp.get_json()
+
+
+def test_video_clips_list_serve_and_delete(web, tmp_path, monkeypatch):
+    """The saved-clips gallery backend: list, serve, and delete real files."""
+    import web.app as web_app
+
+    monkeypatch.setattr(web_app, "VIDEO_CLIPS_DIR", tmp_path)
+    (tmp_path / "clip-1.mp4").write_bytes(b"fakevideo")
+    with web.test_client() as c:
+        resp = c.get("/api/video/clips")
+        assert resp.status_code == 200
+        clips = resp.get_json()["clips"]
+        assert any(item["filename"] == "clip-1.mp4" for item in clips)
+
+        resp = c.get("/api/video/clips/clip-1.mp4")
+        assert resp.status_code == 200
+        assert resp.data == b"fakevideo"
+
+        resp = c.delete("/api/video/clips/clip-1.mp4")
+        assert resp.status_code == 200
+        assert resp.get_json()["deleted"] is True
+        assert not (tmp_path / "clip-1.mp4").exists()
+
+
+def test_video_clips_missing_and_unsafe_names_are_404(web, tmp_path, monkeypatch):
+    """Unknown clips and names that sanitize away never reach the filesystem."""
+    import web.app as web_app
+
+    monkeypatch.setattr(web_app, "VIDEO_CLIPS_DIR", tmp_path)
+    with web.test_client() as c:
+        assert c.get("/api/video/clips/nope.mp4").status_code == 404
+        assert c.delete("/api/video/clips/nope.mp4").status_code == 404
+        # Path separators and dots are stripped; the empty name is rejected.
+        assert c.get("/api/video/clips/..").status_code in (404, 400)
 
 
 def test_video_studio_tab_and_controls_in_markup():

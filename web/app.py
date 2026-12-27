@@ -3734,6 +3734,72 @@ def video_generate_api():
         return jsonify({"error": str(e)}), 500
 
 
+# --------------------------------------------------------------------------- saved video clips storage
+# Same directory the proxy writes finished clips into (alpaca-proxy.py
+# video_clips_dir): DATA_DIR/video_clips. Both containers mount ./data at
+# /app/data with WORKDIR /app, so the dashboard and the proxy share one
+# clips store and the saved-clips gallery can serve what the proxy saved.
+VIDEO_CLIPS_DIR = Path(os.getenv("DATA_DIR", "data")) / "video_clips"
+VIDEO_CLIPS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _safe_clip_path(filename: str) -> Path | None:
+    """Validate and return a safe clip path, or None if unsafe.
+
+    The extension survives sanitising (clips are named ``stem-id.mp4``), while
+    separators, dots-only names and anything resolving outside the clips
+    directory are rejected. The base is resolved first so a relative DATA_DIR
+    still matches the absolute candidate.
+    """
+    if not filename or any(ch in filename for ch in "/\\\x00"):
+        return None
+    safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "", filename)
+    if not safe_name or safe_name.startswith(".") or ".." in safe_name:
+        return None
+    base = VIDEO_CLIPS_DIR.resolve()
+    target = (base / safe_name).resolve()
+    if target.parent != base or not target.is_file():
+        return None
+    return target
+
+
+@app.route("/api/video/clips", methods=["GET"])
+def video_clips_list():
+    """List all saved video clips."""
+    clips = []
+    try:
+        for p in sorted(VIDEO_CLIPS_DIR.iterdir()):
+            if p.is_file() and p.suffix in (".mp4", ".webm", ".gif"):
+                clips.append({"filename": p.name, "url": f"/api/video/clips/{p.name}", "size": p.stat().st_size})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+    return jsonify({"clips": clips})
+
+
+@app.route("/api/video/clips/<filename>", methods=["GET", "DELETE"])
+def video_clip_serve_delete(filename):
+    """Serve or delete a saved video clip."""
+    target = _safe_clip_path(filename)
+    if target is None or not target.exists():
+        return jsonify({"error": "Clip not found"}), 404
+    if request.method == "DELETE":
+        try:
+            target.unlink()
+            return jsonify({"deleted": True})
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+    # Serve the clip
+    mime, _ = mimetypes.guess_type(str(target))
+    if mime is None:
+        mime = "application/octet-stream"
+    try:
+        with open(target, "rb") as f:
+            data = f.read()
+        return Response(data, mimetype=mime, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
 # ══════════════════════════════ IMAGE ANIMATION ═══════════════════════════════
 # Seeding does not animate. A still image model has no temporal state, so the
 # same prompt at two seeds gives two unrelated pictures - not two frames of one
