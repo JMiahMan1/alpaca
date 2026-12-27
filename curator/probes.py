@@ -91,7 +91,9 @@ QUOTA_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 CAPACITY_PATTERNS = re.compile(
-    r"capacity limited|capacity is limited|retry shortly|overloaded|503|502", re.IGNORECASE
+    r"capacity limited|capacity is limited|retry shortly|overloaded|high demand|"
+    r"stream ended without finish_reason|503|502",
+    re.IGNORECASE,
 )
 SAFETY_PATTERNS = re.compile(r"content safety|safety screening|content filter|safety system|flagged", re.IGNORECASE)
 PAID_PATTERNS = re.compile(

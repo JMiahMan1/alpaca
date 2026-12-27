@@ -11985,7 +11985,18 @@ document.addEventListener('DOMContentLoaded', () => {
     loadSharedTests();
     loadMultistepWorkflows();
     loadModelProfiles();
-    loadHistory();
+    // Every saved benchmark is one request. A browser runs six at a time, so on a
+    // page opened for Curator its few requests waited 16 seconds behind them.
+    if (window.location.hash.startsWith('#curator') || window.location.pathname === '/curator') {
+        const later = (event) => {
+            if (event.detail === 'curator') return;
+            document.removeEventListener('tabChanged', later);
+            loadHistory();
+        };
+        document.addEventListener('tabChanged', later);
+    } else {
+        loadHistory();
+    }
     loadActivePulls();
     pollRunStatus();
 

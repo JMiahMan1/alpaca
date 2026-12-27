@@ -520,17 +520,38 @@ def test_a_reported_commit_must_be_one_of_the_job(store, worktree, harness, tmp_
     # Curator commits on top when it restarts; the report then names the commit before it.
     Path(worktree, "more.py").write_text("x = 1\n", encoding="utf-8")
     supervisor.git(worktree).commit("WIP: maintenance interrupt", "Curator")
-    assert git_head(worktree) != reported
+    head = git_head(worktree)
+    assert head != reported
     report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=reported)
     _verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
     assert not any("is not HEAD" in reason for reason in reasons)
 
-    # A commit that is not the job's own still stops it.
-    for foreign in (str(job["base_sha"]), "0" * 40):
-        report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=foreign)
-        verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
-        assert not verified
-        assert any("is not HEAD" in reason for reason in reasons)
+    # A reported hash whose first 7 chars agree with HEAD is a typo, not a fault.
+    report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=head[:7] + "0" * 33)
+    verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
+    assert not any("is not HEAD" in reason for reason in reasons)
+
+    # A reported hash that is not a real commit in this repository at all is not a fault.
+    report = write_worker_report(job_dir(tmp_path, job_id), commit_sha="0" * 40)
+    verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
+    assert not any("is not HEAD" in reason for reason in reasons)
+
+    # base_sha is a real commit that HEAD contains: not a fault.
+    report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=job["base_sha"])
+    verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
+    assert not any("is not HEAD" in reason for reason in reasons)
+
+    # A reported hash that IS another real commit which HEAD does not contain still stops it.
+    subprocess.run(
+        ["git", "checkout", "-qb", "foreign-branch", job["base_sha"]], cwd=worktree, check=True
+    )
+    foreign = commit_file(worktree, "foreign.py", "foreign\n", "foreign work")
+    subprocess.run(["git", "checkout", "-q", "-"], cwd=worktree, check=True)
+    assert git_head(worktree) == head
+    report = write_worker_report(job_dir(tmp_path, job_id), commit_sha=foreign)
+    verified, reasons = supervisor.verify_completion(job, WorkerReport.load(report), "")
+    assert not verified
+    assert any("is not HEAD" in reason for reason in reasons)
 
 
 # ------------------------------------------------------------- diff detectors
@@ -1347,7 +1368,7 @@ def test_a_looping_worker_is_told_what_it_repeats_in_its_own_session(store, work
     assert "Do not run it again" in second["prompt"]
 
 
-def test_a_worker_still_looping_after_two_warnings_falls_through(store, worktree, tmp_path, monkeypatch):
+def test_a_worker_doing_the_same_thing_after_a_warning_gives_way_to_the_next_model(store, worktree, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     clock = Clock()
     harness = LoopingHarness(worktree, clock)
@@ -1359,9 +1380,45 @@ def test_a_worker_still_looping_after_two_warnings_falls_through(store, worktree
 
     assert result["status"] == "failed"
     types = event_types(store, job_id)
-    assert types.count("LOOP_DETECTED") == 3
-    assert types.count("LOOP_STEERED") == 2
+    assert types.count("LOOP_DETECTED") == 2
+    assert types.count("LOOP_STEERED") == 1
     assert result["fallthroughs"][0]["classification"] == "looping"
+    classes = [row["error_class"] for row in store.fetchall("SELECT error_class FROM attempts WHERE job_id=?", (job_id,))]
+    assert classes and set(classes) == {"looping"}
+
+
+def test_a_second_warning_is_only_for_another_repeated_step(store, worktree, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+
+    class NewLoopEachTime(LoopingHarness):
+        def recent_messages(self, session_id: str, *, cwd: str, limit: int = 40) -> list[dict[str, Any]]:
+            command = f"npm run build:{len(self.interrupted)}"
+            start = self.clock() - 30
+            return [{"parts": [bash_part(command, "failed", start + i)]} for i in range(4)]
+
+    harness = NewLoopEachTime(worktree, clock)
+    supervisor = make_supervisor(store, harness, scripted_launcher([looping_worker(harness, worktree)] * 3), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    supervisor.run(job_id, selection(local_route_row(MODEL)))
+    assert event_types(store, job_id).count("LOOP_STEERED") == 2
+
+
+def test_finished_work_is_not_sent_back_because_a_log_speaks_of_compression(
+    store, worktree, harness, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    supervisor = make_supervisor(store, harness, lambda *a, **k: FakeHandle(exit_after=1), Clock())
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    job = {**(supervisor.job(job_id) or {}), "base_sha": GitRepo(worktree, subprocess_runner).head()}
+    talk = "tests/test_images.py: checks that compression failed is reported"
+    # Nothing committed yet: the same words still count.
+    _, reasons = supervisor.verify_completion(job, None, talk)
+    assert any("context limit" in reason for reason in reasons)
+    sha = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+    report = WorkerReport.load(write_worker_report(job_dir(tmp_path, job_id), commit_sha=sha))
+    _, reasons = supervisor.verify_completion(job, report, talk)
+    assert not any("context limit" in reason for reason in reasons)
 
 
 # ------------------------------------------------------------ no-progress nudge

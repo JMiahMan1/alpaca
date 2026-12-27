@@ -476,15 +476,29 @@ def test_run_check_reads_output_while_running(tmp_path):
     assert elapsed < 10, f"took {elapsed:.1f}s, likely blocked on unread pipe"
 
 
-def test_run_check_strips_secret_env_and_sets_free_port(tmp_path):
-    """Check env must not leak tokens/keys/secrets and HERMETIC_PORT must be a real free port."""
+def test_run_check_strips_secret_and_live_address_env_and_sets_free_port(tmp_path):
+    """Check env passes only the names the tools need: not tokens, keys,
+    secrets, live addresses or any other name; HERMETIC_PORT is the function's
+    own setting and must be a real free port."""
     worktree = init_worktree(tmp_path / "wt")
-    # Set secret-like env vars
-    os.environ["CURATOR_TOKEN"] = "secret-token"
-    os.environ["MY_API_KEY"] = "secret-key"
-    os.environ["SOMETHING_SECRET"] = "secret-secret"
-    os.environ["DB_PASSWORD"] = "secret-password"
-    os.environ["SAFE_VALUE"] = "keep-me"
+    saved = {}
+
+    def set_env(key, value):
+        saved[key] = os.environ.get(key)
+        os.environ[key] = value
+
+    set_env("CURATOR_TOKEN", "secret-token")
+    set_env("MY_API_KEY", "secret-key")
+    set_env("SOMETHING_SECRET", "secret-secret")
+    set_env("DB_PASSWORD", "secret-password")
+    set_env("MY_LIVE_ADDRESS", "http://made-up.example.invalid")
+    set_env("MY_RANDOM_VALUE", "random-value")
+    set_env("npm_secret", "second-guard-secret")
+    set_env("LANG", "en_US.UTF-8")
+    set_env("LC_ALL", "en_US.UTF-8")
+    set_env("NODE_ENV", "test-node-env")
+    set_env("npm_config_cache", "/made-up/npm-cache")
+    set_env("CI", "true")
     try:
         script = (
             "import os, json; print(json.dumps({"
@@ -492,26 +506,42 @@ def test_run_check_strips_secret_env_and_sets_free_port(tmp_path):
             "'MY_API_KEY': os.environ.get('MY_API_KEY'),"
             "'SOMETHING_SECRET': os.environ.get('SOMETHING_SECRET'),"
             "'DB_PASSWORD': os.environ.get('DB_PASSWORD'),"
-            "'SAFE_VALUE': os.environ.get('SAFE_VALUE'),"
+            "'MY_LIVE_ADDRESS': os.environ.get('MY_LIVE_ADDRESS'),"
+            "'MY_RANDOM_VALUE': os.environ.get('MY_RANDOM_VALUE'),"
+            "'npm_secret': os.environ.get('npm_secret'),"
+            "'LANG': os.environ.get('LANG'),"
+            "'LC_ALL': os.environ.get('LC_ALL'),"
+            "'NODE_ENV': os.environ.get('NODE_ENV'),"
+            "'npm_config_cache': os.environ.get('npm_config_cache'),"
+            "'CI': os.environ.get('CI'),"
             "'HERMETIC_PORT': os.environ.get('HERMETIC_PORT'),"
             "}))"
         )
         spec = CheckSpec.from_dict({"name": "env_check", "run": ["python3", "-c", script], "timeout_s": 30})
         result = run_check(spec, [], worktree, timeout_s=30)
         assert result.passed is True
-        # Parse the output
         output = "\n".join(result.last_lines)
         data = json.loads(output)
         assert data["CURATOR_TOKEN"] is None
         assert data["MY_API_KEY"] is None
         assert data["SOMETHING_SECRET"] is None
         assert data["DB_PASSWORD"] is None
-        assert data["SAFE_VALUE"] == "keep-me"
+        assert data["MY_LIVE_ADDRESS"] is None
+        assert data["MY_RANDOM_VALUE"] is None
+        assert data["npm_secret"] is None
+        assert data["LANG"] == "en_US.UTF-8"
+        assert data["LC_ALL"] == "en_US.UTF-8"
+        assert data["NODE_ENV"] == "test-node-env"
+        assert data["npm_config_cache"] == "/made-up/npm-cache"
+        assert data["CI"] == "true"
         port = int(data["HERMETIC_PORT"])
         assert port > 0
     finally:
-        for k in ["CURATOR_TOKEN", "MY_API_KEY", "SOMETHING_SECRET", "DB_PASSWORD", "SAFE_VALUE"]:
-            os.environ.pop(k, None)
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def test_run_check_screenshots_filtered(tmp_path):

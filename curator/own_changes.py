@@ -68,6 +68,23 @@ def own_commits(git: Git, base_sha: str, target: str = "HEAD") -> list[str]:
     return (git(*args) or "").split()
 
 
+def branch_has_own_commits_vs_base(git: Git, target: str = "HEAD") -> bool:
+    """True when ``target`` has commits compared with the upstream base branch.
+
+    Used for a job that merged a branch instead of making its own commits on
+    top of ``base_sha``: the work exists, just not as non-merge commits since
+    ``base_sha``.
+    """
+    head = (git("rev-parse", "--verify", "--quiet", f"{target}^{{commit}}") or "").strip()
+    if not head:
+        return False
+    base = upstream_branch(git, head)
+    if not base:
+        return False
+    count = (git("rev-list", "--count", f"{base}..{target}") or "").strip()
+    return count.isdigit() and int(count) > 0
+
+
 def project_from_worktree(worktree: str) -> str | None:
     """The repository name a worktree belongs to, or None when unknown.
 

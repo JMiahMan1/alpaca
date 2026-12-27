@@ -842,6 +842,20 @@ A stall is a diagnosis, not a guess. The supervisor-level watch runs over every 
 
 Log tails are diagnostic evidence only. `DONE` and `FAILED` come from the supervisor state machine, not from finding text in a log. The generic mission adapter uses an authenticated local HTTP API; it contains no host-specific address, user, secret, or SSH dependency.
 
+### 9.2a Orchestrator watch
+
+`curator/watching.py` is a small housekeeping pass called from the server watchdog loop. It does not replace the stall watchdog; it looks for jobs that are moving but going the wrong way and gives the assigned orchestrator model the facts so it can suggest one correction.
+
+The signals are computed without a model: no commit and no passed test for 10 minutes; the same test failing three times; more than 15 reads or searches in a row without an edit; the same command three times with the same result; a first word over 45 seconds.
+
+When a signal fires, the watcher collects a bounded fact block (under 12,000 tokens worth of text): the open points of the brief, the last failing test and its error, the newest `error-context.md` page state, the lines of the named test around the failure, the names (`data-testid` values and headings) that the named page file really has, and the last ten actions. It asks the assigned orchestrator for fixed JSON with `cause`, `evidence` (a quoted line from those facts), and one action: `tell_job` (at most 3 points), `other_model`, or `leave_alone`.
+
+The answer is refused when the quoted evidence line is not in the facts, or when it names a file that does not exist in the worktree. A `tell_job` verdict is delivered into the running session through the harness synthetic message channel. An `other_model` verdict marks the job for attention. A `leave_alone` verdict is recorded only.
+
+Rate limits: at most one hint every 10 minutes and at most three hints per job. Earlier hints that did not help are included in the next prompt so the model tries something else. Every hint is stored as a `WATCH_HINT` job event and is exposed on the job detail and job status API responses as `watch_hints` with its cause.
+
+The orchestrator route comes from `curator/orchestrator.py` (`assigned(store)`) when that module is present; otherwise the watcher falls back to the roster's orchestrator card or another usable model. A missing model means the watcher records a no-model skip and does nothing destructive.
+
 ### 9.3 Completion verification
 
 A worker report is required but is not authoritative. `DONE` requires all of the following:
@@ -1674,6 +1688,8 @@ automatic try is left or possible; only then is it listed in `/api/reviews` and 
 Separately, one attempt stops after 30 minutes (`CURATOR_MAX_RUNTIME_S`). While it still changes files or
 commits, it gets up to three times that.
 
+- **Frozen after first token**: if a step has produced a first token, no tool is running, and nothing was streamed for 60 seconds (`POST_FIRST_TOKEN_STALL_S`), the supervisor interrupts it, counts it as slow for that model (`SLOW_ROUTE`, reason `frozen_after_first_token`), and goes on with the next model in the same session. A running tool (a long test) is not touched, and the wait for a first word keeps its own rule. A step whose newest message is already complete is not treated as frozen. One frozen answer does not cool the model for 900 seconds; repeated slowness is what puts a model behind the quick ones.
+
 On escalation the watchdog emits a durable `JOB_WATCHDOG` warning event with the
 reason(s) and counters, then marks the job `needs_human` with a `JOB_NEEDS_HUMAN`
 event (only when the job is still in the observed running/queued state, so a
@@ -1830,6 +1846,7 @@ Both endpoints require the normal token check when `CURATOR_TOKEN` is set. Weeks
 The Curator tab includes a "Costs" subtab showing:
 
 - **Overall KPIs**: Paid (real spend), Would Have Cost (commercial equivalent), Saved (difference), Tokens, Attempts, Jobs.
+- **Saved in all header**: The "Saved in all" amount at the top of the Curator page is the overall total across all recorded jobs since recording began (the same totals as `GET /api/costs`), not a sum over the currently shown job list. The server keeps this total for 60 seconds and renews it in the background, so no page view waits for the full costs scan. The amount is the same regardless of the jobs list limit and does not fall when new jobs arrive or old jobs leave the list.
 - **Period selector**: Today, 7 days, 30 days, All time, Custom dates (kept in URL for deep linking).
 - **Breakdown selector**: Day, Week, Month, Model, Provider, Project, Job, Kind (sorted by date for time groupings, by cost for others).
 - **Stacked bar chart**: Daily/weekly tokens split by model (top 6 models with fixed colours, rest as "Other"), with legend, hover values, and keyboard-focusable tooltips.

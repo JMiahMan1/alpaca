@@ -59,7 +59,7 @@ from .harness import session_id as raw_session_id
 from .lessons import job_lessons
 from .look import add_ui_job_instructions, household_chat_models
 from .lost_code import lost_breakpoints, lost_code
-from .own_changes import comparison_point, own_commits, project_from_worktree
+from .own_changes import branch_has_own_commits_vs_base, comparison_point, own_commits, project_from_worktree
 from .pricing import calculate_cost_microusd, extract_session_tokens, resolve_commercial_rates
 from .probes import ProbeRunner, classify_output, parse_reset, provider_words, sanitize_error
 from .router import (
@@ -130,6 +130,9 @@ REFUSED_STATES = ROUTE_COOLDOWN_STATES | frozenset({"too_large", "safety_blocked
 # Watchdog defaults from the reference runner: five minutes quiet is a check,
 # a running shell tool is exempt up to 45 minutes.
 STALL_SECS = 300
+# A model that already produced a first token but then went silent is frozen.
+# Give it one minute, not the full stall window, unless a tool is running.
+POST_FIRST_TOKEN_STALL_S = 60
 WATCHDOG_POLL_S = 60
 TOOL_MAX_SECS = 2700
 HEARTBEAT_S = 600
@@ -161,7 +164,7 @@ SLOW_MEMORY_S = 3600
 #: and that finishes fewer than half of what it starts, is tried last.
 UNFINISHED_STREAK = 3
 #: How often a running attempt's tool calls are checked for a loop.
-LOOP_CHECK_S = 120
+LOOP_CHECK_S = 60
 #: How many times one route is told it is looping before the job moves on.
 MAX_LOOP_STEERS = 2
 
@@ -716,6 +719,29 @@ def provider_wait(message: dict[str, Any] | None, now: float) -> str:
     return text if max(until, parse_reset(text, now) or 0.0) - now > PROVIDER_WAIT_S else ""
 
 
+def has_first_token(message: dict[str, Any] | None) -> bool:
+    """True when the message has recorded a first token time."""
+    if not isinstance(message, dict):
+        return False
+    time_data = message.get("time")
+    if not isinstance(time_data, dict):
+        return False
+    return isinstance(time_data.get("firstToken"), (int, float))
+
+
+def message_is_complete(message: dict[str, Any] | None) -> bool:
+    """True when the newest message is already complete (not still streaming)."""
+    if not isinstance(message, dict):
+        return False
+    time_data = message.get("time")
+    if isinstance(time_data, dict):
+        completed = time_data.get("completed")
+        if isinstance(completed, (int, float)) and completed > 0:
+            return True
+    finish = message.get("finish")
+    return isinstance(finish, str) and bool(finish.strip())
+
+
 def first_word_wait_s(message: dict[str, Any] | None, now: float) -> float:
     """Calculate the wait time for a model's first word.
 
@@ -813,12 +839,16 @@ class StallWatchdog:
         self.saw_output = False
         #: The last message a continued session already had: not this model's.
         self.baseline = ""
+        #: Set when a model produced a first token but then went silent with no
+        #: tool running. The supervisor treats this as a slow/frozen route.
+        self.frozen_after_first_token = False
 
     def reset(self) -> None:
         self.last_fingerprint = ""
         self.last_change = self.clock()
         self.checked = False
         self.saw_output = False
+        self.frozen_after_first_token = False
 
     def read_message(self, session_id: str, cwd: str) -> dict[str, Any] | None:
         return self.client.last_message(session_id, cwd=cwd)
@@ -857,7 +887,12 @@ class StallWatchdog:
             self.saw_output = True
             return WatchDecision.PROGRESS
         quiet = now - self.last_change
-        if quiet < self.stall_secs:
+        frozen_after_first_token = (
+            quiet >= POST_FIRST_TOKEN_STALL_S
+            and has_first_token(message)
+            and not message_is_complete(message)
+        )
+        if quiet < self.stall_secs and not frozen_after_first_token:
             return WatchDecision.PROGRESS
         diagnosis = message_diagnosis(message, now)
         tool_secs = running_shell_tool_secs(message, now)
@@ -878,6 +913,8 @@ class StallWatchdog:
                 self.last_background_secs = background
                 return WatchDecision.EXEMPT_TOOL
         # A running subagent stuck on 429s is a stall, not a long task.
+        frozen = frozen_after_first_token and quiet < self.stall_secs
+        self.frozen_after_first_token = frozen
         self._last_diagnosis = Diagnosis(
             session_id=session_id,
             fingerprint=fingerprint,
@@ -886,7 +923,7 @@ class StallWatchdog:
             running_task_age=diagnosis.get("running_task_age"),
             evidence=diagnosis,
         )
-        if self.checked:
+        if self.checked or frozen:
             return WatchDecision.STALL
         self.checked = True
         return WatchDecision.CHECK
@@ -1420,6 +1457,8 @@ class AttemptState:
     continue_session_id: str = ""
     #: Set when the watch loop stops the attempt for repeating itself.
     loop_note: str = ""
+    #: The attempt was ended by the time cap, not by the model or its provider.
+    hit_runtime_cap: bool = False
     #: Set when the watch loop stops the attempt for making no progress.
     nudge_note: str = ""
     #: Set when the watch loop terminates the attempt for no progress (no file change and no commit).
@@ -1517,6 +1556,9 @@ class Supervisor:
         #: The client of the job this thread runs; other threads use the default one.
         self._job_client = threading.local()
         self._default_harness = harness
+        # Coalesce server-restart recovery across jobs (one event, one start).
+        self._server_restart_lock = threading.Lock()
+        self._server_restart_noted_at = 0.0
         self.harness_for = harness_for
         self.launcher = launcher
         # Per job: sessions its pre-flight interrupted. They belong to earlier
@@ -2814,6 +2856,21 @@ class Supervisor:
                             "fallthroughs": fallthroughs,
                         }
                     if directive is Directive.RETRY_SAME:
+                        if self._is_server_restart_transport(outcome):
+                            sid = str((outcome.terminal.evidence or {}).get("session_id") or "")
+                            if not sid:
+                                last = self._last_session.get(entry.route_id)
+                                sid = str(last[0]) if last else ""
+                            self._recover_server_restart_once(job_id)
+                            cut = self._cutoff_command_for(sid, job.get("worktree") or "")
+                            carry_why = "the opencode server restarted"
+                            if cut:
+                                carry_why = f"{carry_why}; this command was cut off, run it again: {cut}"
+                            else:
+                                carry_why = f"{carry_why}; this command was cut off, run it again: (unknown - run git status and continue)"
+                            carry_session = sid
+                            self.router.quiesce(entry)
+                            continue
                         # If this job was resumed after a restart and this is the first
                         # transport error, forgive it (don't count towards retry limit).
                         # The OpenCode server may still be starting up.
@@ -3307,6 +3364,53 @@ class Supervisor:
         )
         return row is not None
 
+    def _is_server_restart_transport(self, outcome: AttemptOutcome) -> bool:
+        """True when the opencode server process is gone (a restart incident)."""
+        detail = str(getattr(outcome.terminal, "detail", "") or "")
+        lowered = detail.lower()
+        if "background service is unresponsive" in lowered:
+            return True
+        try:
+            from .harness import _process_alive, _read_service_json, _service_pid
+
+            service = _read_service_json()
+            pid = _service_pid(service) if service else None
+            return service is not None and not _process_alive(pid)
+        except Exception:
+            return False
+
+    def _recover_server_restart_once(self, job_id: str) -> None:
+        """Bring the server back and emit one SERVER_RESTARTED event for the incident."""
+        from .harness import _process_alive, _read_service_json, _service_pid, ensure_opencode_server
+
+        with self._server_restart_lock:
+            service = _read_service_json()
+            pid = _service_pid(service) if service else None
+            if service and _process_alive(pid):
+                return
+            now = self.clock()
+            if now - self._server_restart_noted_at < 30.0:
+                ensure_opencode_server(timeout_s=15.0)
+                return
+            rows = self.store.fetchall(
+                "SELECT COUNT(*) AS n FROM jobs WHERE state IN ('running','dispatching','awaiting_review')"
+            )
+            affected = int((rows[0]["n"] if rows else 0) or 0)
+            ensure_opencode_server(timeout_s=15.0)
+            self._server_restart_noted_at = self.clock()
+            self.emit(job_id, "SERVER_RESTARTED", {"jobs": affected})
+
+    def _cutoff_command_for(self, session_id: str, worktree: str) -> str:
+        if not session_id:
+            return ""
+        getter = getattr(self.harness, "last_cutoff_command", None)
+        if getter is None:
+            return ""
+        try:
+            return str(getter(session_id, cwd=worktree) or "")
+        except Exception:
+            return ""
+
     def _supervise_attempt(
         self,
         job: dict[str, Any],
@@ -3419,6 +3523,10 @@ class Supervisor:
             error_class = outcome.terminal.error_class or ("ok" if outcome.terminal.ok else "unknown")
             if stall_exhausted and state.slow_route:
                 error_class = "slow_first_word"
+            elif restart and state.loop_note:
+                error_class = "looping"
+            elif state.hit_runtime_cap:
+                error_class = "runtime_cap"
             self._close_attempt(job, state, exit_code, error_class)
             if restart and state.nudge_note:
                 entry.nudges += 1
@@ -3429,7 +3537,11 @@ class Supervisor:
                 watchdog.reset()
                 continue
             if restart and state.loop_note:
-                if entry.loop_steers < MAX_LOOP_STEERS:
+                looping_call = state.loop_note.rsplit(" (run ", 1)[0]
+                # Told once and doing the very same thing again: another warning only costs
+                # more time (Dec 2026: 56 loops, nine hours), the next model goes on.
+                if entry.loop_steers < MAX_LOOP_STEERS and looping_call != entry.looping_call:
+                    entry.looping_call = looping_call
                     # Tell the same session what it keeps doing, and go on there.
                     entry.loop_steers += 1
                     self.emit(job["id"], "LOOP_STEERED",
@@ -3443,7 +3555,7 @@ class Supervisor:
                     terminal=TerminalResult(
                         ok=False,
                         error_class="looping",
-                        detail=f"still looping after {MAX_LOOP_STEERS} warnings: {state.loop_note}",
+                        detail=f"still looping after {entry.loop_steers} warnings: {state.loop_note}",
                         evidence={"session_id": state.session_id},
                     ),
                 )
@@ -3679,6 +3791,7 @@ class Supervisor:
                     last_progress_at=last_progress,
                     now=now,
                 )
+                state.hit_runtime_cap = True
                 if not self._halt_attempt(job, state, handle):
                     raise WriterSurvived(job_id)
                 return False, True
@@ -3831,6 +3944,24 @@ class Supervisor:
                     # killing the client alone leaves the server session alive.
                     if not self._halt_attempt(job, state, handle):
                         raise WriterSurvived(job_id)
+                    if watchdog.frozen_after_first_token:
+                        # The model started answering but then went silent with no
+                        # tool running. Count it as slow for this model and move on
+                        # to the next model in the same session. No 900s cool-down:
+                        # one frozen answer is counted as slow; repeated slowness is
+                        # what puts a model behind the quick ones.
+                        state.slow_route = True
+                        self.emit(
+                            job_id,
+                            "SLOW_ROUTE",
+                            {
+                                "native_id": state.entry.native_id,
+                                "session_id": state.session_id,
+                                "reason": "frozen_after_first_token",
+                                "quiet_s": round(diagnosis.quiet_s, 1) if diagnosis else 0,
+                            },
+                        )
+                        return False, True
                     if not watchdog.saw_output:
                         # The model never produced a word: a provider that
                         # accepts the request and never streams. A restart
@@ -4382,14 +4513,38 @@ class Supervisor:
 
         commits = git.commits_since(base_sha)
         head = git.head()
+        # The folder's cleanliness is needed both for the commits decision below
+        # and for the later dirty-tree rejection; compute it once.
+        dirty = git.status_porcelain()
         if not commits:
-            reasons.append("no new commit since base_sha: exit zero without a commit is not done")
-        elif report is not None and report.commit_sha and not any(
-            sha.startswith(report.commit_sha) or report.commit_sha.startswith(sha) for sha in [str(head), *commits]
-        ):
-            # An earlier commit of this job is fine: Curator itself commits on top when it
-            # restarts, and HEAD is what gets checked and reviewed.
-            reasons.append(f"reported commit {report.commit_sha[:12]} is not HEAD {str(head)[:12]}")
+            # Point 11: accept a job without own commits vs base_sha when the
+            # report accounts for every brief item and names passed test counts,
+            # the folder is clean, the branch has its own work vs the base
+            # BRANCH, and Curator's own checks pass on HEAD (checked below).
+            # A job that did nothing on a branch without own work is still refused.
+            if dirty or not branch_has_own_commits_vs_base(git._git_or_none):
+                reasons.append("no new commit since base_sha: exit zero without a commit is not done")
+        elif report is not None and report.commit_sha:
+            head_str = str(head) if head else ""
+            matches = any(
+                sha.startswith(report.commit_sha) or report.commit_sha.startswith(sha)
+                for sha in [head_str, *commits]
+            )
+            # A mistyped hash tail is not a reason when the first 7 chars
+            # agree with HEAD, and a hash that is not a real commit in this
+            # repository at all is not a reason either. A commit that HEAD
+            # contains (it is part of this job's history) is not a reason
+            # either. HEAD is what gets checked and reviewed. Only a
+            # reported hash that IS another real commit which HEAD does not
+            # contain is still a reason.
+            if not matches and not (
+                head_str and report.commit_sha[:7] == head_str[:7]
+            ) and git._git_or_none("cat-file", "-t", report.commit_sha) is not None and not (
+                head_str and git._git_or_none("merge-base", "--is-ancestor", report.commit_sha, head_str) is not None
+            ):
+                reasons.append(
+                    f"reported commit {report.commit_sha[:12]} is not HEAD {head_str[:12]}"
+                )
 
         judged = self._commit_sent_back(str(job["id"]))
         if commits and judged and judged == str(head):
@@ -4399,7 +4554,6 @@ class Supervisor:
                 " commit a test that shows it"
             )
 
-        dirty = git.status_porcelain()
         if dirty:
             reasons.append(f"worktree is not clean: {len(dirty)} changed paths (explain or commit them)")
 
@@ -4429,7 +4583,11 @@ class Supervisor:
         # A log tail that stopped on a context limit or a failed compaction.
         # Matched precisely: a healthy log that merely mentions compressing
         # something is not evidence of a context failure.
-        if CONTEXT_LIMIT_RE.search(log_tail or ""):
+        # Dec 2026: 35 finished jobs were sent back because a tool or a changed
+        # file merely spoke of compression. A worker that committed and reported
+        # its end was not stopped by its context.
+        ended_well = bool(commits) and report is not None and report.ended_because == "complete"
+        if not ended_well and CONTEXT_LIMIT_RE.search(log_tail or ""):
             reasons.append("worker stopped on a context limit or compression")
 
         # Run project-defined checks from .curator/checks.json at BASE commit

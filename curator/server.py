@@ -155,6 +155,7 @@ from .task_files import (
     tick_all_task_files,
     tick_task_file,
 )
+from .watching import hints_for_job_page, watch_running_jobs
 
 
 def env_disabled(name: str) -> bool:
@@ -1073,6 +1074,11 @@ def create_app(
         threading.Thread(
             target=maintenance_loop, args=(stop_sweep, 1.0), name="curator-maintenance", daemon=True
         ).start()
+        helper_s = float(os.environ.get("CURATOR_HELPER_S") or 60)
+        if helper_s > 0:
+            threading.Thread(
+                target=helper_loop, args=(stop_sweep, helper_s), name="curator-helper", daemon=True
+            ).start()
         # Asks closed free models again, so that no guessed cooldown keeps one out.
         avail_s = int(os.environ.get("CURATOR_AVAILABILITY_S", "60") or 0)
         if avail_s > 0:
@@ -1914,6 +1920,18 @@ def create_app(
             if stop.wait(interval):
                 return
 
+    def helper_loop(stop: threading.Event, interval: float = 60.0) -> None:
+        """Own thread: the orchestrator may take a minute and a half to answer, the watchdog must not wait."""
+        while not stop.wait(interval):
+            if is_drain_active():
+                continue
+            try:
+                hints = watch_running_jobs(curator.store, getattr(curator.supervisor, "_default_harness", None))
+                for hint in hints:
+                    log.info("curator watch: job=%s action=%s cause=%s", hint.get("job_id"), hint.get("action"), hint.get("cause"))
+            except Exception:
+                log.exception("curator watch failed")
+
     def leftovers_once() -> list[dict[str, Any]]:
         return leftovers.stop_leftovers(
             [str(root) for root in worktree_roots()], leftovers.busy_folders(curator.store, TERMINAL_STATES)
@@ -2485,14 +2503,9 @@ def create_app(
             raise HTTPException(status_code=422, detail="body must be a JSON object")
         return submit_job_payload(body)
 
-    def _jobs_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    def _jobs_summary(rows: list[dict[str, Any]], *, overall_cost: dict[str, Any] | None = None) -> dict[str, Any]:
         running_by_provider: dict[str, int] = {}
         queued = 0
-        total_tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0}
-        total_actual_cost_usd = 0.0
-        total_would_have_cost_usd = 0.0
-        priced_jobs = 0
-        unpriced_jobs = 0
         for row in rows:
             state = row.get("state")
             if state in ("requested", "queued"):
@@ -2500,30 +2513,14 @@ def create_app(
             elif state in ("running", "cancelling", "paused_checking", "starting"):
                 provider = str(row.get("provider") or row.get("model_provider_id") or "unknown")
                 running_by_provider[provider] = running_by_provider.get(provider, 0) + 1
-            tokens = row.get("tokens") or {}
-            for key in ("input", "output", "reasoning", "cache_read", "cache_write", "total"):
-                total_tokens[key] += int(tokens.get(key) or 0)
-            total_actual_cost_usd += float(row.get("actual_cost_usd") or 0.0)
-            would = row.get("would_have_cost_usd")
-            if would is None:
-                # Count as unpriced only when there were tokens to price? If no tokens, it's not "unpriced job".
-                if int((tokens or {}).get("total") or 0) > 0:
-                    unpriced_jobs += 1
-            else:
-                total_would_have_cost_usd += float(would)
-                priced_jobs += 1
+        if overall_cost is None:
+            overall_cost = curator.costs_overall()
         return {
             "running_by_provider": running_by_provider,
             "provider_counts": running_by_provider,
             "queued": queued,
             "running_total": sum(running_by_provider.values()),
-            "cost": {
-                "total_tokens": total_tokens,
-                "total_actual_cost_usd": round(total_actual_cost_usd, 6),
-                "total_would_have_cost_usd": round(total_would_have_cost_usd, 6),
-                "priced_jobs": priced_jobs,
-                "unpriced_jobs": unpriced_jobs,
-            },
+            "cost": overall_cost,
         }
 
     @app.get("/api/jobs", dependencies=auth)
@@ -2569,7 +2566,8 @@ def create_app(
         check_results = row.get("check_results_json")
         if check_results:
             checks = json.loads(check_results) if isinstance(check_results, str) else list(check_results)
-        return {**row, "sessions_used": int(used["n"]) if used else 0, "checks": checks}
+        watch_hints = hints_for_job_page(curator.store, job_id)
+        return {**row, "sessions_used": int(used["n"]) if used else 0, "checks": checks, "watch_hints": watch_hints}
 
     @app.get("/api/jobs/{job_id}/status", dependencies=auth)
     def job_status(job_id: str, log_lines: int = LOG_TAIL_DEFAULT) -> dict[str, Any]:
@@ -2577,6 +2575,7 @@ def create_app(
         row = curator.job_status(job_id, log_lines=log_lines)
         if row is None:
             raise HTTPException(status_code=404, detail="no such job")
+        row["watch_hints"] = hints_for_job_page(curator.store, job_id)
         return row
 
     @app.post("/api/jobs/{job_id}/cancel", dependencies=auth)
@@ -2647,10 +2646,10 @@ def create_app(
         old = curator.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
         if old is None:
             raise HTTPException(status_code=404, detail="no such job")
-        if str(old["state"]) != "rejected":
+        if str(old["state"]) not in ("rejected", "cancelled"):
             raise HTTPException(
                 status_code=409,
-                detail=f"only a rejected job can be continued; job {job_id} is {old['state']}",
+                detail=f"only a rejected or cancelled job can be continued; job {job_id} is {old['state']}",
             )
 
         def linked() -> dict[str, Any] | None:

@@ -274,8 +274,17 @@ def _free_hermetic_port() -> str:
 
 
 def _sanitized_check_env() -> dict[str, str]:
-    """Build env for a check, stripping secrets and setting a real free port."""
-    env = os.environ.copy()
+    """Build env for a check: only the names the tools need, plus a real free port.
+
+    Live addresses and settings (e.g. gateway URLs) are not passed. Secret names
+    are removed as a second guard. HERMETIC_PORT is this function's own setting.
+    """
+    allowed_names = {"PATH", "HOME", "USER", "LANG", "TZ", "TMPDIR", "PYTHONPATH", "VIRTUAL_ENV", "CI"}
+    prefixes = ("LC_", "NODE_", "npm_", "PLAYWRIGHT_")
+    env = {}
+    for key, value in os.environ.items():
+        if key in allowed_names or any(key.startswith(p) for p in prefixes):
+            env[key] = value
     for key in list(env.keys()):
         upper = key.upper()
         if upper == "CURATOR_TOKEN" or upper.endswith(("_TOKEN", "_KEY", "_SECRET", "_PASSWORD")):
@@ -361,6 +370,8 @@ def run_check(
             env=env,
             start_new_session=True,
         )
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.setpriority(os.PRIO_PGRP, proc.pid, 15)
 
         def _drain_output() -> None:
             try:
