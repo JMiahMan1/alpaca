@@ -71,6 +71,32 @@ def _event_epoch(row: dict[str, Any]) -> float | None:
     return iso_to_epoch(str(row.get("created_at") or "")) or None
 
 
+def _message_epoch(message: dict[str, Any]) -> float | None:
+    """Best-effort epoch seconds for when a message was created/updated."""
+    for source in (message, message.get("info") or {}):
+        if not isinstance(source, dict):
+            continue
+        times = source.get("time") or {}
+        for key in ("created", "start", "updated", "completed"):
+            value = times.get(key)
+            if value is None:
+                continue
+            try:
+                ms = float(value)
+            except (TypeError, ValueError):
+                continue
+            # OpenCode uses milliseconds.
+            return ms / 1000.0 if ms > 1_000_000_000_000 else ms
+    # Some harnesses put timestamps at top level.
+    for key in ("created_at", "timestamp"):
+        value = message.get(key)
+        if isinstance(value, str):
+            stamp = iso_to_epoch(value)
+            if stamp:
+                return stamp
+    return None
+
+
 def _looks_like_a_test_run(call: str) -> bool:
     return bool(re.search(r"\b(pytest|ruff|mypy|npm (run )?test|go test|cargo test|jest|vitest)\b", call))
 
@@ -184,9 +210,11 @@ def signals_for(job: dict[str, Any], events: list[dict[str, Any]], messages: lis
     for message in messages:
         for part in message_parts(message):
             ptype = part.get("type")
-            if ptype == "text" and str(part.get("text") or "").strip():
+            if ptype in ("text", "reasoning") and str(part.get("text") or part.get("reasoning") or "").strip():
                 when = _tool_started_ms(part)
                 when_s = (float(when) / 1000.0) if when is not None else None
+                if when_s is None:
+                    when_s = _message_epoch(message)
                 if when_s and started and when_s < started:
                     pass
                 elif first_word_at is None:

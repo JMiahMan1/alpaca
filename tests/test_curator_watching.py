@@ -160,6 +160,15 @@ def test_first_word_over_45_seconds(tmp_path: Path) -> None:
     assert any(s.kind == "slow_first_word" for s in signals)
 
 
+def test_first_word_uses_message_time_when_part_has_no_time(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job = _job(store, tmp_path)
+    msg = {"type": "assistant", "time": {"created": (1778198400.0 + 60) * 1000}, "parts": [{"type": "text", "text": "hello"}]}
+    events = store.fetchall("SELECT type, created_at FROM job_events WHERE job_id='job-1' ORDER BY sequence ASC")
+    signals = signals_for(job, events, [msg], now=1778198400.0 + 120)
+    assert any(s.kind == "slow_first_word" for s in signals)
+
+
 def test_collects_facts_with_page_names_and_test_lines(tmp_path: Path) -> None:
     """A test that waits for a name the page does not have: facts show real names."""
     store = _store(tmp_path)
