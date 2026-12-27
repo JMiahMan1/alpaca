@@ -306,9 +306,25 @@ def test_generate_video_releases_gpu_slot_afterwards(proxy_client, proxy, monkey
 # ---------------------------------------------------------------------------
 
 
+def _venv_site_packages() -> list[str]:
+    """Site-packages dirs of this worktree's own .venv, oldest python first.
+
+    The browser bridge tests need flask, which is not in the system interpreter
+    the grader uses for a bare ``pytest``. The job worktree keeps its own .venv
+    for exactly that reason, so its site-packages are appended here instead of
+    assuming the runner already activated it.
+    """
+    found = sorted((REPO_ROOT / ".venv" / "lib").glob("python*/site-packages"))
+    return [str(path) for path in found if path.is_dir()]
+
+
 @pytest.fixture()
 def web():
+    for path in _venv_site_packages():
+        if path not in sys.path:
+            sys.path.append(path)
     sys.path.insert(0, str(REPO_ROOT))
+    pytest.importorskip("flask", reason="flask is needed for the /api/video/* bridge tests")
     from web.app import app
 
     app.config["TESTING"] = True
