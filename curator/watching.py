@@ -51,9 +51,8 @@ MAX_FACTS_CHARS = 36000
 TEST_LINES_AROUND = 12
 #: The actions an answer may pick.
 ACTIONS = ("tell_job", "other_model", "leave_alone")
-#: Event names of a test run, a commit, and a hint.
-_VERIFIED = ("VERIFICATION_PASSED", "CHECKS_PASSED", "TESTS_PASSED")
-_EDIT_TOOLS = ("edit", "write", "patch", "multiedit")
+#: Tool names that count as an edit (a real change, not just looking).
+_EDIT_TOOLS = {"edit", "write", "patch", "multiedit", "apply_patch"}
 
 
 # ---------------------------------------------------------------- the signals
@@ -95,6 +94,26 @@ def _failing_result(part: dict[str, Any]) -> str | None:
     return None
 
 
+def _passed_test_result(part: dict[str, Any]) -> bool:
+    """True when this tool part looks like a test command that passed."""
+    signature = _tool_signature(part)
+    if signature is None:
+        return False
+    call = signature[0]
+    if not _looks_like_a_test_run(call):
+        return False
+    state = part.get("state") or {}
+    if str(state.get("status") or "") != "completed":
+        return False
+    output = str(state.get("output") or "")
+    if not output and isinstance(state.get("content"), list):
+        output = "".join(str(item.get("text") or "") for item in state["content"] if isinstance(item, dict))
+    lowered = output.lower()
+    if "failed" in lowered or "traceback" in lowered or "error" in lowered:
+        return False
+    return "passed" in lowered or "ok" in lowered
+
+
 def _failure_key(output: str) -> str:
     """The part of a failure that names the same failure again (a line number may move)."""
     lines = [line.strip() for line in output.splitlines() if line.strip()]
@@ -102,6 +121,21 @@ def _failure_key(output: str) -> str:
         if re.match(r"^(FAILED|E\s|AssertionError|Traceback|error)", line):
             return " ".join(line.split())[:200]
     return " ".join((lines[0] if lines else "").split())[:200]
+
+
+def _attempt_started(events: list[dict[str, Any]]) -> float:
+    """Start of the present attempt (latest), falling back to job start."""
+    for row in reversed(events):
+        if row.get("type") in ("ATTEMPT_STARTED", "JOB_STARTED"):
+            stamp = _event_epoch(row)
+            if stamp:
+                return stamp
+    for row in events:
+        if row.get("type") == "JOB_STARTED":
+            stamp = _event_epoch(row)
+            if stamp:
+                return stamp
+    return 0.0
 
 
 def signals_for(job: dict[str, Any], events: list[dict[str, Any]], messages: list[dict[str, Any]],
@@ -114,11 +148,21 @@ def signals_for(job: dict[str, Any], events: list[dict[str, Any]], messages: lis
     found: list[Signal] = []
     job_id = str(job.get("id") or "")
 
-    # 1. No commit and no passed test for ten minutes.
-    started = _event_epoch(next((row for row in events if row.get("type") == "JOB_STARTED"), {})) or 0.0
+    # 1. No commit and no passed test for ten minutes (this attempt).
+    started = _attempt_started(events)
     moved = [stamp for row in events
-             if row.get("type") == "COMMIT" or row.get("type") in _VERIFIED
-             if (stamp := _event_epoch(row))]
+             if row.get("type") == "COMMIT"
+             if (stamp := _event_epoch(row)) and stamp >= started]
+    passed_test_at: float | None = None
+    for message in messages:
+        for part in message_parts(message):
+            if part.get("type") == "tool" and _passed_test_result(part):
+                when = _tool_started_ms(part)
+                when_s = (float(when) / 1000.0) if when is not None else None
+                if when_s and (not started or when_s >= started):
+                    passed_test_at = max(passed_test_at or 0.0, when_s)
+    if passed_test_at:
+        moved.append(passed_test_at)
     since = max(moved) if moved else started
     if since and now - since >= QUIET_WORK_S:
         found.append(Signal(
@@ -132,14 +176,27 @@ def signals_for(job: dict[str, Any], events: list[dict[str, Any]], messages: lis
     reads_in_a_row = 0
     worst_reads = 0
     first_word_at: float | None = None
+    edits_since_failure: dict[str, int] = {}
     for message in messages:
         for part in message_parts(message):
-            if part.get("type") == "text" and str(part.get("text") or "").strip() and first_word_at is None:
-                first_word_at = (_tool_started_ms(part) or 0.0) / 1000.0 or None
-            if part.get("type") != "tool":
+            ptype = part.get("type")
+            if ptype == "text" and str(part.get("text") or "").strip():
+                when = _tool_started_ms(part)
+                when_s = (float(when) / 1000.0) if when is not None else None
+                if when_s and started and when_s < started:
+                    pass
+                elif first_word_at is None:
+                    # Use timestamp when available, else treat as "now seen" (after start).
+                    first_word_at = when_s if when_s else (started + 1.0 if started else now)
+            if ptype != "tool":
                 continue
             tool = str(part.get("tool") or part.get("name") or "")
             signature = _tool_signature(part)
+            # Only count tool calls from this attempt when we know the attempt start.
+            when = _tool_started_ms(part)
+            when_s = (float(when) / 1000.0) if when is not None else None
+            if started and when_s is not None and when_s < started:
+                continue
             if signature is not None:
                 commands[signature] = commands.get(signature, 0) + 1
             if _looks_like_a_read(tool):
@@ -147,11 +204,22 @@ def signals_for(job: dict[str, Any], events: list[dict[str, Any]], messages: lis
                 worst_reads = max(worst_reads, reads_in_a_row)
             elif tool in _EDIT_TOOLS:
                 reads_in_a_row = 0
+                # An edit means the next failure is a new attempt, not the same stuck one.
+                for key in list(failures.keys()):
+                    edits_since_failure[key] = edits_since_failure.get(key, 0) + 1
             output = _failing_result(part)
             if output and _looks_like_a_test_run(signature[0] if signature else tool):
                 key = _failure_key(output)
                 if key:
-                    failures[key] = failures.get(key, 0) + 1
+                    # Same failure only counts when there was no edit in between.
+                    if edits_since_failure.get(key, 0) > 0:
+                        failures[key] = 1
+                        edits_since_failure[key] = 0
+                    else:
+                        failures[key] = failures.get(key, 0) + 1
+            elif tool in _EDIT_TOOLS:
+                # already handled above
+                pass
     repeated_failure = max(failures.items(), key=lambda item: item[1], default=None)
     if repeated_failure and repeated_failure[1] >= SAME_FAILURE_TIMES:
         found.append(Signal(
@@ -170,7 +238,7 @@ def signals_for(job: dict[str, Any], events: list[dict[str, Any]], messages: lis
             f"{worst_reads} reads or searches in a row without an edit",
         ))
 
-    # 5. A first word over 45 seconds.
+    # 5. A first word over 45 seconds (this attempt).
     if started and first_word_at and first_word_at - started > FIRST_WORD_LIMIT_S:
         found.append(Signal(
             "slow_first_word",
@@ -583,16 +651,17 @@ def watch_job(store: Store, harness: Any, job: dict[str, Any], *, now: float | N
         return None
     signal = found[0]
     allowed, why_not = may_hint(store, job_id, now)
+    at = __import__("datetime").datetime.fromtimestamp(now, __import__("datetime").timezone.utc).isoformat().replace("+00:00", "Z")
     record: dict[str, Any] = {
         "job_id": job_id,
         "signal": signal.as_dict(),
-        "at": __import__("datetime").datetime.fromtimestamp(now, __import__("datetime").timezone.utc).isoformat().replace("+00:00", "Z"),
+        "at": at,
     }
     if not allowed:
         record["action"] = "leave_alone"
         record["cause"] = why_not
         record["evidence"] = signal.detail
-        store.append_event(job_id, "WATCH_HINT", {"kind": "skipped", **record})
+        store.append_event(job_id, "WATCH_HINT", {"kind": "skipped", **record}, now=at)
         return record
 
     facts = collect_facts(job, signal, messages, worktree, session_id=session_id)
@@ -608,7 +677,7 @@ def watch_job(store: Store, harness: Any, job: dict[str, Any], *, now: float | N
         record["action"] = "leave_alone"
         record["cause"] = "no orchestrator model is available"
         record["evidence"] = signal.detail
-        store.append_event(job_id, "WATCH_HINT", {"kind": "no_model", **record})
+        store.append_event(job_id, "WATCH_HINT", {"kind": "no_model", **record}, now=at)
         return record
 
     raw = ask_orchestrator(harness, facts, working, earlier, model=model, cwd=worktree)
@@ -618,7 +687,7 @@ def watch_job(store: Store, harness: Any, job: dict[str, Any], *, now: float | N
         record["cause"] = verdict.reason
         record["evidence"] = signal.detail
         record["refused"] = verdict.reason
-        store.append_event(job_id, "WATCH_HINT", {"kind": "refused", **record})
+        store.append_event(job_id, "WATCH_HINT", {"kind": "refused", **record}, now=at)
         return record
 
     record.update(verdict.as_dict())
@@ -633,11 +702,11 @@ def watch_job(store: Store, harness: Any, job: dict[str, Any], *, now: float | N
             (f"orchestrator suggests another model: {verdict.cause[:300]}", job_id),
         )
         store.append_event(job_id, "JOB_NEEDS_ATTENTION", {"reason": "watch_other_model", "cause": verdict.cause})
-    store.append_event(job_id, "WATCH_HINT", {"kind": "verdict", **record})
+    store.append_event(job_id, "WATCH_HINT", {"kind": "verdict", **record}, now=at)
     return record
 
 
-def watch_running_jobs(store: Store, harness: Any, *, now: float | None = None) -> list[dict[str, Any]]:
+def watch_running_jobs(store: Store, harness: Any, *, now: float | None = None, model: str | None = None) -> list[dict[str, Any]]:
     """Housekeeping pass: look at running jobs that show a stall shape."""
     rows = store.fetchall(
         "SELECT * FROM jobs WHERE state='running' ORDER BY updated_at ASC"
@@ -645,7 +714,7 @@ def watch_running_jobs(store: Store, harness: Any, *, now: float | None = None) 
     out: list[dict[str, Any]] = []
     for job in rows:
         try:
-            record = watch_job(store, harness, job, now=now)
+            record = watch_job(store, harness, job, now=now, model=model)
         except Exception as exc:  # never break housekeeping
             log.warning("watching job %s failed: %s", job.get("id"), exc)
             continue

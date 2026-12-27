@@ -94,11 +94,52 @@ def test_same_command_three_times_is_found(tmp_path: Path) -> None:
     assert any(s.kind == "same_command" for s in signals)
 
 
+def test_same_failure_after_edit_is_not_counted_as_same(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job = _job(store, tmp_path)
+    failure = "FAILED tests/test_views.py::test_six_views - AssertionError: waited for 6 views at once\n"
+    messages = [
+        _msg(_tool("bash", {"command": "pytest -q tests/test_views.py"}, output=failure, status="completed")),
+        _msg(_tool("bash", {"command": "pytest -q tests/test_views.py"}, output=failure, status="completed")),
+        _msg(_tool("edit", {"filePath": "web/app.py"}, output="ok")),
+        _msg(_tool("bash", {"command": "pytest -q tests/test_views.py"}, output=failure, status="completed")),
+    ]
+    signals = signals_for(job, [], messages, now=1_800_000_000.0)
+    assert not any(s.kind == "same_test_failing" for s in signals)
+
+
+def test_same_command_different_result_is_not_counted(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job = _job(store, tmp_path)
+    messages = [
+        _msg(_tool("bash", {"command": "npm run build"}, output="error: missing import\n", status="error")),
+        _msg(_tool("bash", {"command": "npm run build"}, output="error: other thing\n", status="error")),
+        _msg(_tool("bash", {"command": "npm run build"}, output="error: third thing\n", status="error")),
+    ]
+    signals = signals_for(job, [], messages, now=1_800_000_000.0)
+    assert not any(s.kind == "same_command" for s in signals)
+
+
 def test_no_commit_or_test_for_ten_minutes(tmp_path: Path) -> None:
     store = _store(tmp_path)
     job = _job(store, tmp_path)
     # JOB_STARTED was at 2026-05-08T00:00:00Z (epoch 1778198400)
     signals = signals_for(job, store.fetchall("SELECT type, created_at FROM job_events WHERE job_id='job-1' ORDER BY sequence ASC"), [], now=1778198400.0 + 601)
+    assert any(s.kind == "no_commit_or_test" for s in signals)
+
+
+def test_no_commit_signal_uses_present_attempt_not_old_start(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job = _job(store, tmp_path)
+    # Old job start long ago, but a new attempt started just now.
+    store.append_event("job-1", "ATTEMPT_STARTED", {"attempt": 2}, now="2026-05-08T03:00:00Z")
+    events = store.fetchall("SELECT type, created_at FROM job_events WHERE job_id='job-1' ORDER BY sequence ASC")
+    # Only 5 minutes since the new attempt: should NOT fire.
+    now = 1778209200.0 + 300  # 2026-05-08T03:05:00Z
+    signals = signals_for(job, events, [], now=now)
+    assert not any(s.kind == "no_commit_or_test" for s in signals)
+    # 11 minutes since new attempt: should fire.
+    signals = signals_for(job, events, [], now=1778209200.0 + 661)
     assert any(s.kind == "no_commit_or_test" for s in signals)
 
 
@@ -274,3 +315,60 @@ def test_previous_hint_is_shown_to_model(tmp_path: Path) -> None:
     assert "old cause" in prompt
     assert "do X" in prompt
     assert "What was already tried" in prompt
+
+
+def test_real_loop_hints_once_and_refuses_wrong_quote(tmp_path: Path) -> None:
+    """Through the real housekeeping entry: stuck job gets one hint; bad quote is refused."""
+    store = _store(tmp_path)
+    job = _job(store, tmp_path, brief="1. Fix the status card\n")
+    worktree = Path(job["worktree"])
+    (worktree / "web").mkdir()
+    (worktree / "web" / "page.html").write_text('<div data-testid="status-card">ok</div>\n', encoding="utf-8")
+
+    harness = FakeHarness(worktree=str(worktree))
+    harness.add_session("ses-1", directory=str(worktree), updated_epoch=1778198400.0)
+    harness.chat_history["ses-1"] = [
+        _msg(_tool("read", {"filePath": f"web/file{n}.py"}, output=f"content {n}"))
+        for n in range(16)
+    ]
+    # First answer: wrong quote -> refused, no message delivered.
+    harness.probe_responses = [CommandResult(
+        ["probe"], 0,
+        json.dumps({
+            "cause": "keeps reading",
+            "evidence": "this line is not in the facts at all",
+            "action": "tell_job",
+            "hint": ["edit the file"],
+        }),
+        "",
+    )]
+    from curator.watching import watch_running_jobs
+    records = watch_running_jobs(store, harness, now=1778198400.0 + 700, model="made-up-model")
+    assert len(records) == 1
+    assert records[0]["action"] == "leave_alone"
+    assert "not in the facts" in records[0]["cause"]
+    assert harness.synthetic == []
+
+    # Second pass after interval: correct quote -> hint delivered exactly once.
+    evidence = 'read [completed] {"filePath": "web/file15.py"}'
+    harness.probe_responses = [CommandResult(
+        ["probe"], 0,
+        json.dumps({
+            "cause": "the worker keeps reading and never edits",
+            "evidence": evidence,
+            "action": "tell_job",
+            "hint": ["Open web/page.html and make the needed edit.", "Run the test once.", "Commit the fix."],
+        }),
+        "",
+    )]
+    records = watch_running_jobs(store, harness, now=1778198400.0 + 700 + 601, model="made-up-model")
+    assert len(records) == 1
+    assert records[0]["action"] == "tell_job"
+    assert len(harness.synthetic) == 1
+    assert "Open web/page.html" in harness.synthetic[0]["text"]
+
+    # Third pass: limit/interval means no second delivery.
+    records = watch_running_jobs(store, harness, now=1778198400.0 + 700 + 602, model="made-up-model")
+    assert len(records) == 1
+    assert records[0]["action"] == "leave_alone"
+    assert len(harness.synthetic) == 1
