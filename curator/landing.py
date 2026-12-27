@@ -49,7 +49,7 @@ SAME_WORK_BACK = 3
 
 _UNCHANGED = ", and nothing was changed since"
 
-Fetch = Callable[[str], Any]
+Fetch = Callable[..., Any]
 SendBack = Callable[[dict[str, Any], str, list[str]], None]
 
 
@@ -63,8 +63,13 @@ def repositories() -> dict[str, str]:
     return found
 
 
-def read_github(path: str) -> Any:
-    request = urllib.request.Request("https://api.github.com" + path, headers={"Accept": "application/vnd.github+json"})
+def read_github(path: str, method: str = "GET", data: Any = None) -> Any:
+    headers = {"Accept": "application/vnd.github+json"}
+    body = None
+    if method == "POST" and data is not None:
+        body = json.dumps(data).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request("https://api.github.com" + path, data=body, headers=headers, method=method)
     with urllib.request.urlopen(request, timeout=30) as answer:
         return json.load(answer)
 
@@ -245,10 +250,19 @@ class Landing:
                 # Once more on the newest base: a test that fails now and then is not this work's fault.
                 self.store.execute("UPDATE landings SET tries=1 WHERE job_id=?", (row["job_id"],))
                 return self._set(row, "waiting", "the checks failed once and run again")
-            return self._back(row, "the checks failed twice", [self._why(repo, run) for run in red[:3]])
+            # Read each failed check's log: failing test names and the last 60
+            # lines. A check that also fails on the base branch is reported as
+            # such, not blamed on the job.
+            base_runs = {str(run.get("name") or ""): run for run in self._runs(repo, str(row["base_sha"] or ""))}
+            points = [self._why(repo, run, base_runs.get(str(run.get("name") or ""))) for run in red[:3]]
+            return self._back(row, "the checks failed twice", points)
         if not runs and age > NO_CHECKS_S:
+            # No checks started: try to start the workflow by hand before
+            # asking a person. The first time, dispatch a workflow run and
+            # look again; only then stop.
             if any(event.get("sha") == row["sha"] and event.get("detail") == _SENT_AGAIN for event in self._events(row["job_id"])):
                 return self._stop(row, "no checks started for it, twice")
+            self._start_workflow(repo, row)
             return self._set(row, "waiting", _SENT_AGAIN)  # merged anew: a new commit, so GitHub hears of it again
         if not runs or any(run.get("status") != "completed" for run in runs):
             return self._stop(row, "its checks do not finish") if age > TOO_LONG_S else None
@@ -256,6 +270,18 @@ class Landing:
             return None
         self._push(row)
         return None
+
+    def _start_workflow(self, repo: str, row: dict[str, Any]) -> None:
+        """Try to start a check workflow by hand via GitHub workflow dispatch."""
+        try:
+            workflows = self.fetch(f"/repos/{repo}/actions/workflows") or {}
+            for wf in workflows.get("workflows") or []:
+                if str(wf.get("state") or "") == "active":
+                    self.fetch(f"/repos/{repo}/actions/workflows/{wf['id']}/dispatches",
+                               method="POST", data={"ref": row["base"]})
+                    break
+        except Exception as exc:  # the name alone still helps
+            log.info("could not start a workflow by hand: %s", str(exc)[:200])
 
     def _push(self, row: dict[str, Any]) -> None:
         folder, base = self._folder(row), row["base"]
@@ -276,16 +302,52 @@ class Landing:
     def _runs(self, repo: str, sha: str) -> list[dict[str, Any]]:
         return list(self.fetch(f"/repos/{repo}/commits/{sha}/check-runs?per_page=100").get("check_runs") or [])
 
-    def _why(self, repo: str, run: dict[str, Any]) -> str:
-        lines = []
+    def _why(self, repo: str, run: dict[str, Any], base_run: dict[str, Any] | None = None) -> str:
+        name = str(run.get("name") or "a check")
+        # A check that also fails on the base branch is not this job's fault.
+        if base_run and base_run.get("conclusion") in _RED:
+            return f"The check \"{name}\" also fails on the base branch before this work is merged; it is not this job's fault."
+
+        # Read the full check run for its output log.
+        output = ""
+        try:
+            full = self.fetch(f"/repos/{repo}/check-runs/{run['id']}") or {}
+            out = full.get("output") or {}
+            output = str(out.get("text") or "")
+        except Exception:
+            pass
+
+        # Failing test names from the log.
+        failing: list[str] = []
+        for line in output.splitlines():
+            upper = line.upper()
+            if "FAILED" in upper:
+                for token in line.split():
+                    if "::" in token or (token.endswith(".py") and "FAILED" in upper):
+                        failing.append(token.strip())
+                        break
+        failing = list(dict.fromkeys(failing))
+
+        # Last 60 lines of the check log.
+        tail_lines = output.splitlines()[-60:]
+        tail = "\n".join(tail_lines)
+
+        msg = f'The check "{name}" fails on this work merged with the newest base.'
+        if failing:
+            msg += f" Failing tests: {', '.join(failing[:10])}."
+        if tail:
+            msg += f" Last lines of the check log: {tail}"
+        msg += " Find out why with the project's own tests and repair the cause, not the test."
+
+        # Also include failure annotations.
         try:
             for note in self.fetch(f"/repos/{repo}/check-runs/{run['id']}/annotations"):
                 if note.get("annotation_level") == "failure":
-                    lines.append(f"{note.get('path')}:{note.get('start_line')} {str(note.get('message'))[:600]}")
-        except Exception as exc:  # the name alone still helps
-            log.info("no details for a failed check: %s", str(exc)[:200])
-        return f"The check \"{run.get('name')}\" fails on this work merged with the newest base. Find out why with the" \
-               " project's own tests and repair the cause, not the test. " + " | ".join(lines[:6])
+                    msg += f" {note.get('path')}:{note.get('start_line')} {str(note.get('message'))[:200]}"
+        except Exception:
+            pass
+
+        return msg
 
     def _folder(self, row: dict[str, Any]) -> str:
         job = self.store.fetchone("SELECT worktree FROM jobs WHERE id=?", (row["job_id"],)) or {}
