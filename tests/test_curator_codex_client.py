@@ -407,6 +407,43 @@ def test_session_tokens_returns_total(monkeypatch, tmp_path):
     assert total == 120
 
 
+def test_codex_session_summary_reads_real_format(monkeypatch, tmp_path):
+    """Assert list_sessions and session_detail work with the repo's recorded rollout format.
+    See tests/test_curator_harness_history.py::test_codex_session_summary_filters_types_and_reads_cwd.
+    """
+    monkeypatch.setattr("history_reader.HISTORY_ROOT", tmp_path / "history")
+    root = tmp_path / "history" / "codex"
+    root.mkdir(parents=True)
+    rows = [
+        {"type": "session_meta", "payload": {"id": "codex-sess-1", "timestamp": "2026-12-23T09:00:00Z", "cwd": str(tmp_path), "model_provider": "openai"}},
+        {"type": "turn_context", "payload": {"model": "gpt-5-codex"}},
+        {"type": "response_item", "timestamp": "2026-12-23T09:01:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "do thing"}]}},
+        {"type": "response_item", "timestamp": "2026-12-23T09:02:00Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}},
+        {"type": "response_item", "timestamp": "2026-12-23T09:02:30Z", "payload": {"type": "function_call", "name": "ls", "arguments": "{}"}},
+        {"type": "response_item", "timestamp": "2026-12-23T09:02:31Z", "payload": {"type": "function_call_output", "output": "ok"}},
+        {"type": "response_item", "timestamp": "2026-12-23T09:02:32Z", "payload": {"type": "reasoning", "summary": []}},
+        {"type": "event_msg", "payload": {"type": "token_count"}},
+        {"type": "response_item", "timestamp": "2026-12-23T09:03:00Z", "payload": {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "system"}]}},
+    ]
+    (root / "rollout-2026-12-23T09-00-00-abc123.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in rows), encoding="utf-8"
+    )
+    sessions = client.list_sessions(cwd=str(tmp_path))
+    assert len(sessions) == 1
+    session = sessions[0]
+    assert session.id == "codex-sess-1"
+    assert session.message_count == 2
+    assert session.directory == str(tmp_path)
+    assert session.started is not None
+    assert session.last_used is not None
+    assert session.model == "gpt-5-codex"
+    detail = client.session_detail("codex-sess-1", cwd=str(tmp_path))
+    assert detail is not None
+    assert detail["id"] == "codex-sess-1"
+    assert any(p["type"] == "text" and "do thing" in p["text"] for p in detail["messages"])
+    assert any(p["type"] == "text" and "done" in p["text"] for p in detail["messages"])
+
+
 def test_delete_session_removes_file(monkeypatch, tmp_path):
     _setup_fake(monkeypatch, tmp_path, "good")
     client = CodexClient()
