@@ -597,3 +597,67 @@ def test_landing_keeps_to_its_share_of_the_calls(three, monkeypatch):
     assert len(three.landing._calls) == 1 and set(states(three).values()) == {"checks"}
     three.later(3700)
     assert len(three.landing._calls) == 1, "it goes on when the hour is over"
+
+
+def test_disjoint_flakes_retry_until_green_instead_of_sending_back(world):
+    """Two unrelated one-off flakes on different tests must not count as 'failed twice'."""
+    script = [
+        ("failure", [{"annotation_level": "failure", "path": "e2e/photo.spec.ts", "start_line": 20, "message": "photo flake"}]),
+        ("failure", [{"annotation_level": "failure", "path": "e2e/chat.spec.ts", "start_line": 75, "message": "chat flake"}]),
+        ("success", []),
+    ]
+    seen_shas: dict[str, int] = {}
+
+    def github(path):
+        if "/annotations" in path:
+            run_id = int(path.split("/check-runs/")[1].split("/")[0])
+            return script[run_id - 1][1]
+        sha = path.split("/commits/")[1].split("/")[0]
+        landing = world.store.fetchone("SELECT merged_sha FROM landings") or {}
+        if sha != landing.get("merged_sha"):
+            return {"check_runs": [{"id": 99, "name": "hermetic", "status": "completed", "conclusion": "success"}]}
+        idx = seen_shas.setdefault(sha, len(seen_shas))
+        conclusion = script[min(idx, len(script) - 1)][0]
+        return {"check_runs": [{"id": idx + 1, "name": "hermetic", "status": "completed", "conclusion": conclusion}]}
+
+    world.landing.fetch = github
+    world.landing.tick()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("GIT_COMMITTER_DATE", "2030-01-01T00:00:00Z")
+        world.later()  # run 1 fails photo.spec.ts -> retry (tries=1)
+        assert world.state == "waiting" and not world.sent_back
+        world.later()  # pushes run 2
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("GIT_COMMITTER_DATE", "2030-01-02T00:00:00Z")
+        world.later()  # run 2 fails chat.spec.ts (different test!) -> retry (tries=2)
+        assert world.state == "waiting" and not world.sent_back
+        world.later()  # pushes run 3
+    world.later()  # run 3 succeeds -> merged!
+    assert world.state == "merged" and not world.sent_back
+
+
+def test_disjoint_flakes_still_cap_at_max_disjoint_retries(world):
+    """Even disjoint flakes stop retrying after MAX_DISJOINT_RETRIES so a broken repo cannot loop forever."""
+    seen_shas: dict[str, int] = {}
+
+    def github(path):
+        if "/annotations" in path:
+            run_id = int(path.split("/check-runs/")[1].split("/")[0])
+            return [{"annotation_level": "failure", "path": f"e2e/flake_{run_id}.spec.ts", "start_line": 1, "message": f"flake {run_id}"}]
+        sha = path.split("/commits/")[1].split("/")[0]
+        landing = world.store.fetchone("SELECT merged_sha FROM landings") or {}
+        if sha != landing.get("merged_sha"):
+            return {"check_runs": [{"id": 99, "name": "hermetic", "status": "completed", "conclusion": "success"}]}
+        idx = seen_shas.setdefault(sha, len(seen_shas))
+        return {"check_runs": [{"id": idx + 1, "name": "hermetic", "status": "completed", "conclusion": "failure"}]}
+
+    world.landing.fetch = github
+    world.landing.tick()
+    for day in range(1, 10):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("GIT_COMMITTER_DATE", f"2030-01-0{day}T00:00:00Z")
+            world.later()
+        if world.state == "sent back":
+            break
+    assert world.state == "sent back"
+    assert len(seen_shas) == landing_module.MAX_DISJOINT_RETRIES + 1

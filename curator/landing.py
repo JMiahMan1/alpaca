@@ -51,6 +51,9 @@ _FINISHED = ("accepted_with_fixes", "committed_and_pushed")
 _PROTECTED = ".github/workflows/"
 #: The same commit goes back this often; then a person looks at it.
 SAME_WORK_BACK = 3
+#: At most this many retries when each landing failure hits a different test
+#: (disjoint flakes); a test that fails twice still sends the work back at once.
+MAX_DISJOINT_RETRIES = 3
 #: So many commits of the base are asked which tests fail there, newest first, when a run is missing.
 BASE_COMMITS = 5
 #: GitHub keeps ten notes of a kind per step: with ten there may be failures that nobody named.
@@ -337,17 +340,27 @@ class Landing:
         if red:
             blamed, left_out, pending, unsure = self._blame(row, red)
             if blamed:
+                current_sigs = _failure_signatures(blamed)
                 if len(rows) > 1:
                     self.store.maintenance_set("landing_together:" + repo, str(len(rows) // 2))
                     self._remove_branch(row, self._folder(row))
                     for one in rows:
                         self._set(one, "waiting", f"the checks failed for {len(rows)} pieces of work together: tried in halves",
-                                  {"failing": [name for _, tests in blamed for name in tests][:20]}, tries=1)
+                                  {"failing": [name for _, tests in blamed for name in tests][:20],
+                                   "failing_sigs": sorted(current_sigs)[:40]}, tries=1)
                     return
-                if not row["tries"]:
+                tries = int(row["tries"] or 0)
+                if not tries:
                     # Once more on the newest base: a test that fails now and then is not this work's fault.
                     self._remove_branch(row, self._folder(row))
-                    return self._set(row, "waiting", "the checks failed once and run again", tries=1)
+                    return self._set(row, "waiting", "the checks failed once and run again",
+                                     {"failing_sigs": sorted(current_sigs)[:40]}, tries=1)
+                prior_sigs = self._seen_failure_signatures(row)
+                if prior_sigs and not (current_sigs & prior_sigs) and tries < MAX_DISJOINT_RETRIES:
+                    # A different test failed than on earlier try(s): neither has failed twice yet.
+                    self._remove_branch(row, self._folder(row))
+                    return self._set(row, "waiting", "a different check failed once and runs again",
+                                     {"failing_sigs": sorted(current_sigs)[:40]}, tries=tries + 1)
                 if pending and age < BASE_WAIT_S:
                     return  # The base branch's own run may still show the same failures.
                 points = [self._why(repo, run, tests, unsure) for run, tests in blamed[:3]]
@@ -365,6 +378,19 @@ class Landing:
             return None
         self._push(rows, merge_note, left_out)
         return None
+
+    def _seen_failure_signatures(self, row: dict[str, Any]) -> set[str]:
+        """Normalized failure signatures already seen during this landing cycle for ``row['sha']``."""
+        seen: set[str] = set()
+        for event in reversed(self._events(row["job_id"])):
+            if event.get("state") == "sent back":
+                break
+            if event.get("sha") != row["sha"]:
+                continue
+            for sig in event.get("failing_sigs") or ():
+                if sig:
+                    seen.add(str(sig))
+        return seen
 
     @staticmethod
     def _each(rows: list[dict[str, Any]], step: Callable[[dict[str, Any]], None]) -> None:
@@ -620,6 +646,23 @@ def _test_name(line: str) -> str:
 def _any_size(name: str) -> str:
     """The test without the screen size it ran on: "[hermetic-mobile] > file > title"."""
     return re.sub(r"^\[[^\]]*\] \u203a ", "", name)
+
+
+def _failure_signatures(blamed: list[tuple[dict[str, Any], list[str]]]) -> set[str]:
+    """Normalized failure identities for one landing check run.
+
+    Named tests strip their viewport prefix so the same test failing on desktop
+    and then mobile counts as failing twice, while two unrelated tests flaking
+    once each do not. A check without named tests falls back to its check name.
+    """
+    sigs: set[str] = set()
+    for run, tests in blamed:
+        if tests:
+            for name in tests:
+                sigs.add(_any_size(name))
+        else:
+            sigs.add(f"check:{run.get('name') or ''}")
+    return sigs
 
 
 def _playwright_failures(summary: str) -> list[str] | None:
