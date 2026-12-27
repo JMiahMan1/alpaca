@@ -370,7 +370,6 @@ class ProbeRunner:
             "nvidia": ("NVIDIA_BASE_URL", "NVIDIA_API_KEY"),
             "orcarouter": ("ORCAROUTER_BASE_URL", "ORCAROUTER_API_KEY"),
             "opencode_zen": ("OPENCODE_ZEN_BASE_URL", "OPENCODE_ZEN_API_KEY"),
-            "cline_pass": ("CLINE_BASE_URL", "CLINE_API_KEY"),
             "cloudflare": ("CLOUDFLARE_BASE_URL", "CLOUDFLARE_API_TOKEN"),
             "huggingface": ("HUGGINGFACE_BASE_URL", "HUGGING_FACE_TOKEN"),
         }
@@ -390,7 +389,6 @@ class ProbeRunner:
             "nvidia": "https://integrate.api.nvidia.com/v1",
             "orcarouter": "https://api.orcarouter.ai/v1",
             "opencode_zen": "https://opencode.ai/zen/v1",
-            "cline_pass": "https://api.cline.bot/v1",
             "huggingface": "https://router.huggingface.co/v1",
         }
         if os.environ.get("CLOUDFLARE_ACCOUNT_ID"):

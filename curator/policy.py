@@ -45,13 +45,11 @@ LOCAL_ADAPTER = "local_proxy"
 # The only initially allowed paid last resorts, in order (section 6.2).
 PAID_LAST_RESORTS: tuple[tuple[str, str], ...] = (
     ("openrouter", "openrouter/deepseek/deepseek-v4.1-flash-1017"),
-    ("cline_pass", "cline-pass/cline-pass/deepseek-v4.1-flash-1017"),
 )
 
 # Observed 2026-12-02 prices per million tokens, re-read before dispatch.
 PAID_LAST_RESORT_PRICES: dict[str, tuple[int, int]] = {
     "openrouter/deepseek/deepseek-v4.1-flash-1017": (20_000, 200_000),  # $0.02 in / $0.20 out
-    "cline-pass/cline-pass/deepseek-v4.1-flash-1017": (150_000, 600_000),  # $0.15 in / $0.60 out
 }
 
 # Exclusion reason codes. A score can never explain away an exclusion.
@@ -379,16 +377,9 @@ class Selection:
         return self.ranked[0] if self.ranked else None
 
 
-def is_kimi_on_cline(native_id: str, provider: str) -> bool:
-    """Kimi on Cline is denied unconditionally, whatever a caller requests."""
-    return provider == "cline_pass" and "kimi" in native_id.lower()
-
-
 def is_denied(native_id: str, provider: str, owner_scope: str = "", quota_group: str = "") -> str | None:
     """Deny rules keyed by route and credential scope; returns a reason or None."""
     normalized = provider.replace("-", "_")
-    if is_kimi_on_cline(native_id, normalized):
-        return "kimi_on_cline_denied"
     if owner_scope == "agy" and normalized == "google":
         return "google_one_scope_forbidden"
     return None
@@ -896,8 +887,7 @@ def select(
     reasons: list[str] = list(caveat_notes)
     reasons += [f"{c.route.get('native_id')} asked last: {last_choice[str(c.route.get('id'))]}" for c in late]
     if requested:
-        # A caller may request a native model, but a paid first model and the
-        # Cline Kimi ban still bite.
+        # A caller may request a native model, but a paid first model still bites.
         match = [candidate for candidate in ranked if candidate.route.get("native_id") == requested]
         if not match:
             denial = next((item for item in excluded if item.native_id == requested), None)
@@ -924,7 +914,7 @@ def select(
     disposition, detail = "not_requested", "free_only constraint"
     if not constraints.free_only and paid_ranked:
         # The allowed paid last resorts are tried in the fixed table order,
-        # never in strength order: OpenRouter DeepSeek, then Cline DeepSeek.
+        # never in strength order: OpenRouter DeepSeek.
         ordered_paid = sorted(
             paid_ranked,
             key=lambda candidate: is_paid_last_resort(

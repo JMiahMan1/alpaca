@@ -166,8 +166,8 @@ def build_api(
 ) -> CuratorAPI:
     store = store or Store(args.db)
     harness, pi = OpenCodeClient(), PiClient()
-    # A job runs in PI where its model allows that and in OpenCode otherwise; PI
-    # and Cline alone are registered for jobs that ask for them. Building a client starts nothing: it only resolves paths.
+    # A job runs in PI where its model allows that and in OpenCode otherwise.
+    # Building a client starts nothing: it only resolves paths.
     return CuratorAPI(
         store,
         harness=harness,

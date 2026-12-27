@@ -28,7 +28,7 @@ ESTABLISHED_CONFIDENCE = 0.5
 # Provider prefixes for extracting family from native_id
 # Shared by scoring.family_of_route and roster for stealth detection
 _PROVIDER_PREFIXES = ("opencode/", "openrouter/", "nvidia/", "google/", "orcarouter/",
-                       "cohere/", "cline-pass/", "cloudflare-workers-ai/", "local/")
+                       "cohere/", "cloudflare-workers-ai/", "local/")
 
 # The seven public kinds. ``small_fix`` is a routing feature, not an eighth kind.
 KINDS = (

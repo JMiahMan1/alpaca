@@ -29,8 +29,6 @@ _PROVIDER_PREFIXES = (
     "google/",
     "alpaca-local/",
     "local/",
-    "cline-pass/",
-    "cline/",
 )
 
 # Leading vendor/org segments stripped after the provider prefix.

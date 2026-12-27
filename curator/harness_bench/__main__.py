@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Any
 
 from curator.catalog import is_paid
-from curator.cline_client import ClineClient
 from curator.harness import OpenCodeClient
 from curator.pi_client import PiClient
 
@@ -28,7 +27,6 @@ from .runner import TASKS_DIR, run_task
 _HARNESSES = {
     "opencode": OpenCodeClient,
     "pi": PiClient,
-    "cline": ClineClient,
 }
 
 
