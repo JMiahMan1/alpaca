@@ -77,3 +77,35 @@ def test_good_tests_are_left_alone() -> None:
     # A test that measures nothing is no layout test.
     assert unmeasured_steps({PATH: (None, "await page.goto('/a');" * 5)}) == []
     assert unmeasured_steps({PATH: ("x", None), "a/b.ts": (None, HEAD)}) == []
+
+
+def test_a_button_that_is_only_pressed_when_seen() -> None:
+    body = """test('one', async ({ page }) => {
+  if (await more.isVisible()) {
+    await more.click();
+  }
+  await look(page, 'one');
+});"""
+    assert "skips a step" in _says(body)[0]
+    # Another way for the other screens is no skipped step.
+    assert _says(body.replace("  }\n  await look", "  } else {\n    await menu.click();\n  }\n  await look")) == []
+
+
+def test_text_enlarged_before_the_page_is_opened() -> None:
+    body = """async function cameras(page, zoom) {
+  await enlargeText(page, zoom);
+  await mockHome(page, 'admin');
+  await page.goto('/cameras');
+}
+test('one', async ({ page }) => { await cameras(page, 1.3); await look(page, 'cameras'); });"""
+    assert "before it opens the page" in _says(body)[0]
+    right = """async function cameras(page, zoom) {
+  await page.goto('/cameras');
+  await enlargeText(page, zoom);
+}
+async function weather(page) { await page.goto('/weather'); }"""
+    assert _says(right) == []
+
+
+def test_an_empty_selector_measures_nothing() -> None:
+    assert "empty selector" in _says("await page.evaluate(findCutText, '');")[0]
