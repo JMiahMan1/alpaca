@@ -155,6 +155,7 @@ from .task_files import (
     tick_all_task_files,
     tick_task_file,
 )
+from .watching import hints_for_job_page, watch_running_jobs
 
 
 def env_disabled(name: str) -> bool:
@@ -1911,6 +1912,12 @@ def create_app(
                     log.info("curator self-recovery: %s", result)
             except Exception:
                 log.exception("curator self-recovery failed")
+            try:
+                hints = watch_running_jobs(curator.store, getattr(curator.supervisor, "_default_harness", None))
+                for hint in hints:
+                    log.info("curator watch: job=%s action=%s cause=%s", hint.get("job_id"), hint.get("action"), hint.get("cause"))
+            except Exception:
+                log.exception("curator watch failed")
             if stop.wait(interval):
                 return
 
@@ -2569,7 +2576,8 @@ def create_app(
         check_results = row.get("check_results_json")
         if check_results:
             checks = json.loads(check_results) if isinstance(check_results, str) else list(check_results)
-        return {**row, "sessions_used": int(used["n"]) if used else 0, "checks": checks}
+        watch_hints = hints_for_job_page(curator.store, job_id)
+        return {**row, "sessions_used": int(used["n"]) if used else 0, "checks": checks, "watch_hints": watch_hints}
 
     @app.get("/api/jobs/{job_id}/status", dependencies=auth)
     def job_status(job_id: str, log_lines: int = LOG_TAIL_DEFAULT) -> dict[str, Any]:
@@ -2577,6 +2585,7 @@ def create_app(
         row = curator.job_status(job_id, log_lines=log_lines)
         if row is None:
             raise HTTPException(status_code=404, detail="no such job")
+        row["watch_hints"] = hints_for_job_page(curator.store, job_id)
         return row
 
     @app.post("/api/jobs/{job_id}/cancel", dependencies=auth)
