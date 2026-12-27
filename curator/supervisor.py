@@ -3342,7 +3342,28 @@ class Supervisor:
             # Parallel jobs each bind their own launcher (worktree log path);
             # the shared default serves inline runs that install none.
             launcher = self._job_launchers.get(str(job["id"])) or self.launcher
-            handle = launcher(entry, prompt, resume, state)
+            try:
+                handle = launcher(entry, prompt, resume, state)
+            except RuntimeError as exc:
+                # The harness refused to launch: its CLI is not installed or
+                # not signed in. Record the plain message and hand the job to
+                # another harness instead of ending it with an uncaught
+                # exception.
+                message = str(exc) or "unavailable"
+                self.emit(
+                    job["id"],
+                    "HARNESS_UNAVAILABLE",
+                    {"native_id": entry.native_id, "why": message},
+                )
+                return AttemptOutcome(
+                    exit_code=-1,
+                    terminal=TerminalResult(
+                        ok=False,
+                        error_class="unavailable",
+                        detail=message,
+                        evidence={},
+                    ),
+                )
             state.handle = handle
             self._record_attempt(job, state)
             self.emit(

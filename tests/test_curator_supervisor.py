@@ -976,6 +976,44 @@ def test_a_throttled_route_hands_its_session_to_the_next_group(store, worktree, 
     assert THROTTLE_COOLDOWN_S > 0
 
 
+@pytest.mark.parametrize("why", ["not installed", "not signed in"])
+def test_an_unavailable_harness_hands_the_job_to_another_harness(store, worktree, harness, tmp_path,
+                                                                monkeypatch, why):
+    """A launcher that refuses (CLI missing or signed out) must not crash the job."""
+    from tests.curator_fakes import route_row
+
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    calls: list[Any] = []
+    behaviors: list[Any] = []
+
+    def launcher(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
+        index = len(calls)
+        calls.append({"entry": entry, "prompt": prompt, "resume": resume, "state": state})
+        if index == 0:
+            raise RuntimeError(why)
+        return behaviors[0](entry, prompt, resume, state)
+
+    supervisor = make_supervisor(store, harness, launcher, clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    behaviors.append(finishing_worker(worktree, job_dir(tmp_path, job_id)))
+
+    first = route_row("opencode/deepseek-v4.1-flash-free")
+    second = route_row("opencode/mimo-v2.6-flash-free")
+    plan = SimpleNamespace(ranked=[SimpleNamespace(route=r) for r in (first, second)])
+
+    result = supervisor.run(job_id, plan)
+
+    # The job survived the refusal and finished on the next harness.
+    assert result["status"] == "awaiting_review"
+    assert [c["entry"].native_id for c in calls] == [first["native_id"], second["native_id"]]
+    unavailable = next(e for e in store.events(job_id) if e["type"] == "HARNESS_UNAVAILABLE")
+    assert unavailable["payload"]["why"] == why
+    assert unavailable["payload"]["native_id"] == first["native_id"]
+    # The job did not end as an error because one harness was unavailable.
+    assert result["status"] != "failed"
+
+
 def test_a_used_up_model_does_not_speak_for_its_neighbours(store, worktree, harness, tmp_path, monkeypatch):
     from tests.curator_fakes import route_row
 
