@@ -436,3 +436,50 @@ def test_sessions_in_worktree_filters_by_directory(monkeypatch, tmp_path):
 def test_auth_file_constant_points_at_codex_auth_json():
     assert str(DEFAULT_AUTH_FILE).endswith("/.codex/auth.json")
     assert str(DEFAULT_SESSIONS_DIR).endswith("/.codex/sessions")
+
+def test_probe_says_not_installed_when_binary_missing(monkeypatch, tmp_path):
+    _setup_fake(monkeypatch, tmp_path, "good")
+    monkeypatch.setenv("CODEX_BIN", str(tmp_path / "missing" / "codex"))
+    client = CodexClient()
+    result = client.probe("gpt-5", "probe prompt", cwd=str(tmp_path), timeout=20.0)
+    assert result.returncode == 1
+    assert result.stderr == "not installed"
+    assert not (tmp_path / "argv.json").exists()
+
+
+def test_probe_says_not_signed_in_when_auth_missing(monkeypatch, tmp_path):
+    _setup_fake(monkeypatch, tmp_path, "good")
+    home = tmp_path / "signed-out"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    client = CodexClient()
+    result = client.probe("gpt-5", "probe prompt", cwd=str(tmp_path), timeout=20.0)
+    assert result.returncode == 1
+    assert result.stderr == "not signed in"
+    assert not (tmp_path / "argv.json").exists()
+
+
+def test_run_raises_not_installed_instead_of_spawning(monkeypatch, tmp_path):
+    _setup_fake(monkeypatch, tmp_path, "good")
+    monkeypatch.setenv("CODEX_BIN", str(tmp_path / "missing" / "codex"))
+    client = CodexClient()
+    try:
+        client.run("gpt-5", "hello", cwd=str(tmp_path))
+    except RuntimeError as exc:
+        assert str(exc) == "not installed"
+    else:
+        raise AssertionError("run() should refuse when the CLI is missing")
+
+
+def test_run_raises_not_signed_in_instead_of_spawning(monkeypatch, tmp_path):
+    _setup_fake(monkeypatch, tmp_path, "good")
+    home = tmp_path / "signed-out"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    client = CodexClient()
+    try:
+        client.run("gpt-5", "hello", cwd=str(tmp_path))
+    except RuntimeError as exc:
+        assert str(exc) == "not signed in"
+    else:
+        raise AssertionError("run() should refuse when the CLI is signed out")
