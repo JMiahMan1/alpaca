@@ -3350,6 +3350,7 @@ class Supervisor:
                 # another harness instead of ending it with an uncaught
                 # exception.
                 message = str(exc) or "unavailable"
+                self.router.release(entry)
                 self.emit(
                     job["id"],
                     "HARNESS_UNAVAILABLE",

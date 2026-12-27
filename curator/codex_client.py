@@ -198,14 +198,19 @@ def _session_header(items: list[dict[str, Any]]) -> dict[str, Any]:
 def _tokens_from_event(event: dict[str, Any]) -> dict[str, int] | None:
     payload = event.get("payload")
     payload = payload if isinstance(payload, dict) else {}
-    usage = (
-        event.get("usage")
-        or event.get("tokens")
-        or payload.get("usage")
-        or payload.get("tokens")
-        or payload.get("info")
-        or {}
-    )
+    # Real rollout format: event_msg with type=token_count has nested info
+    if payload.get("type") == "token_count":
+        info = payload.get("info") or {}
+        usage = info.get("total_token_usage") or info.get("last_token_usage") or {}
+    else:
+        usage = (
+            event.get("usage")
+            or event.get("tokens")
+            or payload.get("usage")
+            or payload.get("tokens")
+            or payload.get("info")
+            or {}
+        )
     if not isinstance(usage, dict):
         usage = {}
     found: dict[str, int] = {}
