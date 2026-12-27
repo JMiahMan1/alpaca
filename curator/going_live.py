@@ -52,7 +52,7 @@ def run_command(command: list[str], timeout: float) -> tuple[int, str]:
 
 
 def newest_commit(repo: str, base: str) -> str:
-    done = subprocess.run(["git", "ls-remote", push_address(repo), f"refs/heads/{base}"], capture_output=True, text=True, timeout=60)
+    done = subprocess.run(["git", "ls-remote", push_address(repo), f"refs/heads/{base}"], capture_output=True, text=True, errors="replace", timeout=60)
     return done.stdout.split("\t")[0].strip()
 
 
