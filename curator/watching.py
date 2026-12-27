@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -576,14 +577,21 @@ def orchestrators(store: Store, *, private: bool = False) -> list[dict[str, Any]
 
 
 def ask_orchestrator(harness: Any, facts: Facts, working: str, earlier: list[dict[str, Any]],
-                     *, model: str, cwd: str, timeout: float = 45.0) -> str:
-    """Ask the orchestrator for one JSON answer; return its text or ''."""
+                     *, model: str, cwd: str = "", timeout: float = 45.0) -> str:
+    """Ask the orchestrator for one JSON answer; return its text or ''.
+
+    Runs in a temporary folder rather than the job's worktree: OpenCode records a
+    session under the probe's cwd, and an unowned session inside the worktree causes
+    verify_no_writer to reject the job for ACTIVE_WINDOW_S.
+    """
+    del cwd
     prompt = build_prompt(facts, working, earlier)
     probe = getattr(harness, "probe", None)
     if not callable(probe):
         return ""
     try:
-        result = probe(model, prompt, cwd=cwd, timeout=timeout)
+        with tempfile.TemporaryDirectory(prefix="curator-watch-") as room:
+            result = probe(model, prompt, cwd=room, timeout=timeout)
     except Exception as exc:
         log.warning("watch probe failed for %s: %s", model, exc)
         return ""
@@ -699,10 +707,6 @@ def watch_job(store: Store, harness: Any, job: dict[str, Any], *, now: float | N
         delivered = tell_job(harness, session_id, worktree, verdict, message_id=hint_id(job_id, index))
         record["delivered"] = delivered
     elif verdict.action == "other_model":
-        store.execute(
-            "UPDATE jobs SET needs_attention=1, attention_reason=? WHERE id=?",
-            (f"orchestrator suggests another model: {verdict.cause[:300]}", job_id),
-        )
         store.append_event(job_id, "JOB_NEEDS_ATTENTION", {"reason": "watch_other_model", "cause": verdict.cause})
     store.append_event(job_id, "WATCH_HINT", {"kind": "verdict", **record}, now=at)
     return record

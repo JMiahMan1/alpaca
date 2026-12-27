@@ -188,10 +188,13 @@ class GoingLive:
                                (job_id, repo, head, utc_now_iso()))
             self.store.append_event(job_id, "LIVE", dict(sha=head, new_faults=code == NEW_FAULTS))
         if code == NEW_FAULTS:
-            faults = sorted(set(outline(line) for line in lines if line.startswith("NEW FAULT")))[:12]
-            self._repair_once(repo, base, head, seen, "faults", "Repair new faults in the logs since the last deploy",
-                              ["These faults were not in the logs before the deploy (service, level, where; the text itself is"
-                               " private and left out):\n" + "\n".join(faults)])
+            faults = sorted({one for line in lines if line.startswith("NEW FAULT") and (one := outline(line))})[:12]
+            if faults:
+                self._repair_once(repo, base, head, seen, "faults", "Repair new faults in the logs since the last deploy",
+                                  ["These faults were not in the logs before the deploy (service, level, where; the text itself is"
+                                   " private and left out):\n" + "\n".join(faults)])
+            else:
+                self.tell(repo, f"new log faults after {head[:9]} had no named error or file to open a repair job")
         elif seen.get("repairs_faults"):
             seen["repairs_faults"] = 0
             self._remember(repo, seen)
@@ -254,9 +257,14 @@ class GoingLive:
 
 
 def outline(line: str) -> str:
-    """A log line without what people wrote in it: a model on the internet may read the brief."""
+    """A log line without what people wrote in it: a model on the internet may read the brief.
+
+    Returns '' when nothing actionable (level, error type, file or module) remains after the service name.
+    """
     service = re.match(r"NEW FAULT ([\w.-]+)", line)
     parts = re.findall(r"\b(?:ERROR|CRITICAL|WARNING)\b|\b[A-Z]\w*(?:Error|Exception|Timeout)\b|\b[\w/]+\.py\b(?::\d+)?|(?<![@\w./])(?:services|curator)(?:\.[a-z_]+)+", line[service.end():] if service else line)
+    if not parts:
+        return ""
     return " ".join([service[1] + ":" if service else "", *dict.fromkeys(parts)]).strip()
 
 
