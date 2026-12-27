@@ -9,10 +9,10 @@ from curator.store import Store, utc_now_iso
 REPO, BASE = "someone/things", "main"
 PLAN = """# Plan
 ### Not an item
-## P1 — later
+## P1: later
 ### Songs (ui)
 - louder
-## P0 — first
+## P0: first
 ### Doors (ui + gateway) - in progress
 - close them
 ### Keys (ui)
