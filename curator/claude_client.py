@@ -64,7 +64,9 @@ def claude_command(
 
 
 def _claude_env() -> dict[str, str]:
-    env = dict(os.environ)
+    """Curator's environment without its secrets: the tool signs in with its own login."""
+    secret = ("_TOKEN", "_KEY", "_SECRET", "_PASSWORD")
+    env = {key: value for key, value in os.environ.items() if not key.upper().endswith(secret)}
     env.setdefault("CLAUDE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
     return env
 

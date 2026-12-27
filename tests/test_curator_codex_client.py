@@ -426,3 +426,13 @@ def test_sessions_in_worktree_filters_by_directory(monkeypatch, tmp_path):
 def test_auth_file_constant_points_at_codex_auth_json():
     assert str(DEFAULT_AUTH_FILE).endswith("/.codex/auth.json")
     assert str(DEFAULT_SESSIONS_DIR).endswith("/.codex/sessions")
+
+
+def test_curators_secrets_are_not_handed_on(monkeypatch):
+    from curator import codex_client
+
+    monkeypatch.setenv("CURATOR_TOKEN", "x")
+    monkeypatch.setenv("SOME_API_KEY", "x")
+    env = codex_client._codex_env()
+    assert "CURATOR_TOKEN" not in env and "SOME_API_KEY" not in env
+    assert env["PATH"]

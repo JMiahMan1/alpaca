@@ -353,3 +353,13 @@ def test_delete_session_removes_file(monkeypatch, tmp_path):
 def test_auth_file_constant_points_at_claude_dot_credentials():
     assert str(DEFAULT_AUTH_FILE).endswith("/.claude/.credentials.json")
     assert str(DEFAULT_SESSIONS_DIR).endswith("/.claude/projects")
+
+
+def test_curators_secrets_are_not_handed_on(monkeypatch):
+    from curator import claude_client
+
+    monkeypatch.setenv("CURATOR_TOKEN", "x")
+    monkeypatch.setenv("SOME_API_KEY", "x")
+    env = claude_client._claude_env()
+    assert "CURATOR_TOKEN" not in env and "SOME_API_KEY" not in env
+    assert env["PATH"]
