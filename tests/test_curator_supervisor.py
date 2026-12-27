@@ -12,6 +12,7 @@ import os
 import subprocess
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1227,6 +1228,38 @@ def test_a_route_that_finished_a_job_after_going_silent_is_not_demoted(store, wo
     # Another model finishing clears nothing.
     supervisor.emit(later, "DONE", {"job_id": later, "native_id": "other-model"})
     assert supervisor._recently_silent() == {MODEL}
+
+
+def test_a_model_that_lately_made_jobs_wait_is_tried_after_the_quick_ones(store, worktree, harness, tmp_path,
+                                                                           monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    behaviors: list[Any] = []
+    launcher = scripted_launcher(behaviors)
+    supervisor = make_supervisor(store, harness, launcher, Clock())
+    earlier = create_job(supervisor, worktree, write_brief(tmp_path))
+    supervisor.emit(earlier, "SLOW_ROUTE", {"native_id": MODEL, "usual_wait_s": 60.6})
+    # Finishing the job does not make it quick.
+    supervisor.emit(earlier, "DONE", {"job_id": earlier, "native_id": MODEL})
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    behaviors.append(finishing_worker(worktree, job_dir(tmp_path, job_id)))
+    plan = SimpleNamespace(ranked=[SimpleNamespace(route=local_route_row(MODEL)),
+                                   SimpleNamespace(route=local_route_row("other-model"))])
+
+    assert supervisor.run(job_id, plan)["status"] == "awaiting_review"
+    assert launcher.calls[0]["entry"].native_id == "other-model"
+
+
+def test_one_slow_hour_long_ago_is_forgotten_but_two_in_a_day_are_not(store, worktree, harness, tmp_path):
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    supervisor.emit(job_id, "SLOW_ROUTE", {"native_id": MODEL})
+    assert supervisor._recently_slow() == {MODEL}
+    hours_ago = datetime.fromtimestamp(time.time() - 5 * 3600, UTC).isoformat()
+    store.execute("UPDATE job_events SET created_at=? WHERE type='SLOW_ROUTE'", (hours_ago,))
+    assert supervisor._recently_slow() == set()
+    supervisor.emit(job_id, "SLOW_ROUTE", {"native_id": MODEL, "again": True})
+    store.execute("UPDATE job_events SET created_at=? WHERE type='SLOW_ROUTE'", (hours_ago,))
+    assert supervisor._recently_slow() == {MODEL}
 
 
 # ------------------------------------------------------------ loop detection

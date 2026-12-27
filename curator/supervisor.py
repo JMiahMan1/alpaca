@@ -116,6 +116,11 @@ SESSION_ROOM_TOKENS = 30_000
 BROKEN_SESSION_TRIES = 3
 BROKEN_SESSION_S = 90.0
 COMPACT_TRIES = 2
+#: A history this large is handed to another model as a compacted copy (about 30,000 tokens; the full session stays
+#: and can be read). Each new model has to read it all, and only a few models hold it: on 2026-12-26 a history of
+#: 340,000 tokens left a job with nothing but the slowest ones.
+LARGE_SESSION_TOKENS = 150_000
+COMPACTED_TOKENS = 60_000
 NOTES_MAX_SESSIONS = 12
 
 #: A model that said no before it did any work: its quota, its price, its provider or the
@@ -149,6 +154,9 @@ MAX_VERIFY_FIXUPS = 2
 #: this window is tried after every other route. Some free routes are silent
 #: on every job for days; each one costs a stall window per job.
 SILENT_MEMORY_S = 24 * 3600
+#: A model that made a job wait at its steps (``SLOW_ROUTE``) twice within a day, or once within this time, is
+#: tried after the quick ones. It is never shut out. On 2026-12-26 one model was caught 47 times and chosen again.
+SLOW_MEMORY_S = 3600
 #: A model whose last jobs all failed the finish check this many times in a row,
 #: and that finishes fewer than half of what it starts, is tried last.
 UNFINISHED_STREAK = 3
@@ -3209,6 +3217,27 @@ class Supervisor:
                 silent.discard(str(native_id))
         return silent
 
+    def _recently_slow(self) -> set[str]:
+        """Models that made a job wait: twice within a day, or once within ``SLOW_MEMORY_S``.
+
+        A finished job does not clear this, unlike silence: a slow model does finish, hours later.
+        """
+        now = time.time()
+        rows = self.store.fetchall(
+            "SELECT created_at, payload_json FROM job_events WHERE type='SLOW_ROUTE' AND created_at>=?",
+            (epoch_to_iso(now - SILENT_MEMORY_S),),
+        )
+        lately = epoch_to_iso(now - SLOW_MEMORY_S)
+        times: dict[str, int] = {}
+        for row in rows:
+            try:
+                native_id = json.loads(row["payload_json"] or "{}").get("native_id")
+            except (TypeError, ValueError):
+                continue
+            if native_id:
+                times[str(native_id)] = times.get(str(native_id), 0) + (2 if row["created_at"] >= lately else 1)
+        return {native_id for native_id, count in times.items() if count >= 2}
+
     def _rarely_finishing(self) -> set[str]:
         """Models that keep ending a job without finished work.
 
@@ -3246,6 +3275,7 @@ class Supervisor:
         that then sat 30 minutes on a slow one).
         """
         for reason, models in (
+            ("slow at its steps lately", self._recently_slow() - {keep}),
             ("rarely finishes a job", self._rarely_finishing() - {keep}),
             ("silent on a recent job", self._recently_silent() - {keep}),
         ):
@@ -4591,6 +4621,10 @@ class Supervisor:
         size = self._session_size(job, session)
         said_too_large = bool(tries) and tries[0]["error_class"] == "too_large"
         if not said_too_large and self._holds(entry, size):
+            changed_hands = bool(tries) and tries[0]["route_id"] != entry.route_id
+            if changed_hands and size and size > LARGE_SESSION_TOKENS:
+                copy, _why = self._smaller_copy(job, entry, session, size)
+                return copy or session, ""
             return session, ""
         return self._smaller_copy(job, entry, session, size)
 
@@ -4609,10 +4643,13 @@ class Supervisor:
 
         The session itself has no limit: a small model waits its turn instead
         of shrinking it. The model the job names and the local ones keep their place.
+        A history over ``LARGE_SESSION_TOKENS`` is compacted on the way and does not count.
         """
         size = self._session_size(job, self._resumable_session(job))
         if not size:
             return plan
+        if size > LARGE_SESSION_TOKENS:
+            size = COMPACTED_TOKENS  # it changes hands as a compacted copy, so its size must not choose the model
         movable = [
             index for index, entry in enumerate(plan)
             if entry.native_id != keep and str(entry.route.get("privacy_class") or "") != "local"
