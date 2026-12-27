@@ -221,6 +221,23 @@ def local_last_cooldown_threshold_s() -> int:
     return max(0, value)
 
 
+#: Remote fallthroughs before promoting the warm local household model ahead of
+#: the remaining remote tail. Controlled by CURATOR_LOCAL_FALLBACK_REMOTE_TRIES
+#: (default 4; set to 0 to disable the count cap).
+_DEFAULT_LOCAL_FALLBACK_REMOTE_TRIES = 4
+
+
+def local_fallback_remote_tries() -> int:
+    """Remote fallthrough cap before promoting the warm local household model."""
+    raw = os.environ.get("CURATOR_LOCAL_FALLBACK_REMOTE_TRIES", "").strip()
+    if not raw:
+        return _DEFAULT_LOCAL_FALLBACK_REMOTE_TRIES
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return _DEFAULT_LOCAL_FALLBACK_REMOTE_TRIES
+
+
 def watchdog_config_from_env() -> dict[str, int]:
     """Thresholds for the stuck-job watchdog. Sensible defaults, no hardcoded IDs."""
 
@@ -2570,6 +2587,9 @@ class Supervisor:
         """Run the ranked plan until one route finishes, or all fall through."""
         requested = getattr(getattr(selection, "constraints", None), "requested_native_id", None)
         self._requested_native_id_by_job[job_id] = requested
+        demoted_remote_ids = (
+            self._recently_slow() | self._rarely_finishing() | self._recently_silent()
+        ) - {requested}
         remaining = self._demote_silent_routes(job_id, self.router.build_plan(selection), keep=requested)
         fallthroughs: list[dict[str, Any]] = []
         attempts = 0
@@ -2591,6 +2611,9 @@ class Supervisor:
         busy_skips = 0
         exhausted_fallthroughs = 0
         busy_fallthroughs = 0
+        remote_fallthroughs = 0
+        remote_try_limit = local_fallback_remote_tries()
+        local_promoted = False
         soonest_cooldown_s = float("inf")
         local_waits = 0  # local models left alone because another one is in memory
         attempted_routes = 0
@@ -2618,6 +2641,46 @@ class Supervisor:
                 back = self._ask_again(job_id, passed_over)
                 remaining = [*back, *remaining]
                 throttled_groups.clear()
+            if not local_promoted and remaining:
+                # Balanced local fallback: keep healthy remote routes first, but do not
+                # burn 20+ minutes walking through demoted slow/silent remote models or an
+                # endless chain of failing remote routes when the household's warm local
+                # model is already loaded in VRAM.
+                remaining_remotes = [
+                    e for e in remaining if str(e.route.get("privacy_class") or "") != "local"
+                ]
+                if remaining_remotes:
+                    only_demoted_left = all(e.native_id in demoted_remote_ids for e in remaining_remotes)
+                    hit_remote_cap = remote_try_limit > 0 and remote_fallthroughs >= remote_try_limit
+                    if only_demoted_left or hit_remote_cap:
+                        household = household_chat_models()
+                        warm_idx = next(
+                            (
+                                idx
+                                for idx, cand in enumerate(remaining)
+                                if str(cand.route.get("privacy_class") or "") == "local"
+                                and (household is None or cand.native_id.split("/", 1)[-1] in household)
+                            ),
+                            None,
+                        )
+                        if warm_idx is not None:
+                            warm = remaining.pop(warm_idx)
+                            remaining.insert(0, warm)
+                            local_promoted = True
+                            why_local = (
+                                "only demoted remote routes left"
+                                if only_demoted_left
+                                else f"after {remote_fallthroughs} remote fallthroughs"
+                            )
+                            self.emit(
+                                job_id,
+                                "LOCAL_FALLBACK_PROMOTED",
+                                {
+                                    "native_id": warm.native_id,
+                                    "remote_fallthroughs": remote_fallthroughs,
+                                    "reason": why_local,
+                                },
+                            )
             if not remaining:
                 break
             entry = remaining.pop(0)
@@ -2752,17 +2815,29 @@ class Supervisor:
                     if not is_local_route:
                         passed_over.append(entry)
                     continue
-            # LOCAL_LAST: a remote route not tried yet goes first. One that is busy or
+            # LOCAL_LAST: a healthy remote route not tried yet goes first. One that is busy or
             # cooling down is not waited for. Exceptions: a vision question for the
-            # local vision model, and the model the job asks for by name.
+            # local vision model, the model the job asks for by name, or when balanced
+            # local fallback has promoted the warm local model ahead of demoted/failing tail routes.
             named = entry.native_id == requested
             if is_local_route and not named and not (job.get("needs_vision") and entry.route.get("vision")):
                 # A model our own jobs show to be faster than the next online one stays in front.
-                online = next((e for e in remaining if str(e.route.get("privacy_class") or "") != "local"), None)
-                if online is not None and not local_is_faster(track, entry.native_id, online.native_id):
-                    self.router.release(entry)
-                    remaining.append(entry)
-                    continue
+                # Once balanced fallback promoted this warm local model (or only demoted remote
+                # routes remain), do not push it back behind the failing remote tail.
+                if not local_promoted:
+                    online = next(
+                        (
+                            e
+                            for e in remaining
+                            if str(e.route.get("privacy_class") or "") != "local"
+                            and e.native_id not in demoted_remote_ids
+                        ),
+                        None,
+                    )
+                    if online is not None and not local_is_faster(track, entry.native_id, online.native_id):
+                        self.router.release(entry)
+                        remaining.append(entry)
+                        continue
                 # Loading another model would throw out the one the household talks to: its voice
                 # assistant then waits a minute for each answer. Only that one is used.
                 household = household_chat_models()
@@ -2936,6 +3011,8 @@ class Supervisor:
                     # SLOW_FIRST_WORD: rotate to next route without counting against limits.
                     # The route is already cooled with 15-minute cooldown.
                     if outcome.terminal.error_class == "slow_first_word":
+                        if str(entry.route.get("privacy_class") or "") != "local":
+                            remote_fallthroughs += 1
                         attempts -= entry.attempt_numbers - attempts_before
                         entry.attempt_numbers = attempts_before
                         carry_session = str((outcome.terminal.evidence or {}).get("session_id") or "")
@@ -3066,6 +3143,7 @@ class Supervisor:
                     # Track fallthrough classification for LOCAL_LAST
                     is_remote_route = str(entry.route.get("privacy_class") or "") != "local"
                     if is_remote_route:
+                        remote_fallthroughs += 1
                         exhausted_classes = {"quota_exhausted", "unavailable", "paid_only", "too_large", "safety_blocked"}
                         busy_classes = {"capacity_limited", "rate_limited"}
                         if classification in exhausted_classes:
