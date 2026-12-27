@@ -21,6 +21,7 @@ import logging
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -46,6 +47,8 @@ SAME_COMMAND_TIMES = 3
 FIRST_WORD_LIMIT_S = 45.0
 #: One hint per job in this window.
 HINT_INTERVAL_S = 600.0
+#: So many models are asked in one look; the next one only when the one before says nothing.
+ASK_AT_MOST = 2
 #: Hints in the whole job.
 MAX_HINTS = 3
 #: The facts, in characters. 12,000 tokens is about 36,000 characters of English
@@ -549,28 +552,31 @@ def tell_job(harness: Any, session_id: str, worktree: str, verdict: Verdict, *, 
 
 
 # ----------------------------------------------------------- the orchestrator
-def assigned_orchestrator(store: Store, *, private: bool = False) -> dict[str, Any] | None:
-    """The model that is asked about a stuck job: free, available now, online before local.
+def orchestrators(store: Store, *, private: bool = False) -> list[dict[str, Any]]:
+    """The models to ask about a stuck job, the best first: free, usable now, online before local.
 
+    What finished the most work in the last day comes first; a good name alone does not mean that a model answers.
     A private job is asked about at home only.
     """
     try:
         cards = create_roster(store, SimpleNamespace(catalog=Catalog(store))).get_all_cards().values()
     except Exception:
         log.warning("no model could be chosen to look at stuck jobs", exc_info=True)
-        return None
+        return []
+    since = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    worked = {row["route_id"]: row["times"] for row in store.fetchall(
+        "SELECT route_id, COUNT(*) AS times FROM attempts WHERE error_class='ok' AND ended_at>? GROUP BY route_id", (since,))}
     able = [card for card in cards
-            if card.free and card.is_available_now() and (card.probe_state or {}).get("text_state") == "ok"
-            and card.native_id and is_chat_model({"native_id": card.native_id})
+            if card.free and card.is_available_now() and card.native_id and is_chat_model({"native_id": card.native_id})
+            and (card.route_id in worked or (card.probe_state or {}).get("text_state") == "ok")
             and (card.privacy_class == "local" or not private)]
-    if not able:
-        return None
-    best = max(able, key=lambda card: (card.privacy_class != "local", card.get_rating("review") or 0.0))
-    return {"route_id": best.route_id, "model": best.native_id}
+    able.sort(key=lambda card: (card.privacy_class != "local", worked.get(card.route_id, 0), card.get_rating("review") or 0.0),
+              reverse=True)
+    return [{"route_id": card.route_id, "model": card.native_id} for card in able]
 
 
 def ask_orchestrator(harness: Any, facts: Facts, working: str, earlier: list[dict[str, Any]],
-                     *, model: str, cwd: str, timeout: float = 90.0) -> str:
+                     *, model: str, cwd: str, timeout: float = 45.0) -> str:
     """Ask the orchestrator for one JSON answer; return its text or ''."""
     prompt = build_prompt(facts, working, earlier)
     probe = getattr(harness, "probe", None)
@@ -663,20 +669,20 @@ def watch_job(store: Store, harness: Any, job: dict[str, Any], *, now: float | N
     facts = collect_facts(job, signal, messages, worktree, session_id=session_id)
     earlier = hints_so_far(store, job_id)
     working = _working_summary(str(job.get("brief_path") or ""), messages)
-    orch = None if model else assigned_orchestrator(store, private=str(job.get("privacy") or "private") == "private")
-    route_id = str((orch or {}).get("route_id") or "")
-    resolved_model = model or str((orch or {}).get("model") or "")
-    model = resolved_model
-    record["model"] = model
-    record["route_id"] = route_id
-    if not model:
+    asked = [{"route_id": "", "model": model}] if model else orchestrators(
+        store, private=str(job.get("privacy") or "private") == "private")[:ASK_AT_MOST]
+    raw = ""
+    for one in asked:
+        record.update(one)
+        raw = ask_orchestrator(harness, facts, working, earlier, model=one["model"], cwd=worktree)
+        if raw.strip():
+            break
+    if not raw.strip():
         record["action"] = "leave_alone"
-        record["cause"] = "no orchestrator model is available"
+        record["cause"] = "no model answered" if asked else "no model is available"
         record["evidence"] = signal.detail
         store.append_event(job_id, "WATCH_HINT", {"kind": "no_model", **record}, now=at)
         return record
-
-    raw = ask_orchestrator(harness, facts, working, earlier, model=model, cwd=worktree)
     verdict = check_answer(raw, facts, worktree)
     if isinstance(verdict, Refused):
         record["action"] = "leave_alone"
@@ -730,7 +736,6 @@ __all__ = [
     "Signal",
     "Verdict",
     "ask_orchestrator",
-    "assigned_orchestrator",
     "build_prompt",
     "check_answer",
     "collect_facts",
@@ -738,6 +743,7 @@ __all__ = [
     "hints_for_job_page",
     "hints_so_far",
     "may_hint",
+    "orchestrators",
     "parse_json_object",
     "signals_for",
     "tell_job",
