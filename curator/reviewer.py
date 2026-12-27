@@ -91,13 +91,18 @@ def failing_reviewers(store: Any) -> set[str]:
 
     They stay usable, behind the others. A launch fault (``OSError``) is ours, not the model's, and a
     full provider says nothing about the model either: its route rests as long as it said.
+    Repeated silent hangs (``no word from it``) DO count so chronically stalling routes drop behind
+    responsive ones instead of burning 3 minutes at the front of every review.
     """
     rows = store.fetchall(
         "SELECT json_extract(payload_json, '$.reviewer_model') AS model,"
         " SUM(type='AI_REVIEW_FALLBACK') AS failed, SUM(type<>'AI_REVIEW_FALLBACK') AS answered FROM job_events"
         " WHERE type IN ('AI_REVIEW_FALLBACK', 'AI_REVIEW_APPROVED', 'AI_REVIEW_FINDINGS', 'AI_REVIEW_WEAK')"
-        " AND created_at>=? AND COALESCE(json_extract(payload_json, '$.reason'), '')"
-        " NOT IN ('OSError', 'rate_limited', 'capacity_limited', 'quota_exhausted') GROUP BY model",
+        " AND created_at>=?"
+        " AND (COALESCE(json_extract(payload_json, '$.reason'), '')"
+        "      NOT IN ('OSError', 'rate_limited', 'capacity_limited', 'quota_exhausted')"
+        "      OR LOWER(COALESCE(json_extract(payload_json, '$.detail'), '')) LIKE '%no word from it%')"
+        " GROUP BY model",
         (epoch_to_iso(time.time() - 86400),),
     )
     return {str(r["model"]) for r in rows if r["failed"] >= REVIEWER_FAILS_MIN and r["failed"] > r["answered"]}
@@ -308,6 +313,28 @@ def author_models(curator: Any, job: dict[str, Any]) -> set[str]:
     return models or {_author_model(curator, job)} - {""}
 
 
+def _finishing_author_models(curator: Any, job: dict[str, Any]) -> set[str]:
+    """Models that actually reached DONE since the last review.
+
+    Used only as a deadlock-breaker when every non-author reviewer has already
+    been tried or is cooling: a model that only emitted a HEARTBEAT before
+    falling through can still provide an independent review, while the model
+    that actually finished the work never reviews itself.
+    """
+    store = getattr(curator, "store", None)
+    if store is not None and job.get("id"):
+        rows = store.fetchall(
+            "SELECT DISTINCT json_extract(payload_json, '$.native_id') AS native_id FROM job_events"
+            " WHERE job_id=? AND type='DONE' AND sequence > COALESCE((SELECT MAX(sequence)"
+            " FROM job_events WHERE job_id=? AND type='AI_REVIEW_FINDINGS'), 0)",
+            (job["id"], job["id"]),
+        )
+        done_models = {str(row["native_id"]) for row in rows if row["native_id"]}
+        if done_models:
+            return done_models
+    return {_author_model(curator, job)} - {""}
+
+
 def rank_reviewer_routes(
     curator: Any,
     job: dict[str, Any],
@@ -512,6 +539,22 @@ def rank_reviewer_routes(
             _native_id(r) in failing,
             -_get_review_rating(by_route, str(r.get("id") or "")),
         ))
+    if not result and exclude_route_ids:
+        # Every independent non-author reviewer was already tried or is cooling.
+        # On jobs that fell through many routes before finishing, relax the
+        # block from HEARTBEAT+DONE to DONE-only so a responsive model that
+        # never finished the job can break the deadlock (never the finishing author).
+        finishing_authors = _finishing_author_models(curator, job)
+        if finishing_authors < authors:
+            result = _filter_independent_candidates(
+                routes, finishing_authors, privacy, is_healthy_probe, curator.store,
+                cooling_route_ids=cooling_route_ids,
+            )
+            result.sort(key=lambda r: (
+                str(r.get("privacy_class") or "") == "local",
+                _native_id(r) in failing,
+                -_get_review_rating(by_route, str(r.get("id") or "")),
+            ))
     result = _dedupe_by_native_id(result)
     if limit is None:
         return result

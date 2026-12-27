@@ -1926,3 +1926,62 @@ def test_cohere_trial_exhaustion_prunes_queued_siblings_in_ai_review(tmp_path, m
     # Second Cohere sibling must be skipped immediately without wasting a call.
     assert called_models == ["cohere/tiny-aya-earth", "nvidia/poolside/laguna-xs-2.1"]
 
+
+def test_silent_hang_reviewers_demoted_in_failing_reviewers(tmp_path):
+    """Reviewers that repeatedly hang silently ('no word from it for 180 seconds')
+    must be flagged by failing_reviewers() so they sort behind responsive routes,
+    while ordinary transient capacity_limited errors are not penalized."""
+    from curator.reviewer import REVIEWER_FAILS_MIN, failing_reviewers
+
+    store = make_store(tmp_path)
+    job_id = add_job(store, privacy="dev")
+    for _ in range(REVIEWER_FAILS_MIN):
+        store.append_event(
+            job_id,
+            "AI_REVIEW_FALLBACK",
+            {
+                "reviewer_model": "nvidia/stepfun-ai/step-5-preview",
+                "reason": "capacity_limited",
+                "detail": "Model capacity is limited: no word from it for 180 seconds",
+            },
+        )
+        store.append_event(
+            job_id,
+            "AI_REVIEW_FALLBACK",
+            {
+                "reviewer_model": "nvidia/poolside/laguna-xs-2.1",
+                "reason": "capacity_limited",
+                "detail": "429 temporarily busy",
+            },
+        )
+    failing = failing_reviewers(store)
+    assert "nvidia/stepfun-ai/step-5-preview" in failing
+    assert "nvidia/poolside/laguna-xs-2.1" not in failing
+
+
+def test_rank_reviewer_routes_relaxes_heartbeat_only_authors_when_independent_exhausted(tmp_path, monkeypatch):
+    """When all independent reviewers are exhausted (exclude_route_ids), a model
+    that only emitted a HEARTBEAT before falling through can break the deadlock,
+    while the model that actually reached DONE is still forbidden from reviewing itself."""
+    from curator import reviewer
+
+    store = make_store(tmp_path)
+    r_hb = FakeRoute("nvidia/poolside/laguna-xs-2.1", rating=9.0, privacy_class="hosted")
+    r_done = FakeRoute("nvidia/nemotron-3-nano", rating=8.5, privacy_class="hosted")
+    r_other = FakeRoute("cohere/tiny-aya-fire", rating=8.0, privacy_class="hosted")
+    job = {"id": add_job(store, privacy="dev"), "privacy": "dev"}
+    store.append_event(job["id"], "HEARTBEAT", {"native_id": r_hb.native_id})
+    store.append_event(job["id"], "DONE", {"native_id": r_done.native_id})
+
+    curator = FakeCurator(store, routes=[r_hb, r_done, r_other])
+    monkeypatch.setattr(reviewer, "select", lambda _s, _c, offered, *_a, **_k: FakeSelection(list(offered)))
+
+    # First pass strictly excludes both HEARTBEAT and DONE authors.
+    first = reviewer.rank_reviewer_routes(curator, job)
+    assert [r.native_id for r in first] == [r_other.native_id]
+
+    # Once the only non-author reviewer failed (exclude_route_ids), relax HEARTBEAT-only
+    # authors while still refusing to let r_done review its own commit.
+    second = reviewer.rank_reviewer_routes(curator, job, exclude_route_ids={str(r_other["id"])})
+    assert [r.native_id for r in second] == [r_hb.native_id]
+
