@@ -76,6 +76,7 @@ Knowing the room code is not enough to end a game from the TV. Each room gets a 
 - Given only to the TV that opened the table and to that TV link.
 - Compared in constant time (`hmac.compare_digest`) when the TV calls `POST /api/<game>/rooms/<code>/end` with `{"tv_key": ...}`.
 - Never listed in any public room answer.
+- The TV address carries the key as a query parameter (`?tv_key=...`), which can appear in the TV browser's history and in access logs, but the key only grants the right to end the one room and is rotated on each cast, which keeps that exposure short-lived and harmless.
 
 A TV without the key gets "Keep playing" and "Back to the games" only - no "End the game" option. A wrong key or no key gets `403`; a guest's phone cannot end the game this way.
 

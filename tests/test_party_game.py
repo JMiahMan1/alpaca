@@ -675,10 +675,12 @@ def test_tv_key_is_not_in_public_room_answer(client):
     # The room snapshot must not contain the tv_key.
     out = client.get(f"/api/party/rooms/{code}", json={"player_id": "h"}).get_json()
     assert _tv_key not in str(out)
+    assert str(_tv_key) not in str(out)
     assert "tv_key" not in str(out)
     # Active rooms list also must not leak it.
     out = client.get("/api/party/rooms").get_json()
     for r in out.get("rooms", []):
+        assert str(_tv_key) not in str(r)
         assert "tv_key" not in str(r)
 
 

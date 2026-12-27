@@ -143,6 +143,27 @@
     }
     $("tv-end-menu").hidden = !menuOpen;
     $("tv-end-confirm").hidden = !menuConfirm || !menuOpen;
+    menuWire();
+  }
+  function menuWire() {
+    var opts = document.querySelectorAll("#tv-end-menu .tv-end-opt");
+    for (var i = 0; i < opts.length; i++) {
+      opts[i].onclick = function () {
+        var act = this.getAttribute("data-act");
+        if (!act) return;
+        if (act === "keep") { menuOpenClose(false); }
+        else if (act === "leave") { menuOpenClose(false); S.leave(); }
+        else if (act === "end") { menuConfirm = true; menuSel = 0; menuRender(); }
+        else if (act === "no") { menuConfirm = false; menuRender(); }
+        else if (act === "yes") {
+          S.xhr("POST", ROOM + "/end", { tv_key: tvKey }, function (d, status) {
+            menuOpenClose(false);
+            if (d && d.success) S.leave();
+          });
+          menuRender();
+        }
+      };
+    }
   }
   function menuOpenClose(open) {
     menuOpen = open; menuSel = 0; menuConfirm = false;

@@ -2793,6 +2793,11 @@ def api_game_cast(game: str):
 
     # Mint a tv_key for the room if it doesn't have one (for "Show on a TV" flow).
     # The key is added only to the TV address, never to snapshots, room lists, join links, QR codes or logs.
+    # Exposure note: the TV address carries the key as a query parameter, so it can
+    # appear in the TV browser's history and in access logs; the key grants only the
+    # right to end this one room and is rotated on every cast, which keeps that
+    # exposure short-lived and harmless. See docs/family_games.md ("Ending a game
+    # from the TV").
     import secrets
     room_module = {"party": party, "jubilee": jubilee, "checkers": checkers}[game]
     with room_module._lock:
@@ -2801,7 +2806,7 @@ def api_game_cast(game: str):
             room["tv_key"] = secrets.token_hex(16)
 
     url = tv.stage_url(_public_base_url(), code)
-    # Append tv_key to the URL so the TV can use it to end the game.
+    # The TV reads the key from the query string (see the exposure note above).
     if room and room.get("tv_key"):
         url += "?tv_key=" + room["tv_key"]
 
