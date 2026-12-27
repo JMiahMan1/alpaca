@@ -134,6 +134,15 @@ def test_checks_that_never_finish_are_told_once(place):
 def test_a_brief_carries_no_words_of_the_logs():
     said = going_live.outline("NEW FAULT gateway: ERROR services.gateway.mail: no login for someone@home.org at http://a:b@home.org ValueError routes/mail.py:88")
     assert said == "gateway: ERROR services.gateway.mail ValueError routes/mail.py:88"
+    assert going_live.outline("NEW FAULT gateway: plain message without error or file") == ""
+
+
+def test_unactionable_new_faults_tell_a_person_instead_of_opening_a_blank_job(place):
+    place.ends = (NEW_FAULTS, "ok\nNEW FAULT gateway: plain message\nNEW FAULT music_assistant: nothing named\n")
+    place.look(4)
+    assert len(place.deploys) == 1
+    assert not place.repairs
+    assert len(place.told) == 1
 
 
 def test_no_second_repair_while_one_is_open(place):

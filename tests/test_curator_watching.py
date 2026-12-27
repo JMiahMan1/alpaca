@@ -461,3 +461,39 @@ def test_a_part_of_a_line_is_a_quote_and_invented_words_are_not() -> None:
     assert not facts.has_line("no commit and no passed test for 900 seconds")
     assert not facts.has_line("no commit and no passed test for 603 seconds short")
     assert not facts.has_line("short")
+
+
+def test_watch_probe_runs_outside_the_job_worktree_and_other_model_does_not_crash(tmp_path: Path) -> None:
+    """Watcher probes must never run with cwd=worktree (that creates an unowned session that fails verify_no_writer),
+    and an other_model verdict must record JOB_NEEDS_ATTENTION without referencing missing columns.
+    """
+    store = _store(tmp_path)
+    job = _job(store, tmp_path)
+    harness = FakeHarness(worktree=job["worktree"])
+    harness.add_session("ses-1", directory=job["worktree"], updated_epoch=1778198400.0)
+    harness.chat_history["ses-1"] = [_msg(_tool("read", {"filePath": f"web/file{n}.py"}, output=f"{n}")) for n in range(16)]
+    probe_cwds: list[str] = []
+
+    def fake_probe(model: str, prompt: str, *, cwd: str, timeout: float = 45.0):
+        probe_cwds.append(cwd)
+        return CommandResult(
+            ["probe"], 0,
+            json.dumps({
+                "cause": "the model only reads files and never edits",
+                "evidence": 'read [completed] {"filePath": "web/file15.py"}',
+                "action": "other_model",
+                "hint": [],
+            }),
+            "",
+        )
+
+    harness.probe = fake_probe
+    record = watch_job(store, harness, job, now=1778198400.0 + 700, model="made-up-model")
+    assert record is not None
+    assert record["action"] == "other_model"
+    assert len(probe_cwds) == 1
+    assert Path(probe_cwds[0]).resolve() != Path(job["worktree"]).resolve()
+    events = store.fetchall("SELECT type FROM job_events WHERE job_id=? ORDER BY sequence", ("job-1",))
+    types = [e["type"] for e in events]
+    assert "JOB_NEEDS_ATTENTION" in types
+    assert "WATCH_HINT" in types
