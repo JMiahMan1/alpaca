@@ -87,7 +87,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import __version__, going_live, landing, leftovers, look_back, self_recovery
+from . import __version__, going_live, landing, leftovers, look_back, plan_work, self_recovery
 from .api import (
     HARNESS_NAMES,
     HARNESS_REGISTRY,
@@ -1070,6 +1070,9 @@ def create_app(
                 target=going_live_loop, args=(stop_sweep, 30.0), name="curator-going-live", daemon=True
             ).start()
             threading.Thread(
+                target=plan_loop, args=(stop_sweep, 30.0), name="curator-plan", daemon=True
+            ).start()
+            threading.Thread(
                 target=look_back_loop, args=(stop_sweep, 60.0), name="curator-look-back", daemon=True
             ).start()
         # Maintenance drain loop: its own thread (not the watchdog). At the
@@ -1822,18 +1825,25 @@ def create_app(
     lander = landing.Landing(curator.store, send_back_from_landing, landing_needs_person)
     app.state.lander = lander
 
-    def repair_on_base(repo: str, base: str, head: str, title: str, brief: str) -> str:
-        """A job of its own for a fault of the base branch, in a new folder at exactly that commit."""
+    def job_in_new_folder(repo: str, base: str, head: str, name: str, **fields: Any) -> str:
+        """A job Curator gives itself, in a new folder at exactly that commit of the base branch."""
         folder = going_live.folder_of(curator.store, repo)
-        name = f"repair-{head[:9]}"
         place = Path(folder).parent / f"{repo.split('/')[-1]}-{name}"
         landing.git(folder, "fetch", "-q", "--no-tags", landing.push_address(repo), base)
         landing.git(folder, "worktree", "prune")
         landing.git(folder, "worktree", "add", "-q", "-B", f"curator/{name}", str(place), head)
-        made = app.state.submit_job(dict(
-            worktree=str(place), kind="backend_agentic", privacy="dev", lane=1, priority=1,
-            requested_by="going live", title=title, brief=brief))
+        made = app.state.submit_job(dict(worktree=str(place), kind="backend_agentic", privacy="dev", **fields))
         return str(made.get("id") or made.get("job_id") or (made.get("job") or {}).get("id") or "")
+
+    def repair_on_base(repo: str, base: str, head: str, title: str, brief: str) -> str:
+        return job_in_new_folder(repo, base, head, f"repair-{head[:9]}", lane=1, priority=1,
+                                 requested_by="going live", title=title, brief=brief)
+
+    def job_from_plan(repo: str, base: str, head: str, name: str, title: str, brief: str) -> str:
+        return job_in_new_folder(repo, base, head, name, lane=3, priority=3, requested_by="the plan", title=title, brief=brief)
+
+    def plan_item_stuck(job_id: str, why: str) -> None:
+        curator.supervisor.emit(job_id, "JOB_NEEDS_HUMAN", {"job_id": job_id, "reason": why, "source": "the plan"})
 
     def not_live(repo: str, why: str) -> None:
         log.error("%s is not live: %s", repo, why)
@@ -1844,6 +1854,8 @@ def create_app(
 
     goer = going_live.GoingLive(curator.store, repair_on_base, not_live)
     app.state.goer = goer
+    planner = plan_work.PlanWork(curator.store, job_from_plan, plan_item_stuck)
+    app.state.planner = planner
 
     def nothing_to_do() -> bool:
         with pending_lock:
@@ -1879,6 +1891,15 @@ def create_app(
                 goer.tick()
             except Exception:
                 log.exception("putting merged work live failed")
+
+    def plan_loop(stop: threading.Event, interval: float) -> None:
+        while not stop.wait(interval):
+            if is_drain_active():
+                continue
+            try:
+                planner.tick()
+            except Exception:
+                log.exception("taking work from the plan failed")
 
     def is_drain_active() -> bool:
         """Check if maintenance drain is currently active."""
@@ -2917,6 +2938,11 @@ def create_app(
             reason=body.reason,
             after_restart=body.after_restart,
         )
+
+    @app.get("/api/plan", dependencies=auth)
+    def plan_state() -> dict[str, Any]:
+        """The plan items Curator took by itself, each with its job."""
+        return {"items": planner.state()}
 
     @app.get("/api/maintenance", dependencies=auth)
     def maintenance_status() -> dict[str, Any]:
