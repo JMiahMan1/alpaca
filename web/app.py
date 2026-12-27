@@ -71,7 +71,6 @@ from web.benchmark_jobs import BenchmarkRunStore
 from web.model_tracker import model_tracker
 from web.shared_llm_benchmark import SharedLLMModelBenchmark
 
-
 # Load .env file if present
 def load_dotenv_custom():
     base_dir = Path(__file__).resolve().parent.parent
@@ -87,7 +86,6 @@ def load_dotenv_custom():
                     key = key.strip()
                     value = value.strip().strip("\"'")
                     os.environ.setdefault(key, value)
-
 
 load_dotenv_custom()
 
@@ -109,7 +107,6 @@ socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
 
 whats_new.register(app)
 
-
 @app.after_request
 def add_cache_headers(response):
     """Prevent caching of static JS/CSS and API endpoints to avoid stale data/code."""
@@ -121,7 +118,6 @@ def add_cache_headers(response):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
     return response
-
 
 @app.after_request
 def gzip_request_monitor(response):
@@ -147,7 +143,6 @@ def gzip_request_monitor(response):
     response.headers.add("Vary", "Accept-Encoding")
     return response
 
-
 benchmark = LLMModelBenchmark()
 shared_llm_benchmark = SharedLLMModelBenchmark()
 multistep_benchmark = MultiStepBenchmark()
@@ -157,7 +152,6 @@ puller_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 PROXY_URL = os.environ.get("PROXY_URL", "http://host.docker.internal:11434")
 LLAMA_SERVER_URL = os.environ.get("LLAMA_SERVER_URL", "http://llama-server:8080")
 AUDIO_SERVER_URL = os.environ.get("AUDIO_SERVER_URL", "http://audio-server:8082")
-
 
 LOCAL_SUBNETS = (
     ipaddress.ip_network("10.0.0.0/8"),
@@ -183,7 +177,6 @@ LOCAL_HOSTNAMES = frozenset(
     }
 )
 
-
 def get_flask_client_ip(req) -> str:
     """Extract client IP from Flask request considering forward headers."""
     xff = req.headers.get("x-forwarded-for", "").strip()
@@ -197,7 +190,6 @@ def get_flask_client_ip(req) -> str:
     if req.remote_addr:
         return req.remote_addr.strip()
     return ""
-
 
 def is_flask_client_local(req) -> bool:
     """Check if the requesting client is from a local LAN / Docker subnet."""
@@ -218,7 +210,6 @@ def is_flask_client_local(req) -> bool:
         return any(ip_obj in subnet for subnet in LOCAL_SUBNETS)
     except ValueError:
         return False
-
 
 def is_flask_request_authenticated(req) -> bool:
     """Check if request is authorized via local bypass, session, or API key."""
@@ -243,7 +234,6 @@ def is_flask_request_authenticated(req) -> bool:
     x_key = (req.headers.get("x-api-key") or req.headers.get("x-api-token") or "").strip()
     return x_key == expected
 
-
 #: Third-party code the dashboard used to pull from a CDN at render time. It is
 #: vendored under web/static/vendor/ so that first paint does not depend on
 #: someone else's uptime - measured at 3516 ms with the CDN and 760 ms without.
@@ -262,7 +252,6 @@ REQUIRED_VENDOR_FILES = (
     "fonts/JetBrainsMono-latin-ext.woff2",
 )
 
-
 # python:3.11-slim ships a mimetypes database that does not know woff2, so
 # Flask served the vendored fonts as application/octet-stream - correct enough
 # for a browser that honours the `format('woff2')` hint in the @font-face rule,
@@ -277,7 +266,6 @@ for _ext, _type in (
 ):
     mimetypes.add_type(_type, _ext)
 
-
 def _verify_vendor_assets() -> None:
     missing = [name for name in REQUIRED_VENDOR_FILES if not (VENDOR_DIR / name).is_file()]
     if missing:
@@ -288,9 +276,7 @@ def _verify_vendor_assets() -> None:
             f"Restoring them is the fix - there is no CDN fallback by design."
         )
 
-
 _verify_vendor_assets()
-
 
 @app.before_request
 def enforce_auth_middleware():
@@ -312,7 +298,6 @@ def enforce_auth_middleware():
 
     return redirect(url_for("login_view"))
 
-
 def get_proxy_headers(extra_headers: dict[str, str] | None = None) -> dict[str, str]:
     headers = dict(extra_headers or {})
     # A job or tool that says it can wait is also background work for the model behind this page.
@@ -326,7 +311,6 @@ def get_proxy_headers(extra_headers: dict[str, str] | None = None) -> dict[str, 
         headers.setdefault("Authorization", f"Bearer {key}")
         headers.setdefault("X-API-Key", key)
     return headers
-
 
 def _find_proxy_url() -> str | None:
     """Return the first reachable proxy URL from PROXY_SERVER_URLS, or None."""
@@ -342,10 +326,8 @@ def _find_proxy_url() -> str | None:
             continue
     return None
 
-
 active_pulls: dict[str, dict[str, Any]] = {}
 active_pulls_lock = threading.Lock()
-
 
 def _terminate_process(process, model_name):
     """Terminate a subprocess with SIGTERM, retry with SIGKILL on timeout."""
@@ -358,7 +340,6 @@ def _terminate_process(process, model_name):
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             print(f"Warning: could not kill process for {model_name}")
-
 
 def run_puller_thread(model_name, source, local_name, no_resume=False, companion=False):
     global active_pulls
@@ -469,7 +450,6 @@ def run_puller_thread(model_name, source, local_name, no_resume=False, companion
         with active_pulls_lock:
             active_pulls.pop(model_name, None)
 
-
 # Active run status tracking
 active_run: dict[str, Any] = {
     "status": "idle",  # "idle", "running", "cancelled", "completed", "failed"
@@ -499,7 +479,6 @@ _benchmark_enqueue_lock = threading.Lock()
 _benchmark_bridge_lock = threading.Lock()
 _benchmark_bridge_started = False
 
-
 def _use_external_runner() -> bool:
     """Whether benchmark execution belongs to the separate runner container.
 
@@ -509,10 +488,8 @@ def _use_external_runner() -> bool:
     value = os.getenv("BENCHMARK_RUNNER_MODE", "external").strip().lower()
     return value not in ("0", "false", "no", "thread", "inprocess", "in-process")
 
-
 def _external_run_active() -> bool:
     return _use_external_runner() and benchmark_runs.has_pending_or_running()
-
 
 def _kill_benchmark_runner_container() -> bool:
     """Force-kill the worker container; Docker restarts it for the next job."""
@@ -526,7 +503,6 @@ def _kill_benchmark_runner_container() -> bool:
     except Exception as exc:
         print(f"[benchmark] could not kill benchmark-runner container: {exc}")
         return False
-
 
 def _kill_inprocess_benchmark():
     """Force-kill the in-process (thread) benchmark run.
@@ -553,7 +529,6 @@ def _kill_inprocess_benchmark():
     socketio.emit("benchmark_cancelled", {"message": "Benchmark killed by user"})
     return jsonify({"status": "killed", "run_id": run_id, "container_killed": False})
 
-
 def _hydrate_external_run() -> None:
     """Load durable runner status into ``active_run`` after a web restart."""
     if not _use_external_runner():
@@ -566,7 +541,6 @@ def _hydrate_external_run() -> None:
         if active_run.get("status") == "running" and not active_run.get("run_id"):
             return
         benchmark_runs.hydrate_active_run(active_run)
-
 
 def start_benchmark_event_bridge() -> None:
     """Tail the runner's event log and feed the existing SocketIO callback."""
@@ -582,7 +556,6 @@ def start_benchmark_event_bridge() -> None:
         name="benchmark-event-bridge",
         daemon=True,
     ).start()
-
 
 def _benchmark_event_bridge() -> None:
     """Relay runner events into the same progress callback used in-process.
@@ -638,10 +611,8 @@ def _benchmark_event_bridge() -> None:
 # /api/results.
 _RUN_SCRATCH_KEYS = ("results", "test_results")
 
-
 _benchmark_signal_lock = threading.Lock()
 _benchmark_signal_seq = 0
-
 
 def _proxy_benchmark_active(active: bool, models=None, run_id=None) -> None:
     """Tell the proxy a benchmark owns the card so it can protect the run.
@@ -677,7 +648,6 @@ def _proxy_benchmark_active(active: bool, models=None, run_id=None) -> None:
 
     threading.Thread(target=_post, daemon=True).start()
 
-
 def _finish_active_run(status: str, saved_as: str | None = None) -> None:
     """Move ``active_run`` to a terminal state and release the run's scratch data.
 
@@ -694,7 +664,6 @@ def _finish_active_run(status: str, saved_as: str | None = None) -> None:
     for key in _RUN_SCRATCH_KEYS:
         active_run[key] = []
     _proxy_benchmark_active(False)
-
 
 # Callback for progress reporting from inside the benchmark threads
 def get_progress_callback(run_type):
@@ -887,7 +856,6 @@ def get_progress_callback(run_type):
 
     return callback
 
-
 def run_general_in_thread(
     models, use_proxy, run_cancel_event, callback, test_ids=None, resume=False, groups=None, tiers=None
 ):
@@ -926,7 +894,6 @@ def run_general_in_thread(
     loop.run_until_complete(run())
     loop.close()
 
-
 def run_shared_llm_in_thread(
     models, use_proxy, run_cancel_event, callback, task_ids=None, custom_keys=None, repeats: int = 1
 ):
@@ -964,7 +931,6 @@ def run_shared_llm_in_thread(
     loop.run_until_complete(run())
     loop.close()
 
-
 def run_multistep_in_thread(models, use_proxy, run_cancel_event, callback, workflow_ids=None, custom_keys=None):
     global active_run
     loop = asyncio.new_event_loop()
@@ -999,7 +965,6 @@ def run_multistep_in_thread(models, use_proxy, run_cancel_event, callback, workf
     loop.run_until_complete(run())
     loop.close()
 
-
 # Auth Routes
 @app.route("/login", methods=["GET", "POST"])
 def login_view():
@@ -1023,13 +988,11 @@ def login_view():
         return jsonify({"success": False, "error": "Invalid API key or password."}), 401
     return render_template("login.html", error="Invalid API key or password."), 401
 
-
 @app.route("/logout")
 def logout_view():
     """Clear session and redirect to login page."""
     session.pop("authenticated", None)
     return redirect(url_for("login_view"))
-
 
 @app.route("/api/auth/status")
 def auth_status_api():
@@ -1046,31 +1009,26 @@ def auth_status_api():
         }
     )
 
-
 # Routes
 @app.route("/")
 def index():
     """Serve the dashboard HTML"""
     return render_template("index.html")
 
-
 @app.route("/curator")
 def curator_tab():
     """The review pages link back here: the Curator tab of the dashboard."""
     return redirect("/#curator")
-
 
 @app.route("/curator/review/<job_id>")
 def curator_review_page(job_id: str):
     """Serve the standalone curator review page for a specific job."""
     return render_template("curator_review.html")
 
-
 @app.route("/curator/reviews")
 def curator_reviews_list():
     """Serve the standalone curator reviews list page."""
     return render_template("curator_review.html")
-
 
 @app.route("/ui/launcher/<container_id>")
 def ui_launcher_page(container_id: str):
@@ -1081,7 +1039,6 @@ def ui_launcher_page(container_id: str):
     host_port = st.get("host_port") or ""
     return render_template("ui_launcher.html", container_id=container_id, host_port=host_port)
 
-
 @app.route("/api/status")
 def get_status():
     """Return the current active benchmark status"""
@@ -1089,14 +1046,12 @@ def get_status():
     with active_run_lock:
         return jsonify(dict(active_run))
 
-
 def _canonical_model_name(name: str) -> str:
     """Drop the ':latest' tag so the same model isn't listed twice under both
     its bare id (e.g. 'kwaipilot-...-iq4-nl') and its ':latest' form. The proxy's
     router resolution treats both forms identically, so the bare id is canonical.
     """
     return name[:-7] if name.endswith(":latest") else name
-
 
 @app.route("/api/models")
 def get_models():
@@ -1144,10 +1099,8 @@ def get_models():
             }
         )
 
-
 FUNCTIONAL_GRADER_VERSIONS = LLMModelBenchmark.FUNCTIONAL_GRADER_VERSIONS
 OBJECTIVE_GRADER_VERSION = LLMModelBenchmark.OBJECTIVE_GRADER_VERSION
-
 
 def _compute_test_hash(test_dict):
     """Compute deterministic SHA-256 hash for a test definition."""
@@ -1178,7 +1131,6 @@ def _compute_test_hash(test_dict):
         canonical["review_only"] = True
     dumped = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(dumped.encode("utf-8")).hexdigest()[:12]
-
 
 def _get_test_benchmark_stats():
     """Scan all model benchmark records and aggregate test run history and currency."""
@@ -1347,13 +1299,11 @@ def _get_test_benchmark_stats():
 
     return stats
 
-
 def _multistep_success(value) -> bool:
     """Normalize a multistep success flag (bool or 'True'/'False' string)."""
     if isinstance(value, str):
         return value.strip().lower() in ("true", "1", "yes", "pass", "passed")
     return bool(value)
-
 
 def _get_multistep_stats() -> dict[str, dict]:
     """Aggregate run stats for multi-step workflows from per-model result files.
@@ -1472,7 +1422,6 @@ def _get_multistep_stats() -> dict[str, dict]:
                 st["models_tokens"][model_name] = tokens
                 st["models_speed"][model_name] = round(tokens / latency, 2) if latency else 0.0
     return stats
-
 
 def _get_shared_llm_stats(current_tasks: dict[str, dict] | None = None) -> dict[str, dict]:
     """Aggregate per-task run stats from SharedLLM per-model result files.
@@ -1623,7 +1572,6 @@ def _get_shared_llm_stats(current_tasks: dict[str, dict] | None = None) -> dict[
                             st["out_of_date_count"] = len(st["out_of_date_models"])
     return stats
 
-
 def _test_browser_stats(st: dict) -> dict:
     """Common Test Browser stat fields shared by file and code-registered tests."""
     return {
@@ -1647,7 +1595,6 @@ def _test_browser_stats(st: dict) -> dict:
         "last_run": st.get("last_run"),
     }
 
-
 def _outdated_test_ids(models: list[str]) -> list[str]:
     """Return the test IDs whose definitions have changed for any of the given
     models. Used by ``outdated_only`` runs so a model can redo just the
@@ -1665,7 +1612,6 @@ def _outdated_test_ids(models: list[str]) -> list[str]:
             if any(re.sub(r"[/:.]", "_", m) in outdated_sanitized for m in models):
                 ids.append(tid)
     return ids
-
 
 @app.route("/api/tests")
 def get_tests():
@@ -1841,7 +1787,6 @@ def get_tests():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 def _iter_all_tests():
     """Yield (category, test) pairs from the dynamic tests config.
 
@@ -1854,7 +1799,6 @@ def _iter_all_tests():
             entry = dict(t)
             entry["category"] = cat
             yield cat, entry
-
 
 def _find_test(test_id):
     """Return (category, test) for the given test id or None."""
@@ -1889,7 +1833,6 @@ def _find_test(test_id):
         pass
     return None, None
 
-
 def _test_attachment_meta(test):
     """Return lightweight attachment metadata for a test (no file contents)."""
     meta = []
@@ -1902,7 +1845,6 @@ def _test_attachment_meta(test):
             }
         )
     return meta
-
 
 def _resolve_attachment(test, att_name):
     """Resolve an attachment to bytes, or None if it cannot be found.
@@ -1954,7 +1896,6 @@ def _resolve_attachment(test, att_name):
                 return None
     return None
 
-
 @app.route("/api/tests/<test_id>/attachment/<att_name>")
 def get_test_attachment(test_id, att_name):
     """Serve a test attachment for inline preview or download (?download=1)."""
@@ -1977,7 +1918,6 @@ def get_test_attachment(test_id, att_name):
         )
     except Exception as e:
         return jsonify({"error": str(e)}), 500
-
 
 @app.route("/api/tests/<test_id>/download")
 def download_test(test_id):
@@ -2006,7 +1946,6 @@ def download_test(test_id):
         )
     except Exception as e:
         return jsonify({"error": str(e)}), 500
-
 
 @app.route("/api/tests/<test_id>/responses")
 def get_test_responses(test_id):
@@ -2166,7 +2105,6 @@ def get_test_responses(test_id):
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 # ---------------------------------------------------------------------------
 # Human ratings persistence - stored server-side so ratings survive across
 # browsers / machines / sessions. File lives under DATA_DIR (default ./data)
@@ -2175,7 +2113,6 @@ def get_test_responses(test_id):
 # ---------------------------------------------------------------------------
 _RATINGS_FILE = Path(os.getenv("DATA_DIR", "data")) / "human_ratings.json"
 _RATINGS_LOCK = threading.Lock()
-
 
 def _load_ratings_file() -> dict:
     try:
@@ -2187,7 +2124,6 @@ def _load_ratings_file() -> dict:
         pass
     return {}
 
-
 def _save_ratings_file(data: dict) -> None:
     try:
         _RATINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -2195,7 +2131,6 @@ def _save_ratings_file(data: dict) -> None:
             json.dump(data, fh, indent=2, sort_keys=True)
     except Exception as e:
         print(f"[ratings] failed to save {_RATINGS_FILE}: {e}")
-
 
 @app.route("/api/ratings", methods=["GET"])
 def get_ratings():
@@ -2206,7 +2141,6 @@ def get_ratings():
         return jsonify({"ratings": data})
     except Exception as e:
         return jsonify({"ratings": {}, "error": str(e)}), 500
-
 
 @app.route("/api/ratings", methods=["POST"])
 def post_rating():
@@ -2245,7 +2179,6 @@ def post_rating():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 @app.route("/api/tests/shared_llm")
 def get_shared_llm_tests():
     """Return list of all SharedLLM task definitions"""
@@ -2263,7 +2196,6 @@ def get_shared_llm_tests():
         return jsonify({"tests": all_tests})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
-
 
 def get_host_system_metrics():
     """Fetch CPU and RAM metrics from the host via psutil.
@@ -2303,7 +2235,6 @@ def get_host_system_metrics():
         print(f"Error fetching host CPU metrics: {e}")
 
     return info
-
 
 @app.route("/api/proxy/status")
 def get_proxy_status():
@@ -2379,7 +2310,6 @@ def get_proxy_status():
             }
         )
 
-
 @app.route("/api/sd/status")
 def get_sd_status():
     """Fetch health, active model, and queue depth from Stable Diffusion proxy."""
@@ -2406,7 +2336,6 @@ def get_sd_status():
         return jsonify({"online": False, "error": str(e)})
     return jsonify({"online": False, "error": "Proxy unresponsive"})
 
-
 @app.route("/api/audio/status")
 def get_audio_status():
     """Fetch audio-server health (loaded models, VRAM, voice list)."""
@@ -2418,7 +2347,6 @@ def get_audio_status():
             return jsonify(resp.json()), resp.status_code
     except Exception as e:
         return jsonify({"status": "offline", "error": str(e)})
-
 
 @app.route("/api/audio/tts", methods=["POST"])
 def audio_tts_api():
@@ -2434,7 +2362,6 @@ def audio_tts_api():
     except Exception as e:
         return jsonify({"error": str(e)}), 502
 
-
 @app.route("/api/audio/music", methods=["POST"])
 def audio_music_api():
     """Forward a music generation request to the audio-server."""
@@ -2447,7 +2374,6 @@ def audio_music_api():
             return jsonify(resp.json()), resp.status_code
     except Exception as e:
         return jsonify({"error": str(e)}), 502
-
 
 @app.route("/api/audio/music/jobs", methods=["POST"])
 @app.route("/api/audio/music/jobs/<job_id>", methods=["GET", "DELETE"])
@@ -2465,7 +2391,6 @@ def audio_music_jobs_api(job_id: str = ""):
     except (httpx.HTTPError, ValueError) as exc:
         return jsonify({"error": f"audio-server unreachable: {exc}"}), 503
 
-
 @app.route("/api/audio/music/mix", methods=["POST"], defaults={"work": "mix"})
 @app.route("/api/audio/music/sheets", methods=["POST"], defaults={"work": "sheets"})
 def audio_music_mix_api(work: str):
@@ -2477,7 +2402,6 @@ def audio_music_mix_api(work: str):
         return jsonify(resp.json()), resp.status_code
     except (httpx.HTTPError, ValueError) as exc:
         return jsonify({"error": f"audio-server unreachable: {exc}"}), 503
-
 
 @app.route("/api/audio/unload", methods=["POST"])
 def audio_unload_api():
@@ -2491,7 +2415,6 @@ def audio_unload_api():
     except Exception as e:
         return jsonify({"error": str(e)}), 502
 
-
 @app.route("/api/audio/voices/prompts")
 def audio_voice_prompts_api():
     """Read-aloud script for recording a custom voice."""
@@ -2503,7 +2426,6 @@ def audio_voice_prompts_api():
             return jsonify(resp.json()), resp.status_code
     except Exception as e:
         return jsonify({"error": str(e)}), 502
-
 
 @app.route("/api/audio/voices", methods=["GET", "POST"])
 def audio_voices_api():
@@ -2521,7 +2443,6 @@ def audio_voices_api():
     except Exception as e:
         return jsonify({"error": str(e)}), 502
 
-
 @app.route("/api/audio/voices/<pid>", methods=["PATCH", "DELETE"])
 def audio_voice_item_api(pid):
     """Rename (PATCH {name}) or delete a custom voice."""
@@ -2536,7 +2457,6 @@ def audio_voice_item_api(pid):
             return jsonify(resp.json()), resp.status_code
     except Exception as e:
         return jsonify({"error": str(e)}), 502
-
 
 # ══════════════════════════════════════════════════════════════════════════
 # PODCAST STUDIO
@@ -2557,7 +2477,6 @@ def audio_voice_item_api(pid):
 #
 # Everything here therefore returns the *recipe* plus the audio; nothing
 # holds a GPU.
-
 
 @app.route("/api/podcast/status")
 def podcast_status():
@@ -2602,7 +2521,6 @@ def podcast_status():
     out["draft_model"] = _model_for_writing() if proxy else None
     return jsonify(out)
 
-
 @app.route("/api/podcast/voices")
 def podcast_voices():
     """The saved voice profiles a host can be cloned onto, plus the roster.
@@ -2646,7 +2564,6 @@ def podcast_voices():
             )
     return jsonify({"saved_profiles": saved, "roster": roster})
 
-
 PODCAST_DRAFT_SYSTEM = """You write two-host podcast scripts.
 
 Output ONLY the script. No preamble, no explanation, no markdown fences.
@@ -2661,7 +2578,6 @@ Rules:
   outside the two tags.
 - Write {target_words} words.
 """
-
 
 @app.route("/api/podcast/draft", methods=["POST"])
 def podcast_draft():
@@ -2780,11 +2696,9 @@ def podcast_draft():
         }
     )
 
-
 class _BadNumber(ValueError):
     """A render knob arrived as something that is not a number. Carries the
     field name so the 400 can name it instead of saying "invalid input"."""
-
 
 @app.route("/api/podcast/render", methods=["POST"])
 def podcast_render():
@@ -3024,7 +2938,6 @@ def podcast_render():
         payload["data_uri"] = mixer.mix_to_data_uri(result.wav)
     return jsonify(payload)
 
-
 def _podcast_speed(host, index: int) -> float:
     """Per-turn speaking rate, deterministic in the turn index.
 
@@ -3040,7 +2953,6 @@ def _podcast_speed(host, index: int) -> float:
     tri = 1.0 - 4.0 * abs(phase - 0.5)
     return round(float(host.speed) + host.speed_jitter * tri, 3)
 
-
 @app.route("/api/sd/unload", methods=["POST"])
 def unload_sd_model_api():
     """Request sd-proxy to unload its active model."""
@@ -3052,7 +2964,6 @@ def unload_sd_model_api():
             return jsonify(resp.json()), resp.status_code
     except Exception as e:
         return jsonify({"error": str(e)}), 500
-
 
 @app.route("/api/sd/health", methods=["GET"])
 def sd_health_api():
@@ -3066,7 +2977,6 @@ def sd_health_api():
     except Exception as e:
         return jsonify({"error": str(e), "online": False}), 500
 
-
 @app.route("/api/sd/models", methods=["GET"])
 def sd_models_api():
     """List locally available Stable Diffusion / image models."""
@@ -3078,7 +2988,6 @@ def sd_models_api():
             return jsonify(resp.json()), resp.status_code
     except Exception as e:
         return jsonify({"error": str(e), "data": []}), 500
-
 
 @app.route("/api/sd/capabilities", methods=["GET"])
 def sd_capabilities_api():
@@ -3096,7 +3005,6 @@ def sd_capabilities_api():
     except Exception as e:
         return jsonify({"error": str(e), "native": False}), 503
 
-
 @app.route("/api/sd/loras", methods=["GET", "POST"])
 def sd_loras_api():
     """The add-ons (LoRAs) there are for a picture model, or download one from Hugging Face."""
@@ -3113,7 +3021,6 @@ def sd_loras_api():
     except Exception as e:
         return jsonify({"error": str(e)}), 503
 
-
 @app.route("/api/sd/presets", methods=["GET"])
 def sd_presets_api():
     """Fetch presets for realistic photo editing and flyer text generation."""
@@ -3125,7 +3032,6 @@ def sd_presets_api():
             return jsonify(resp.json()), resp.status_code
     except Exception as e:
         return jsonify({"error": str(e)}), 500
-
 
 @app.route("/api/sd/edit-recipes", methods=["GET"])
 def sd_edit_recipes_api():
@@ -3156,7 +3062,6 @@ def sd_edit_recipes_api():
     except Exception as e:
         return jsonify({"error": str(e), "recipes": []}), 500
 
-
 @app.route("/api/sd/load", methods=["POST"])
 def sd_load_api():
     """Load a Stable Diffusion model into the sd-server backend (no generation)."""
@@ -3170,7 +3075,6 @@ def sd_load_api():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 def _detail(picture, box: tuple[int, int, int, int]) -> float:
     """The share of a part of the picture that is edges: writing and objects score high, sky and walls low."""
     from PIL import ImageFilter
@@ -3179,7 +3083,6 @@ def _detail(picture, box: tuple[int, int, int, int]) -> float:
     edges = picture.crop(box).convert("L").filter(ImageFilter.FIND_EDGES)
     edges = edges.crop((1, 1, edges.width - 1, edges.height - 1))
     return sum(edges.histogram()[40:]) / max(1, edges.width * edges.height)
-
 
 def _on_a_strip_below(picture, code, label: str):
     """The picture with a strip in its own colour underneath that holds the code and large words beside it."""
@@ -3208,10 +3111,8 @@ def _on_a_strip_below(picture, code, label: str):
     out.paste(code, (x, height + gap), corners)
     return out
 
-
 # Above this share of edges a corner holds something that must not be covered.
 _BUSY_CORNER = 0.03
-
 
 def embed_qr_code_onto_image(b64_image_str: str, qr_text: str, position: str = "auto", label: str = "SCAN ME") -> str:
     """Put a scannable QR code on the picture; raises ValueError when that is not possible.
@@ -3282,7 +3183,6 @@ def embed_qr_code_onto_image(b64_image_str: str, qr_text: str, position: str = "
     base_img.save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode("utf-8")
 
-
 def _with_qr_codes(answer: dict, qr_text: str, position: str, label: str) -> dict:
     """The finished pictures with the code on them. A failure keeps the picture and says so in ``qr_error``."""
     for item in answer.get("data") or []:
@@ -3296,7 +3196,6 @@ def _with_qr_codes(answer: dict, qr_text: str, position: str, label: str) -> dic
                 answer["qr_error"] = f"The QR code could not be added: {exc}"
     return answer
 
-
 @app.route("/api/stop/<name>", methods=["POST"])
 def stop_api(name: str):
     """The Stop button, or the page being closed: end the request sent with this name in ``X-Stop-Name``."""
@@ -3309,7 +3208,6 @@ def stop_api(name: str):
         return jsonify(resp.json()), resp.status_code
     except Exception as e:
         return jsonify({"error": f"It could not be stopped: {e}"}), 502
-
 
 @app.route("/api/sd/generate", methods=["POST"])
 def sd_generate_api():
@@ -3331,7 +3229,6 @@ def sd_generate_api():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 @app.route("/api/companions", methods=["GET"])
 def list_companions():
     """List companion model files (VAE / LLM / CLIP / T5XXL) available for SD models."""
@@ -3348,7 +3245,6 @@ def list_companions():
                 if fn.lower().endswith((".gguf", ".safetensors")) and fn not in found:
                     found.append(fn)
     return jsonify({"companions": found})
-
 
 @app.route("/api/sd/edit", methods=["POST"])
 def sd_edit_api():
@@ -3395,14 +3291,12 @@ def sd_edit_api():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 OCR_MAX_PAGES = int(os.getenv("OCR_MAX_PAGES", "20") or 20)
 _OCR_SCHEMA = {
     "type": "object",
     "properties": {key: {"type": "string"} for key in ("full_text", "headline", "subtext", "badge")},
     "required": ["full_text", "headline", "subtext", "badge"],
 }
-
 
 def _ocr_fields(raw_text: str) -> dict[str, str]:
     """The four fields from a model's answer; an answer in any other form counts as the full text."""
@@ -3415,10 +3309,8 @@ def _ocr_fields(raw_text: str) -> dict[str, str]:
         parsed = {"full_text": raw_text}
     return {key: str(parsed.get(key) or "").strip() for key in ("full_text", "headline", "subtext", "badge")}
 
-
 #: A reader may first have to wait for a picture that is being drawn on the same cards.
 _VISION_WAIT = 900.0
-
 
 @app.route("/api/vision/ocr", methods=["POST"])
 def vision_ocr_api():
@@ -3534,7 +3426,6 @@ def vision_ocr_api():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 @app.route("/api/images/text_compose", methods=["POST"])
 def text_compose_api():
     """Deterministic text-line editing: erase a horizontal text band and/or
@@ -3617,7 +3508,6 @@ def text_compose_api():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 # --------------------------------------------------------------------------- video studio API routes
 @app.route("/api/video/models", methods=["GET"])
 def video_models_api():
@@ -3640,7 +3530,6 @@ def video_models_api():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 @app.route("/api/video/capabilities", methods=["GET"])
 def video_capabilities_api():
     """Report video generation capabilities.
@@ -3662,7 +3551,6 @@ def video_capabilities_api():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 @app.route("/api/video/generate", methods=["POST"])
 def video_generate_api():
     """Generate video or GIF via the Alpaca proxy.
@@ -3670,7 +3558,6 @@ def video_generate_api():
     Supports text-to-video, reference-image motion, and AI motion stitching
     from ordered keyframes. Output format can be video or GIF.
     """
-    import base64
 
     import requests
 
@@ -3679,63 +3566,40 @@ def video_generate_api():
         output_format = payload.get("output_format", "video")
         model = payload.get("model", "")
 
-        # Build multipart form data for the proxy
-        files = []
-        ref_images = payload.get("ref_images", [])
-        if ref_images:
-            for i, img in enumerate(ref_images):
-                if isinstance(img, str) and img.startswith("data:image"):
-                    # Decode base64 data URL
-                    _header, data = img.split(",", 1)
-                    b = base64.b64decode(data)
-                    files.append(("ref_images", (f"ref_{i}.png", b, "image/png")))
-                elif isinstance(img, (str, bytes)):
-                    if isinstance(img, str):
-                        b = base64.b64decode(img) if img.startswith("<") or img[:2] == "data" else img.encode()
-                    else:
-                        b = img
-                    files.append(("ref_images", (f"ref_{i}.png", b, "image/png")))
-
+        # Extract parameters from payload
         init_image = payload.get("init_image")
         end_image = payload.get("end_image")
-        keyframes = payload.get("keyframes", [])
-        prompt = payload.get("prompt", "")
-        ref_audios = payload.get("ref_audios", [])
         frames = payload.get("frames", 30)
         fps = payload.get("fps", 8)
         resolution = payload.get("resolution", "512x512")
         seed = payload.get("seed", "")
         temporal_tiling = payload.get("temporal_tiling", 0)
 
-        form_data = {
+        # Build JSON payload for the proxy
+        # Forward as JSON (proxy parses via await request.json(), not multipart)
+        json_payload = {
             "model": model,
-            "prompt": prompt,
+            "prompt": payload.get("prompt", ""),
             "output_format": output_format,
-            "frames": str(frames),
-            "fps": str(fps),
+            "frames": frames,
+            "fps": fps,
             "size": resolution,
-            "seed": str(seed) if seed else "",
-            "temporal_tiling": str(temporal_tiling),
+            "seed": seed if seed else "",
+            "temporal_tiling": temporal_tiling,
         }
-
-        if init_image:
-            if isinstance(init_image, str) and init_image.startswith("data:image"):
-                _header, data = init_image.split(",", 1)
-                b = base64.b64decode(data)
-                form_data["init_image"] = ("init.png", b, "image/png")
-            else:
-                form_data["init_image"] = init_image
-        if end_image:
-            if isinstance(end_image, str) and end_image.startswith("data:image"):
-                _header, data = end_image.split(",", 1)
-                b = base64.b64decode(data)
-                form_data["end_image"] = ("end.png", b, "image/png")
-            else:
-                form_data["end_image"] = end_image
+        ref_images = payload.get("ref_images", [])
+        if ref_images:
+            json_payload["ref_images"] = ref_images
+        if init_image is not None:
+            json_payload["init_image"] = init_image
+        if end_image is not None:
+            json_payload["end_image"] = end_image
+        keyframes = payload.get("keyframes", [])
         if keyframes:
-            form_data["keyframes"] = keyframes
+            json_payload["keyframes"] = keyframes
+        ref_audios = payload.get("ref_audios", [])
         if ref_audios:
-            form_data["ref_audios"] = ref_audios
+            json_payload["ref_audios"] = ref_audios
 
         proxy_url = os.getenv("ALPACA_PROXY_URL")
         if not proxy_url:
@@ -3743,11 +3607,10 @@ def video_generate_api():
         proxy_url = proxy_url.strip()
         if not proxy_url:
             return jsonify({"error": "ALPACA_PROXY_URL environment variable is empty"}), 500
-        resp = requests.post(f"{proxy_url}/v1/videos/generations", data=form_data, files=files, timeout=300)
+        resp = requests.post(f"{proxy_url}/v1/videos/generations", json=json_payload, timeout=300)
         return jsonify(resp.json()), resp.status_code
     except Exception as e:
         return jsonify({"error": str(e)}), 500
-
 
 # --------------------------------------------------------------------------- saved video clips storage
 # Same directory the proxy writes finished clips into (alpaca-proxy.py
@@ -3757,7 +3620,6 @@ def video_generate_api():
 VIDEO_CLIPS_DIR = Path(os.getenv("DATA_DIR", "data")) / "video_clips"
 VIDEO_CLIPS_DIR.mkdir(parents=True, exist_ok=True)
 
-
 def _safe_clip_path(filename: str) -> Path | None:
     """Validate and return a safe clip path, or None if unsafe.
 
@@ -3766,7 +3628,7 @@ def _safe_clip_path(filename: str) -> Path | None:
     directory are rejected. The base is resolved first so a relative DATA_DIR
     still matches the absolute candidate.
     """
-    if not filename or any(ch in filename for ch in "/\\\x00"):
+    if not filename or any(ch in filename for ch in "/\\x00"):
         return None
     safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "", filename)
     if not safe_name or safe_name.startswith(".") or ".." in safe_name:
@@ -3776,7 +3638,6 @@ def _safe_clip_path(filename: str) -> Path | None:
     if target.parent != base or not target.is_file():
         return None
     return target
-
 
 @app.route("/api/video/clips", methods=["GET"])
 def video_clips_list():
@@ -3789,7 +3650,6 @@ def video_clips_list():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
     return jsonify({"clips": clips})
-
 
 @app.route("/api/video/clips/<filename>", methods=["GET", "DELETE"])
 def video_clip_serve_delete(filename):
@@ -3814,7 +3674,6 @@ def video_clip_serve_delete(filename):
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 # ══════════════════════════════ IMAGE ANIMATION ═══════════════════════════════
 # Seeding does not animate. A still image model has no temporal state, so the
 # same prompt at two seeds gives two unrelated pictures - not two frames of one
@@ -3837,7 +3696,6 @@ _ANIM_MAX_FRAMES = 240
 # so the budget is checked before any frame is rendered, not after.
 _ANIM_MAX_TOTAL_PIXELS = 150_000_000
 
-
 def _anim_num(source: Mapping[str, Any], key: str, default: float) -> float:
     """Coerce one animation knob, naming the field when it is not a number.
 
@@ -3853,13 +3711,11 @@ def _anim_num(source: Mapping[str, Any], key: str, default: float) -> float:
     except (TypeError, ValueError):
         raise _BadNumber(key, raw) from None
 
-
 def _anim_int(source: Mapping[str, Any], key: str, default: int) -> int:
     value = _anim_num(source, key, default)
     if value != int(value):
         raise _BadNumber(key, value)
     return int(value)
-
 
 def _anim_size(source: Mapping[str, Any]) -> tuple[int, int]:
     """Parse "WxH", "W" (square) or [w, h]."""
@@ -3885,7 +3741,6 @@ def _anim_size(source: Mapping[str, Any]) -> tuple[int, int]:
         except (TypeError, ValueError) as e:
             raise _BadNumber("size", raw) from e
     return width, height
-
 
 @app.route("/api/image/animate", methods=["GET"])
 def image_animate_status():
@@ -3944,7 +3799,6 @@ def image_animate_status():
             },
         }
     )
-
 
 @app.route("/api/image/animate", methods=["POST"])
 def image_animate_render():
@@ -4108,7 +3962,6 @@ def image_animate_render():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 def _anim_named_artifacts(source: Mapping[str, Any]) -> list[Any]:
     """Open every ``artifact`` / ``artifacts`` / ``artifact_b64`` source.
 
@@ -4141,7 +3994,6 @@ def _anim_named_artifacts(source: Mapping[str, Any]) -> list[Any]:
         out.append(_PILImage.open(BytesIO(decoded)))
     return out
 
-
 def _anim_artifact_path(name: str) -> Path:
     """Resolve a name to a file inside data/artifacts, or refuse.
 
@@ -4156,14 +4008,12 @@ def _anim_artifact_path(name: str) -> Path:
         raise ValueError(f"no artifact named {name!r}")
     return candidate
 
-
 def _router_id_to_public(model_id: str) -> str:
     """Convert router model ID (with -- separator) to public name (with : separator)."""
     if "--" in model_id:
         family, tag = model_id.rsplit("--", 1)
         return f"{family}:{tag}"
     return model_id
-
 
 def _get_router_text_models() -> list[str]:
     """Return all text/VL model IDs from llama-server router (includes standalone GGUFs without Ollama manifests)."""
@@ -4207,7 +4057,6 @@ def _get_router_text_models() -> list[str]:
         pass
     return []
 
-
 def _get_active_text_model() -> str:
     """Helper to return the currently loaded model on proxy, or first available text/VL model."""
     try:
@@ -4232,7 +4081,6 @@ def _get_active_text_model() -> str:
     if router_models:
         return router_models[0]
     return ""
-
 
 @app.route("/api/models/text")
 def get_text_models():
@@ -4266,9 +4114,7 @@ def get_text_models():
 
     return jsonify({"models": combined})
 
-
 VISION_MODEL_WORDS = ("vl", "vision", "llava", "mmproj", "moondream", "cogvlm", "minicpm-v")
-
 
 @app.route("/api/models/vision")
 def get_vision_models():
@@ -4322,7 +4168,6 @@ def get_vision_models():
     vision_models.sort(key=lambda name: (name == home, name in in_memory, _sort_key(name)), reverse=True)
     return jsonify({"models": vision_models})
 
-
 @app.route("/api/models/online")
 def get_online_models_api():
     """Return configured online LLM providers and available catalog of online models."""
@@ -4337,7 +4182,6 @@ def get_online_models_api():
         )
     except Exception as e:
         return jsonify({"error": str(e)}), 500
-
 
 @app.route("/api/thermal/watchdog", methods=["GET"])
 def get_thermal_watchdog_api():
@@ -4354,7 +4198,6 @@ def get_thermal_watchdog_api():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 @app.route("/api/thermal/watchdog", methods=["POST"])
 def save_thermal_watchdog_api():
     """Save thermal watchdog settings (enabled flag + temperature thresholds)."""
@@ -4366,7 +4209,6 @@ def save_thermal_watchdog_api():
         return jsonify({"success": True, "config": cfg})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
-
 
 #: The model curator service (docker-compose.yml alpaca-curator). The dashboard
 #: reaches it by name on the compose network and forwards CURATOR_TOKEN.
@@ -4408,7 +4250,6 @@ _CURATOR_REVIEW_GET_PARAMS = {
     "jobs": ("base", "head", "context", "path", "side", "start", "end", "ref", "from_hunk"),
 }
 _CURATOR_BOOL_PARAMS = {"true", "false", "1", "0"}
-
 
 @app.route("/api/curator/<path:sub>", methods=["GET", "POST", "PATCH", "DELETE"])
 def curator_proxy_api(sub: str):
@@ -4552,7 +4393,6 @@ def curator_proxy_api(sub: str):
         body = {"error": "curator returned a non-JSON response"}
     return jsonify(body), resp.status_code
 
-
 @app.route("/api/online/providers", methods=["GET"])
 def get_online_providers_credentials_api():
     """Return configured status and masked keys for all online providers."""
@@ -4568,7 +4408,6 @@ def get_online_providers_credentials_api():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 #: Which selected models depend on which .env key. Clearing a key leaves models
 #: nobody can call, so they are dropped from the selection with it (history stays).
 _ONLINE_KEY_PREFIXES = {
@@ -4583,7 +4422,6 @@ _ONLINE_KEY_PREFIXES = {
     "GEMINI_API_KEY": {"gemini"},
     "CLINE_API_KEY": {"cline_pass"},
 }
-
 
 def _drop_unconfigured_online_models(prefixes):
     """Forget the selected models of providers whose credentials just went away.
@@ -4609,7 +4447,6 @@ def _drop_unconfigured_online_models(prefixes):
     except Exception as e:
         print(f"[online] could not drop models of a removed provider: {e}")
         return []
-
 
 @app.route("/api/online/providers/save", methods=["POST"])
 def save_online_providers_credentials_api():
@@ -4653,7 +4490,6 @@ def save_online_providers_credentials_api():
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 
-
 @app.route("/api/online/providers/alpaca/generate", methods=["POST"])
 def generate_alpaca_token_api():
     """Generate a cryptographically secure token for Alpaca proxy protection."""
@@ -4664,7 +4500,6 @@ def generate_alpaca_token_api():
         return jsonify({"token": token, "success": True})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
-
 
 @app.route("/api/online/providers/test", methods=["POST"])
 def test_online_provider_connection_api():
@@ -4681,9 +4516,7 @@ def test_online_provider_connection_api():
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 
-
 LLM_SERVER_REASONING_FORMATS = ("auto", "none", "deepseek", "deepseek-legacy")
-
 
 def _read_dotenv_values(keys):
     """Read raw values for keys from the repo .env file (the UI-owned source of truth)."""
@@ -4704,7 +4537,6 @@ def _read_dotenv_values(keys):
             pass
     return {k: found.get(k) for k in keys}
 
-
 def _llama_server_live_env():
     """Environment of the running llama-server container, or None if unreachable."""
     try:
@@ -4718,7 +4550,6 @@ def _llama_server_live_env():
         return env
     except Exception:
         return None
-
 
 @app.route("/api/settings/llm-server", methods=["GET"])
 def get_llm_server_settings_api():
@@ -4740,7 +4571,6 @@ def get_llm_server_settings_api():
         )
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
-
 
 def _llama_recreate_kwargs(attrs, new_env):
     """Build docker-SDK create kwargs for llama-server from its live attrs.
@@ -4813,7 +4643,6 @@ def _llama_recreate_kwargs(attrs, new_env):
     networks = list((attrs.get("NetworkSettings", {}).get("Networks") or {}).keys())
     return kwargs, networks
 
-
 def regenerate_models_ini_for_reasoning(budget: int, fmt: str) -> tuple[list[str], dict[str, str]]:
     """Rewrite every engine's models.ini so the new [*] reasoning defaults apply.
 
@@ -4849,7 +4678,6 @@ def regenerate_models_ini_for_reasoning(budget: int, fmt: str) -> tuple[list[str
             detail = (result.stderr or result.stdout or f"exit {result.returncode}").strip()
             errors[engine] = detail[-500:]
     return updated, errors
-
 
 @app.route("/api/settings/llm-server", methods=["POST"])
 def save_llm_server_settings_api():
@@ -4935,7 +4763,6 @@ def save_llm_server_settings_api():
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 
-
 @app.route("/api/online/models/search", methods=["GET"])
 def search_online_models_api():
     """Search and discover live online models from remote APIs."""
@@ -4952,7 +4779,6 @@ def search_online_models_api():
         return jsonify({"success": True, "models": models, "count": len(models)})
     except Exception as e:
         return jsonify({"success": False, "models": [], "count": 0, "error": str(e)}), 500
-
 
 @app.route("/api/online/models/selected", methods=["GET", "POST"])
 def selected_online_models_api():
@@ -4976,7 +4802,6 @@ def selected_online_models_api():
         return jsonify({"success": True, "models": models, "count": len(models)})
     except Exception as e:
         return jsonify({"success": False, "models": [], "error": str(e)}), 500
-
 
 @app.route("/api/online/models/remove", methods=["POST"])
 def remove_online_model_api():
@@ -5056,7 +4881,6 @@ def remove_online_model_api():
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 
-
 @app.route("/api/models/tracking")
 def get_models_tracking_api():
     """Returns tracking summary for newly added models vs previously benchmarked items."""
@@ -5082,7 +4906,6 @@ def get_models_tracking_api():
         return jsonify(summary)
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
-
 
 @app.route("/api/vision/describe", methods=["POST"])
 def vision_describe_api():
@@ -5192,7 +5015,6 @@ def vision_describe_api():
             )
     except Exception as e:
         return jsonify({"error": str(e)}), 500
-
 
 @app.route("/api/vision/synthesize_edit_prompt", methods=["POST"])
 def vision_synthesize_edit_prompt_api():
@@ -5341,7 +5163,6 @@ def vision_synthesize_edit_prompt_api():
             }
         )
 
-
 def expand_benchmark_groups(
     groups: list[str] | None, test_ids: list[str] | None
 ) -> tuple[list[str] | None, list[str] | None]:
@@ -5362,7 +5183,6 @@ def expand_benchmark_groups(
     if test_ids:
         ids &= set(test_ids)
     return sorted({id_to_cat[t] for t in ids}), sorted(ids)
-
 
 @app.route("/api/run", methods=["POST"])
 def start_benchmark():
@@ -5482,7 +5302,6 @@ def start_benchmark():
 
     return jsonify({"status": "Benchmark started", "active_run": dict(active_run)})
 
-
 @app.route("/api/sandbox/serve", methods=["POST"])
 def sandbox_serve():
     """Host benchmark-produced web/Node/Python code on a local port for viewing."""
@@ -5495,7 +5314,6 @@ def sandbox_serve():
     if res.get("error"):
         return jsonify({"error": res["error"]}), 500
     return jsonify(res)
-
 
 def _serve_container_host_port(container_id: str, container_port: str = "6080") -> str | None:
     """Resolve a serving container's published host port via the docker socket.
@@ -5526,7 +5344,6 @@ def _serve_container_host_port(container_id: str, container_port: str = "6080") 
         app.logger.warning("serve proxy: cannot resolve port for %s: %s", container_id[:12], e)
         return None
     return None
-
 
 # Execution-trace markers injected into vnc.html (see sandbox_serve_proxy).
 # Head script arms window.__vncTrace + a fetch call-tracer; tail script
@@ -5570,7 +5387,6 @@ _VNC_TLA_RACED = (
     b"_checkWebCodecsH264DecodeSupport(),new Promise(function(__ar){"
     b"setTimeout(function(){__ar(false)},10000);})]);}catch(__e){return false;}})()"
 )
-
 
 @app.route("/serve/<container_id>/", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
 @app.route("/serve/<container_id>/<path:subpath>", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
@@ -5655,7 +5471,6 @@ def sandbox_serve_proxy(container_id: str, subpath: str = ""):
         content_type=resp.headers.get("content-type", "text/html"),
     )
 
-
 @app.route("/serve/audio/<container_id>")
 def sandbox_serve_audio(container_id: str):
     """Stream a serving container's game audio (MP3) through the dashboard origin.
@@ -5729,7 +5544,6 @@ def sandbox_serve_audio(container_id: str):
         content_type="audio/mpeg",
     )
 
-
 def _ws_proxy_pump(src, dst, counter):
     """Relay WebSocket frames from ``src`` to ``dst`` until either side closes."""
     try:
@@ -5745,7 +5559,6 @@ def _ws_proxy_pump(src, dst, counter):
     finally:
         with contextlib.suppress(Exception):
             dst.close()
-
 
 @app.route("/serve/ws/<container_id>/", methods=["GET"], websocket=True)
 @app.route("/serve/ws/<container_id>/<path:ws_path>", methods=["GET"], websocket=True)
@@ -5807,7 +5620,6 @@ def sandbox_serve_ws_proxy(container_id: str, ws_path: str = ""):
     )
     return ""
 
-
 @app.route("/api/sandbox/serve_ui", methods=["POST"])
 def sandbox_serve_ui():
     """Run benchmark-produced X11/UI code (e.g. pygame) and stream it to a browser iframe."""
@@ -5835,7 +5647,6 @@ def sandbox_serve_ui():
         return jsonify({"error": res["error"]}), 500
     return jsonify(res)
 
-
 @app.route("/api/sandbox/stop_serve", methods=["POST"])
 def sandbox_stop_serve():
     """Stop a serving container started by /api/sandbox/serve."""
@@ -5844,7 +5655,6 @@ def sandbox_stop_serve():
     if not cid:
         return jsonify({"error": "No container_id provided"}), 400
     return jsonify(stop_serve(cid))
-
 
 @app.route("/api/sandbox/ui_inner_status", methods=["POST"])
 def sandbox_ui_inner_status():
@@ -5866,7 +5676,6 @@ def sandbox_ui_inner_status():
     )
     return jsonify({"ok": True})
 
-
 @app.route("/api/sandbox/ui/exec", methods=["POST"])
 def sandbox_ui_exec():
     """Run an arbitrary shell command inside a UI container (launcher terminal)."""
@@ -5879,7 +5688,6 @@ def sandbox_ui_exec():
         return jsonify({"error": "No command provided"}), 400
     return jsonify(ui_exec(cid, command))
 
-
 @app.route("/api/sandbox/ui/status", methods=["POST"])
 def sandbox_ui_status():
     """Report a UI container's runtime state (pid, exit code, stdout tail)."""
@@ -5888,7 +5696,6 @@ def sandbox_ui_status():
     if not cid:
         return jsonify({"error": "No container_id provided"}), 400
     return jsonify(ui_status(cid))
-
 
 @app.route("/api/sandbox/ui/screenshot", methods=["POST"])
 def sandbox_ui_screenshot():
@@ -5899,7 +5706,6 @@ def sandbox_ui_screenshot():
         return jsonify({"error": "No container_id provided"}), 400
     return jsonify(ui_screenshot(cid))
 
-
 @app.route("/api/sandbox/ui/restart", methods=["POST"])
 def sandbox_ui_restart():
     """Relaunch the app inside a UI container on the same X display."""
@@ -5908,7 +5714,6 @@ def sandbox_ui_restart():
     if not cid:
         return jsonify({"error": "No container_id provided"}), 400
     return jsonify(ui_restart(cid))
-
 
 def _settings_scan_summary(results_dir: Path) -> list[dict]:
     """settings_scan.py results for the Model Profiles tab.
@@ -5947,7 +5752,6 @@ def _settings_scan_summary(results_dir: Path) -> list[dict]:
                 models[model] = {"model": model, "file": f.name, **entry}
     return sorted(models.values(), key=lambda m: -((m.get("winner") or {}).get("tps") or 0))
 
-
 @app.route("/api/settings-scans", methods=["GET"])
 def settings_scans():
     """Per-model settings-scan winners and the probes behind them, for the
@@ -5965,7 +5769,6 @@ def settings_scans():
     except Exception as e:
         return jsonify({"models": [], "error": str(e)}), 500
 
-
 @app.route("/api/benchmark/groups", methods=["GET"])
 def benchmark_groups():
     """List the available benchmark groups (top-level categories)."""
@@ -5976,7 +5779,6 @@ def benchmark_groups():
         return jsonify({"groups": groups, "quick_benchmark": list(QUICK_BENCHMARK_IDS)})
     except Exception as e:
         return jsonify({"groups": [], "error": str(e)})
-
 
 @app.route("/api/run/shared_llm", methods=["POST"])
 def start_shared_llm_benchmark():
@@ -6062,7 +5864,6 @@ def start_shared_llm_benchmark():
 
     return jsonify({"status": "SharedLLM Benchmark started", "active_run": dict(active_run)})
 
-
 @app.route("/api/tests/multistep", methods=["GET"])
 def list_multistep_workflows():
     """List registered multi-step agentic workflows."""
@@ -6082,9 +5883,7 @@ def list_multistep_workflows():
     except Exception as e:
         return jsonify({"tests": [], "error": str(e)})
 
-
 BUNDLED_THREE_JS = Path(__file__).resolve().parent.parent / "three.min.js"
-
 
 def _serve_artifact_three_js():
     if not BUNDLED_THREE_JS.is_file():
@@ -6095,7 +5894,6 @@ def _serve_artifact_three_js():
         as_attachment=request.args.get("download", "0") == "1",
         download_name="three.min.js",
     )
-
 
 @app.route("/api/multistep/artifact/<path:filename>", methods=["GET"])
 def serve_multistep_artifact(filename):
@@ -6119,7 +5917,6 @@ def serve_multistep_artifact(filename):
         return send_file(str(target), mimetype=mimetype)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
-
 
 def _annotate_multistep_artifact_urls(data: dict) -> dict:
     """Attach web-viewable URLs to multistep result payloads.
@@ -6145,7 +5942,6 @@ def _annotate_multistep_artifact_urls(data: dict) -> dict:
     except Exception:
         pass
     return data
-
 
 @app.route("/api/run/multistep", methods=["POST"])
 def start_multistep_benchmark():
@@ -6229,7 +6025,6 @@ def start_multistep_benchmark():
 
     return jsonify({"status": "MultiStep Benchmark started", "active_run": dict(active_run)})
 
-
 @app.route("/api/benchmark/kill", methods=["POST"])
 def kill_benchmark():
     """Force-kill the benchmark worker and finalize the job.
@@ -6286,7 +6081,6 @@ def kill_benchmark():
             }
         )
 
-
 @app.route("/api/cancel", methods=["POST"])
 def cancel_benchmark():
     """Cancel currently running benchmark"""
@@ -6322,7 +6116,6 @@ def cancel_benchmark():
 
         socketio.emit("benchmark_cancelled", {"message": "Cancellation requested by user"})
     return jsonify({"status": "Cancellation requested"})
-
 
 @app.route("/api/results")
 def get_results_list():
@@ -6400,7 +6193,6 @@ def get_results_list():
         return jsonify({"results": results_list})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
-
 
 def _rebuild_per_model_files():
     """Prune per-model aggregate files that no longer have any backing run snapshot.
@@ -6486,7 +6278,6 @@ def _rebuild_per_model_files():
                     os.remove(pm_path)
     except Exception as e:
         print(f"[results] _rebuild_per_model_files error: {e}")
-
 
 @app.route("/api/results/<filename>", methods=["GET", "DELETE"])
 def get_result_detail(filename):
@@ -6591,7 +6382,6 @@ def get_result_detail(filename):
         return jsonify(data)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
-
 
 @app.route("/api/benchmarks/export", methods=["GET"])
 def export_benchmarks():
@@ -6767,7 +6557,6 @@ def export_benchmarks():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 @app.route("/api/benchmarks/completed", methods=["GET"])
 def benchmarks_completed():
     """Return the test_ids already completed (pass or fail) for a given model.
@@ -6793,7 +6582,6 @@ def benchmarks_completed():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
     return jsonify({"model": model, "completed": completed})
-
 
 def _purge_model_benchmarks(model: str) -> dict[str, Any]:
     """Completely purge all benchmark history, per-model files, artifacts, snapshots, and tracker entries for a model."""
@@ -6917,7 +6705,6 @@ def _purge_model_benchmarks(model: str) -> dict[str, Any]:
         "snapshots_pruned": snapshots_pruned,
     }
 
-
 @app.route("/api/benchmarks/model/<path:model>", methods=["DELETE"])
 def delete_model_benchmarks(model):
     """Delete all benchmark data for a single model across general and SharedLLM suites."""
@@ -6932,7 +6719,6 @@ def delete_model_benchmarks(model):
         )
     except Exception as e:
         return jsonify({"error": str(e)}), 500
-
 
 @app.route("/api/benchmarks/clear", methods=["POST", "DELETE"])
 def clear_all_benchmarks():
@@ -7015,7 +6801,6 @@ def clear_all_benchmarks():
         )
     except Exception as e:
         return jsonify({"error": f"Failed to clear benchmark data: {e}"}), 500
-
 
 @app.route("/api/artifacts", methods=["GET", "POST"])
 def manage_artifacts():
@@ -7116,7 +6901,6 @@ def manage_artifacts():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 @app.route("/api/artifacts/<filename>", methods=["GET", "DELETE"])
 def get_artifact(filename):
     """Download or delete a saved benchmark artifact."""
@@ -7137,7 +6921,6 @@ def get_artifact(filename):
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 @app.route("/api/arcade/published", methods=["GET"])
 def arcade_published():
     """List published arcade slugs + game cards (drives dashboard Publish buttons + Arcade section)."""
@@ -7154,7 +6937,6 @@ def arcade_published():
         )
     except Exception as e:
         return jsonify({"error": str(e)}), 500
-
 
 @app.route("/api/arcade/candidates", methods=["GET"])
 def arcade_candidates():
@@ -7223,7 +7005,6 @@ def arcade_candidates():
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 
-
 @app.route("/api/arcade/ooda/status", methods=["GET"])
 def arcade_ooda_status():
     try:
@@ -7232,7 +7013,6 @@ def arcade_ooda_status():
         return jsonify({"success": True, **status()})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
-
 
 @app.route("/api/arcade/ooda/refresh", methods=["POST"])
 def arcade_ooda_refresh():
@@ -7243,7 +7023,6 @@ def arcade_ooda_refresh():
         return jsonify({"success": True, **act()})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
-
 
 @app.route("/api/arcade/publish", methods=["POST"])
 def arcade_publish():
@@ -7281,7 +7060,6 @@ def arcade_publish():
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 
-
 @app.route("/api/arcade/curate", methods=["POST"])
 def arcade_curate():
     """Choose whether a published game appears on the public arcade shelf.
@@ -7304,7 +7082,6 @@ def arcade_curate():
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 
-
 @app.route("/api/arcade/unpublish", methods=["POST"])
 def arcade_unpublish():
     """Remove a game from the arcade (including its player scores). Body: {slug}."""
@@ -7321,7 +7098,6 @@ def arcade_unpublish():
         return jsonify({"success": True, "slug": slug, "removed": removed})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
-
 
 @app.route("/api/arcade/settings", methods=["GET"])
 def get_arcade_settings_api():
@@ -7342,7 +7118,6 @@ def get_arcade_settings_api():
         )
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
-
 
 @app.route("/api/arcade/settings", methods=["POST"])
 def save_arcade_settings_api():
@@ -7367,7 +7142,6 @@ def save_arcade_settings_api():
         return jsonify({"success": True, "auto_publish_score": threshold})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
-
 
 # llama-server's --models-preset parser rejects keys it does not recognise and
 # the container then crash-loops, so only keys that are real llama-server
@@ -7491,13 +7265,11 @@ LLAMA_PRESET_KEYS = frozenset(
     }
 )
 
-
 def split_preset_settings(settings: dict) -> tuple[dict, dict]:
     """Split profile settings into (models.ini keys, overlay-only keys)."""
     preset = {k: v for k, v in settings.items() if k in LLAMA_PRESET_KEYS}
     harness = {k: v for k, v in settings.items() if k not in LLAMA_PRESET_KEYS}
     return preset, harness
-
 
 def get_models_ini_path():
     # 1. Check ROUTER_MODELS_DIR env variable
@@ -7513,7 +7285,6 @@ def get_models_ini_path():
     # 3. Fallback to host workspace directory .alpaca-router/models.ini
     base_dir = Path(__file__).resolve().parent.parent
     return base_dir / ".alpaca-router" / "models.ini"
-
 
 @app.route("/api/profiles")
 def get_profiles():
@@ -7599,7 +7370,6 @@ def get_profiles():
         return jsonify({"profiles": profiles})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
-
 
 @app.route("/api/profiles/save", methods=["POST"])
 def save_profile():
@@ -7725,7 +7495,6 @@ def save_profile():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 def _resolve_sd_profile_path(router_dir, section):
     """Return the canonical ``.profile.json`` path for an image/SD model section.
 
@@ -7739,7 +7508,6 @@ def _resolve_sd_profile_path(router_dir, section):
         if symlink.exists() or symlink.is_symlink():
             return router_dir / f"{section}{ext}.profile.json"
     return router_dir / f"{section}.profile.json"
-
 
 @app.route("/api/profiles/delete", methods=["POST"])
 def delete_profile():
@@ -7789,7 +7557,6 @@ def delete_profile():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 @app.route("/api/logs/download")
 def download_logs():
     """Download historical proxy logs as a text file"""
@@ -7818,7 +7585,6 @@ def download_logs():
     except Exception as e:
         return f"Failed to retrieve logs: {e!s}", 500
 
-
 def _restart_container_via_docker(name: str, delay_s: float = 0.0) -> tuple[bool, str]:
     """Restart a container through the Docker socket.
 
@@ -7837,7 +7603,6 @@ def _restart_container_via_docker(name: str, delay_s: float = 0.0) -> tuple[bool
         return True, ""
     except Exception as e:
         return False, str(e)
-
 
 @app.route("/api/proxy/restart", methods=["POST"])
 def restart_proxy_services():
@@ -7906,7 +7671,6 @@ def restart_proxy_services():
         )
     return jsonify({"status": "success", "message": "Backend restart sequence initiated.", "steps": steps})
 
-
 # --- Request Monitor payloads ---------------------------------------------------------------
 # A completed request entry carries its whole prompt (tens of kilobytes) plus the response and
 # thinking text. Two hundred of them came to 13.7 MB, and the monitor polls every couple of
@@ -7936,7 +7700,6 @@ _REQUEST_REDACTIONS = (
     ),
 )
 
-
 def _redact_request_text(text: str) -> str:
     """Strip credentials from prompt/response text, as alpaca-proxy's sanitize_prompt does."""
     if not text:
@@ -7944,7 +7707,6 @@ def _redact_request_text(text: str) -> str:
     for pattern, replacement in _REQUEST_REDACTIONS:
         text = pattern.sub(replacement, text)
     return text
-
 
 def _redacted_request_entry(entry: Mapping[str, Any], *, include_images: bool = False) -> dict[str, Any]:
     """One request in full (prompt, response, thinking included), redacted.
@@ -7965,10 +7727,8 @@ def _redacted_request_entry(entry: Mapping[str, Any], *, include_images: bool = 
             full.pop("images", None)
     return full
 
-
 def _request_text_length(value: Any) -> int:
     return len(value) if isinstance(value, str) else 0
-
 
 def _request_entry_signature(entry: Mapping[str, Any]) -> tuple[Any, ...]:
     """What a monitor draws for an entry, small enough to remember for every request.
@@ -7996,14 +7756,12 @@ def _request_entry_signature(entry: Mapping[str, Any]) -> tuple[Any, ...]:
         len(images) if isinstance(images, list) else 0,
     )
 
-
 # Guarded because Flask serves requests on several threads and every one of them may touch
 # the versions at once.
 _REQUEST_VERSION_LOCK = threading.Lock()
 _REQUEST_VERSION_COUNTER = 0
 _REQUEST_ENTRY_VERSIONS: dict[str, tuple[int, tuple[Any, ...]]] = {}
 _REQUEST_REMOVALS: deque[tuple[int, str]] = deque(maxlen=_REQUEST_REMOVALS_MAX)
-
 
 def _sync_request_versions(entries: list[Mapping[str, Any]]) -> dict[str, int]:
     """Give every new or changed entry a new logical version, and record what left the buffer."""
@@ -8031,11 +7789,9 @@ def _sync_request_versions(entries: list[Mapping[str, Any]]) -> dict[str, int]:
             _REQUEST_REMOVALS.append((_REQUEST_VERSION_COUNTER, request_id))
     return versions
 
-
 def _request_cursor_value() -> str:
     with _REQUEST_VERSION_LOCK:
         return f"{_REQUEST_CURSOR_PREFIX}.{_REQUEST_VERSION_COUNTER}"
-
 
 def _request_cursor_since(raw: Any) -> int | None:
     """Decode ?since=. None means a full first page (absent, malformed, or from a restart)."""
@@ -8056,18 +7812,15 @@ def _request_cursor_since(raw: Any) -> int | None:
         return None
     return since
 
-
 def _request_removed_since(since: int) -> list[str]:
     with _REQUEST_VERSION_LOCK:
         return [request_id for version, request_id in _REQUEST_REMOVALS if version > since]
-
 
 def _request_timestamp(value: Any) -> float:
     try:
         return float(value)
     except (TypeError, ValueError):
         return 0.0
-
 
 def _request_matches_query(entry: Mapping[str, Any], query: str) -> bool:
     """Case-insensitive match over model, source, id and the FULL prompt.
@@ -8083,14 +7836,12 @@ def _request_matches_query(entry: Mapping[str, Any], query: str) -> bool:
             return True
     return bool(entry.get("prompt_keeper") and query in "warmup prompt-keeper")
 
-
 def _request_list_limit(raw: Any) -> int:
     try:
         limit = int(raw)
     except (TypeError, ValueError):
         return _REQUEST_LIST_LIMIT_DEFAULT
     return max(1, min(_REQUEST_LIST_LIMIT_MAX, limit))
-
 
 def _find_proxy_request_detail(proxy_url: str, request_id: str) -> dict[str, Any] | None:
     """Look one request up in the proxy's live lists, then in its resubmit replay records."""
@@ -8112,7 +7863,6 @@ def _find_proxy_request_detail(proxy_url: str, request_id: str) -> dict[str, Any
             if isinstance(recorded, Mapping):
                 return dict(recorded)
     return None
-
 
 @app.route("/api/requests")
 def get_active_requests():
@@ -8209,7 +7959,6 @@ def get_active_requests():
     except Exception as e:
         return jsonify({"error": f"Failed to fetch requests telemetry from proxy: {e!s}"}), 500
 
-
 @app.route("/api/requests/<string:request_id>")
 def get_request_detail(request_id: str):
     """The full text of one request (prompt, response, thinking), redacted as the monitor shows it."""
@@ -8252,7 +8001,6 @@ def get_request_detail(request_id: str):
         found.setdefault("image_count", len(images))
     return jsonify(found)
 
-
 @app.route("/api/requests/clear", methods=["POST"])
 def clear_completed_requests():
     """Clear completed requests buffer in the proxy"""
@@ -8275,7 +8023,6 @@ def clear_completed_requests():
                 return jsonify({"error": f"Proxy returned status {resp.status_code}"}), resp.status_code
     except Exception as e:
         return jsonify({"error": f"Failed to clear requests history in proxy: {e!s}"}), 500
-
 
 @app.route("/api/requests/cancel", methods=["POST"])
 def cancel_stuck_request():
@@ -8303,7 +8050,6 @@ def cancel_stuck_request():
             continue
 
     return jsonify({"error": "Could not connect to any proxy endpoints."}), 503
-
 
 @app.route("/api/requests/resubmit/<string:request_id>", methods=["POST"])
 def resubmit_stuck_request(request_id):
@@ -8432,7 +8178,6 @@ def resubmit_stuck_request(request_id):
 
     return jsonify({"error": "Request not found in any proxy"}), 404
 
-
 @app.route("/api/telemetry/history")
 def get_telemetry_history():
     """Fetch telemetry history for a specific model"""
@@ -8529,7 +8274,6 @@ def get_telemetry_history():
         payload["skipped_lines"] = skipped
     return jsonify(payload)
 
-
 @app.route("/api/telemetry/recommendations")
 def get_telemetry_recommendations():
     """Run configuration analyzer and fetch recommendations"""
@@ -8613,7 +8357,6 @@ def get_telemetry_recommendations():
             }
         )
 
-
 @app.route("/api/telemetry/recommendations/apply", methods=["POST"])
 def apply_telemetry_recommendations():
     """Apply recommendations to the model profile overlay"""
@@ -8693,7 +8436,6 @@ def apply_telemetry_recommendations():
         )
     except Exception as e:
         return jsonify({"error": f"Failed to apply tuning properties: {e!s}"}), 500
-
 
 @app.route("/api/analyze/all")
 def analyze_all_models():
@@ -8801,7 +8543,6 @@ def analyze_all_models():
 
     return envelope(models_analyzed=len(results), models_skipped=skipped, results=results)
 
-
 def _get_currently_loaded_model():
     """Return the name of the model currently loaded in the proxy, or None."""
     import httpx
@@ -8819,7 +8560,6 @@ def _get_currently_loaded_model():
     except Exception:
         pass
     return None
-
 
 def _model_for_writing() -> str | None:
     """The language model to write with when nobody named one: the loaded one, else the one used last.
@@ -8845,10 +8585,8 @@ def _model_for_writing() -> str | None:
             if _canonical_model_name(name) in known and not _reads_pictures(name)]
     return max(used)[1] if used else None
 
-
 def _reads_pictures(model: str) -> bool:
     return any(word in model.lower() for word in VISION_MODEL_WORDS)
-
 
 @app.route("/api/routing/matrix", methods=["GET", "POST"])
 def get_or_post_routing_matrix():
@@ -8917,7 +8655,6 @@ def get_or_post_routing_matrix():
             return jsonify(default_matrix)
     else:
         return jsonify(default_matrix)
-
 
 @app.route("/api/routing/optimal")
 def get_optimal_model():
@@ -9010,7 +8747,6 @@ def get_optimal_model():
         }
     )
 
-
 @app.route("/api/usage")
 def get_model_usage():
     """Get model usage statistics from the proxy"""
@@ -9030,7 +8766,6 @@ def get_model_usage():
                 return jsonify({"error": f"Proxy returned status {resp.status_code}"}), resp.status_code
     except Exception as e:
         return jsonify({"error": f"Failed to fetch model usage stats: {e!s}"}), 500
-
 
 @app.route("/api/models/switch", methods=["POST"])
 def switch_model():
@@ -9057,7 +8792,6 @@ def switch_model():
     except Exception as e:
         return jsonify({"error": f"Failed to switch model: {e!s}"}), 500
 
-
 @app.route("/api/models/unload", methods=["POST"])
 def unload_model():
     """Unload a model via the proxy"""
@@ -9083,7 +8817,6 @@ def unload_model():
     except Exception as e:
         return jsonify({"error": f"Failed to unload model: {e!s}"}), 500
 
-
 @app.route("/api/vram/clear", methods=["POST"])
 def clear_vram():
     """Clear VRAM via the proxy"""
@@ -9103,7 +8836,6 @@ def clear_vram():
                 return jsonify({"error": resp.text}), resp.status_code
     except Exception as e:
         return jsonify({"error": f"Failed to clear VRAM: {e!s}"}), 500
-
 
 @app.route("/api/errors")
 def get_model_errors():
@@ -9155,7 +8887,6 @@ def get_model_errors():
     except Exception as e:
         return jsonify({"error": f"Failed to fetch errors: {e!s}"}), 500
 
-
 @app.route("/api/errors/clear", methods=["POST"])
 def clear_model_errors():
     """Clear in-memory error buffer via the proxy."""
@@ -9171,7 +8902,6 @@ def clear_model_errors():
             return jsonify(resp.json())
     except Exception as e:
         return jsonify({"error": str(e)}), 500
-
 
 @app.route("/api/models/delete", methods=["POST"])
 def delete_model():
@@ -9215,7 +8945,6 @@ def delete_model():
                 return jsonify({"error": err_msg}), resp.status_code
     except Exception as e:
         return jsonify({"error": f"Failed to delete model: {e!s}"}), 500
-
 
 @app.route("/api/models/search", methods=["POST"])
 def search_models():
@@ -9399,7 +9128,6 @@ def search_models():
 
     return jsonify({"results": results})
 
-
 @app.route("/api/models/huggingface/files", methods=["GET"])
 def get_hf_files():
     """List downloadable model files (.gguf and .safetensors) in a Hugging Face repository"""
@@ -9480,7 +9208,6 @@ def get_hf_files():
         return jsonify({"files": model_files, "repo_type": "stable-diffusion" if is_sd_repo else "llm"})
     except Exception as e:
         return jsonify({"error": f"Error fetching Hugging Face files: {e!s}"}), 500
-
 
 @app.route("/api/models/ollama/tags", methods=["GET"])
 def get_ollama_model_tags():
@@ -9575,7 +9302,6 @@ def get_ollama_model_tags():
     except Exception as e:
         return jsonify({"error": f"Error fetching Ollama model tags: {e!s}"}), 500
 
-
 @app.route("/api/models/pull", methods=["POST"])
 def trigger_model_pull():
     """Trigger a background pull of a model via alpaca-puller.py"""
@@ -9613,7 +9339,6 @@ def trigger_model_pull():
         }
     )
 
-
 @app.route("/api/models/pulls/active", methods=["GET"])
 def get_active_pulls():
     """Retrieve currently active downloads and their logs"""
@@ -9632,7 +9357,6 @@ def get_active_pulls():
                 }
             }
         )
-
 
 @app.route("/api/models/pulls/<model_id>/stop", methods=["POST"])
 def stop_pull(model_id):
@@ -9654,7 +9378,6 @@ def stop_pull(model_id):
 
     return jsonify({"status": "stopping", "message": f"Stopping pull for {pull['model']}..."})
 
-
 @app.route("/api/models/pulls/<model_id>/cancel", methods=["POST"])
 def cancel_pull(model_id):
     """Cancel a pull: stop it and remove any partial downloads."""
@@ -9674,14 +9397,12 @@ def cancel_pull(model_id):
 
     return jsonify({"status": "cancelled", "message": f"Pull for {pull['model']} cancelled."})
 
-
 @socketio.on("connect")
 def handle_connect():
     print("Client connected")
     _hydrate_external_run()
     with active_run_lock:
         socketio.emit("sync_status", dict(active_run))
-
 
 # ---------------------------------------------------------------------------
 # Code sandbox terminal (Test Browser "Run" for text-based languages)
@@ -9696,7 +9417,6 @@ SANDBOX_TIMEOUT = 600  # seconds before a run is force-killed
 
 _sandbox_runs: dict[str, "SandboxRun"] = {}
 _sandbox_lock = threading.Lock()
-
 
 def detect_language(code, lang_hint=None):
     if lang_hint in ("python", "py"):
@@ -9715,7 +9435,6 @@ def detect_language(code, lang_hint=None):
     if py_score == 0 and js_score == 0:
         return "python"
     return "python" if py_score >= js_score else "node"
-
 
 class SandboxRun:
     def __init__(self, sid, code, language, initial_input):
@@ -9836,7 +9555,6 @@ class SandboxRun:
             if self.client:
                 self.client.close()
 
-
 @socketio.on("sandbox_run")
 def on_sandbox_run(data):
     data = data or {}
@@ -9852,7 +9570,6 @@ def on_sandbox_run(data):
         _sandbox_runs[sid] = run
     socketio.emit("sandbox_started", {"lang": lang}, to=sid)
 
-
 @socketio.on("sandbox_input")
 def on_sandbox_input(data):
     data = data or {}
@@ -9860,7 +9577,6 @@ def on_sandbox_input(data):
     run = _sandbox_runs.get(sid)
     if run and run.alive:
         run.send(str(data.get("text") or ""))
-
 
 @socketio.on("sandbox_kill")
 def on_sandbox_kill():
@@ -9870,7 +9586,6 @@ def on_sandbox_kill():
     if run:
         run.cleanup()
 
-
 @socketio.on("disconnect")
 def handle_disconnect():
     sid = request.sid
@@ -9878,7 +9593,6 @@ def handle_disconnect():
         run = _sandbox_runs.pop(sid, None)
     if run:
         run.cleanup()
-
 
 if __name__ == "__main__":
     # In external-runner mode the benchmark lives in its own container, so the

@@ -459,7 +459,7 @@ def test_video_capabilities_api_forwards_to_proxy(web, monkeypatch):
     assert resp.get_json()["native"] is True
 
 
-def test_video_generate_api_builds_multipart_payload(web, monkeypatch):
+def test_video_generate_api_builds_json_payload(web, monkeypatch):
     calls = []
 
     def fake_post(url, **kwargs):
@@ -486,17 +486,15 @@ def test_video_generate_api_builds_multipart_payload(web, monkeypatch):
     assert resp.status_code == 200
     url, kwargs = calls[0]
     assert url.endswith("/v1/videos/generations")
-    form = kwargs["data"]
-    assert form["output_format"] == "gif"
-    assert form["model"] == "wan2.2-i2v"
-    assert form["frames"] == "30"
-    assert form["fps"] == "8"
-    assert form["size"] == "512x512"
-    assert form["temporal_tiling"] == "2"
-    assert form["keyframes"] == ["data:image/png;base64,BBBB", "data:image/png;base64,CCCC"]
-    files = kwargs["files"]
-    assert files and files[0][0] == "ref_images"
-    assert files[0][1][2] == "image/png"
+    json_body = kwargs["json"]
+    assert json_body["output_format"] == "gif"
+    assert json_body["model"] == "wan2.2-i2v"
+    assert json_body["frames"] == 30
+    assert json_body["fps"] == 8
+    assert json_body["size"] == "512x512"
+    assert json_body["temporal_tiling"] == 2
+    assert json_body["keyframes"] == ["data:image/png;base64,BBBB", "data:image/png;base64,CCCC"]
+    assert json_body["ref_images"] == ["data:image/png;base64,AAAA"]
 
 
 def test_video_generate_api_reports_errors(web, monkeypatch):
