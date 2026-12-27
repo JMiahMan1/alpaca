@@ -1954,11 +1954,32 @@
     }
     $("tv-end-menu").hidden = !jbMenuOpen;
     $("tv-end-confirm").hidden = !jbMenuConfirm || !jbMenuOpen;
+    jbMenuWire();
   }
   function jbMenuOpenClose(open) {
     jbMenuOpen = open; jbMenuSel = 0; jbMenuConfirm = false;
     if (open) { TV.wake && TV.wake(); }
     jbMenuRender();
+  }
+  function jbMenuWire() {
+    var opts = document.querySelectorAll("#tv-end-menu .tv-end-opt");
+    for (var i = 0; i < opts.length; i++) {
+      opts[i].onclick = function () {
+        var act = this.getAttribute("data-act");
+        if (!act) return;
+        if (act === "keep") { jbMenuOpenClose(false); }
+        else if (act === "leave") { jbMenuOpenClose(false); TV.leave && TV.leave(); }
+        else if (act === "end") { jbMenuConfirm = true; jbMenuSel = 0; jbMenuRender(); }
+        else if (act === "no") { jbMenuConfirm = false; jbMenuRender(); }
+        else if (act === "yes") {
+          xhr("POST", "/api/jubilee/rooms/" + encodeURIComponent(PINNED) + "/end", { tv_key: jbTvKey }, function (d, status) {
+            jbMenuOpenClose(false);
+            if (d && d.success) TV.leave && TV.leave();
+          });
+          jbMenuRender();
+        }
+      };
+    }
   }
   function jbMenuKey(key) {
     if (!jbMenuOpen) return false;

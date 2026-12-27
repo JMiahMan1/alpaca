@@ -1067,11 +1067,32 @@
     }
     $("tv-end-menu").hidden = !pwMenuOpen;
     $("tv-end-confirm").hidden = !pwMenuConfirm || !pwMenuOpen;
+    pwMenuWire();
   }
   function pwMenuOpenClose(open) {
     pwMenuOpen = open; pwMenuSel = 0; pwMenuConfirm = false;
     if (open) { S.wake(); }
     pwMenuRender();
+  }
+  function pwMenuWire() {
+    var opts = document.querySelectorAll("#tv-end-menu .tv-end-opt");
+    for (var i = 0; i < opts.length; i++) {
+      opts[i].onclick = function () {
+        var act = this.getAttribute("data-act");
+        if (!act) return;
+        if (act === "keep") { pwMenuOpenClose(false); }
+        else if (act === "leave") { pwMenuOpenClose(false); S.leave(); }
+        else if (act === "end") { pwMenuConfirm = true; pwMenuSel = 0; pwMenuRender(); }
+        else if (act === "no") { pwMenuConfirm = false; pwMenuRender(); }
+        else if (act === "yes") {
+          xhr("POST", "/api/party/rooms/" + encodeURIComponent(code) + "/end", { tv_key: pwTvKey }, function (d, status) {
+            pwMenuOpenClose(false);
+            if (d && d.success) S.leave();
+          });
+          pwMenuRender();
+        }
+      };
+    }
   }
   function pwMenuKey(key) {
     if (!pwMenuOpen) return false;

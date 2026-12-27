@@ -391,6 +391,7 @@
       return true;
     }
     if (key === "back") {
+      if (picked >= 0) { cursor = picked; picked = -1; show(); return true; }
       menuOpenClose(true); return true;
     }
     if (key === "ok" && room.status === "waiting" && !room.you) { sit(); return true; }
