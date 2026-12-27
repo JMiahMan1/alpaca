@@ -197,3 +197,35 @@ open("{job}/said.json", "w").write(json.dumps(said))
         import shutil
 
         shutil.rmtree(base)
+
+
+def test_pi_first_routes_watch_reads_and_hints_to_pi_for_pi_sessions(tmp_path):
+    """Watch hints for Pi UUID sessions must go to Pi, not fail HTTP 400 on OpenCode."""
+    store = Store(tmp_path / "curator.db")
+    calls: list[tuple[str, str, str]] = []
+
+    class _FakeHarness:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def recent_messages(self, session_id: str, *, cwd: str, limit: int = 80):
+            calls.append((self.name, "recent_messages", session_id))
+            return []
+
+        def send_synthetic_message(self, session_id: str, *, cwd: str, text: str, **kwargs):
+            calls.append((self.name, "send_synthetic_message", session_id))
+            return True
+
+    both = PiFirst(_FakeHarness("opencode"), _FakeHarness("pi"), store)
+    pi_id = "01a2b60a-3e11-75fe-bd64-1958ba48bf75"
+    oc_id = "ses_d4a888bc3ffeRgUzh7KCRzmEuS"
+    both.recent_messages(pi_id, cwd=str(tmp_path))
+    both.send_synthetic_message(pi_id, cwd=str(tmp_path), text="check test port")
+    both.recent_messages(oc_id, cwd=str(tmp_path))
+    both.send_synthetic_message(oc_id, cwd=str(tmp_path), text="check test port")
+    assert calls == [
+        ("pi", "recent_messages", pi_id),
+        ("pi", "send_synthetic_message", pi_id),
+        ("opencode", "recent_messages", oc_id),
+        ("opencode", "send_synthetic_message", oc_id),
+    ]
