@@ -606,8 +606,10 @@ def test_tv_key_is_not_in_jubilee_public_answer(client):
     data = rv.get_json()
     code = data["code"]
     _tv_key = data["tv_key"]  # fetched but not asserted on: confirms it exists in the table response
+    assert _tv_key, "table response must carry a tv_key"
     client.post("/api/jubilee/rooms", json={"code": code, "name": "Host", "token": "dove", "device_id": "a"})
     out = client.get(f"/api/jubilee/rooms/{code}").get_json()
+    assert _tv_key not in str(out)
     assert "tv_key" not in str(out)
 
 

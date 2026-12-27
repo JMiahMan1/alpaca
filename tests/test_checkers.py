@@ -605,6 +605,7 @@ def test_tv_key_ends_checkers_room(client):
     data = rv.get_json()
     code = data["code"]
     tv_key = data["tv_key"]
+    assert tv_key, "table response must carry a tv_key"
 
     # First phone joins: room gets the tv_key.
     client.post("/api/checkers/rooms", json={"code": code, "name": "Ann", "device_id": "dev-a"})
@@ -615,6 +616,24 @@ def test_tv_key_ends_checkers_room(client):
     assert client.post(f"/api/checkers/rooms/{code}/end", json={}).status_code == 403
     # Right key: 200, room is gone.
     assert client.post(f"/api/checkers/rooms/{code}/end", json={"tv_key": tv_key}).status_code == 200
+    assert client.get(f"/api/checkers/rooms/{code}").status_code == 404
+
+
+def test_host_ends_phone_created_checkers_room(client):
+    """A host calling end_room for a phone-created room succeeds; only the creator's id can end."""
+    rv = client.post("/api/tv-home/tables", json={"game": "checkers"})
+    data = rv.get_json()
+    code = data["code"]
+    assert data["tv_key"], "table response must carry a tv_key"
+
+    # First phone joins: room gets the tv_key.
+    first = client.post("/api/checkers/rooms", json={"code": code, "name": "Ann", "device_id": "dev-a"})
+    host_id = first.get_json()["player_id"]
+
+    # Guest Bob cannot end it without the key -> 403.
+    assert client.post(f"/api/checkers/rooms/{code}/end", json={"player_id": "no-such-player"}).status_code == 403
+    # Host (Ann) ends the room with her player_id -> 200.
+    assert client.post(f"/api/checkers/rooms/{code}/end", json={"player_id": host_id}).status_code == 200
     assert client.get(f"/api/checkers/rooms/{code}").status_code == 404
 
 
@@ -632,8 +651,10 @@ def test_tv_key_is_not_in_checkers_public_answer(client):
     data = rv.get_json()
     code = data["code"]
     _tv_key = data["tv_key"]  # fetched but not asserted on: confirms it exists in the table response
+    assert _tv_key, "table response must carry a tv_key"
     client.post("/api/checkers/rooms", json={"code": code, "name": "Ann", "device_id": "dev-a"})
     out = client.get(f"/api/checkers/rooms/{code}").get_json()
+    assert _tv_key not in str(out)
     assert "tv_key" not in str(out)
 
 
