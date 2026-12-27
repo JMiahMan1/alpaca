@@ -230,15 +230,6 @@ def _session_updated_ms(items: list[dict[str, Any]], session_id: str) -> int:
     return best
 
 
-def _session_id_from_events(items: list[dict[str, Any]]) -> str:
-    for item in items:
-        for key in ("id", "session_id", "sessionId", "conversationId", "conversation_id"):
-            val = item.get(key)
-            if isinstance(val, str) and val.strip():
-                return val
-    return ""
-
-
 def _text_parts(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     parts: list[dict[str, Any]] = []
     for item in items:

@@ -435,6 +435,9 @@ def test_claude_session_summary_reads_real_format(monkeypatch, tmp_path):
     messages = detail.get("messages", [])
     assert any(p.get("type") == "text" and "do thing" in p.get("text", "") for p in messages)
     assert any(p.get("type") == "text" and "done" in p.get("text", "") for p in messages)
+    # summary rows are not surfaced as messages, so noise must not leak
+    for p in messages:
+        assert "noise" not in p.get("text", "")
 
 
 def test_delete_session_removes_file(monkeypatch, tmp_path):

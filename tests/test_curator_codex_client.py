@@ -424,7 +424,7 @@ def test_codex_session_summary_reads_real_format(monkeypatch, tmp_path):
         {"type": "response_item", "timestamp": "2026-12-23T09:02:30Z", "payload": {"type": "function_call", "name": "ls", "arguments": "{}"}},
         {"type": "response_item", "timestamp": "2026-12-23T09:02:31Z", "payload": {"type": "function_call_output", "output": "ok"}},
         {"type": "response_item", "timestamp": "2026-12-23T09:02:32Z", "payload": {"type": "reasoning", "summary": []}},
-        {"type": "event_msg", "payload": {"type": "token_count"}},
+        {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 300, "output_tokens": 500}}}},
         {"type": "response_item", "timestamp": "2026-12-23T09:03:00Z", "payload": {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "system"}]}},
     ]
     # Write session file in the rollout/YYYY/MM/DD/rollout-session_id.jsonl format
@@ -445,6 +445,8 @@ def test_codex_session_summary_reads_real_format(monkeypatch, tmp_path):
     assert detail["id"] == "codex-sess-1"
     assert any(p["type"] == "text" and "do thing" in p["text"] for p in detail["messages"])
     assert any(p["type"] == "text" and "done" in p["text"] for p in detail["messages"])
+    # Verify token counts from the token_count event_msg
+    assert detail.get("tokens") == {"input": 300, "output": 500}
 
 
 def test_delete_session_removes_file(monkeypatch, tmp_path):
