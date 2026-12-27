@@ -555,6 +555,12 @@ def assigned_orchestrator(store: Store) -> dict[str, Any] | None:
             got = picked(store)
             if isinstance(got, dict) and got.get("model"):
                 return got
+            if isinstance(got, str) and got:
+                row = store.fetchone(
+                    "SELECT id, native_id FROM routes WHERE id=? AND enabled=1 AND tombstoned=0", (got,)
+                )
+                if row:
+                    return {"route_id": str(row["id"]), "model": str(row["native_id"]), "stand_in": False}
     except Exception:
         pass
     try:
@@ -658,11 +664,9 @@ def watch_job(store: Store, harness: Any, job: dict[str, Any], *, now: float | N
         "at": at,
     }
     if not allowed:
-        record["action"] = "leave_alone"
-        record["cause"] = why_not
-        record["evidence"] = signal.detail
-        store.append_event(job_id, "WATCH_HINT", {"kind": "skipped", **record}, now=at)
-        return record
+        # Not written down: this comes round every minute for every job that already had its hint.
+        log.debug("job %s gets no hint now: %s", job_id, why_not)
+        return None
 
     facts = collect_facts(job, signal, messages, worktree, session_id=session_id)
     earlier = hints_so_far(store, job_id)
@@ -719,7 +723,9 @@ def watch_running_jobs(store: Store, harness: Any, *, now: float | None = None, 
             log.warning("watching job %s failed: %s", job.get("id"), exc)
             continue
         if record:
+            # One question to a model per pass: the next job has its turn in the next one.
             out.append(record)
+            break
     return out
 
 

@@ -369,6 +369,23 @@ def test_real_loop_hints_once_and_refuses_wrong_quote(tmp_path: Path) -> None:
 
     # Third pass: limit/interval means no second delivery.
     records = watch_running_jobs(store, harness, now=1778198400.0 + 700 + 602, model="made-up-model")
-    assert len(records) == 1
-    assert records[0]["action"] == "leave_alone"
+    assert records == []
     assert len(harness.synthetic) == 1
+    # Looking again does not start the pause anew: written down are only the two answers.
+    assert len(hints_so_far(store, "job-1")) == 2
+
+
+def test_one_model_is_asked_per_pass(tmp_path: Path, monkeypatch) -> None:
+    import curator.watching as watching
+
+    store = _store(tmp_path)
+    monkeypatch.setattr(store, "fetchall", lambda *a, **k: [{"id": "a"}, {"id": "b"}, {"id": "c"}])
+    asked: list[str] = []
+
+    def look(_store, _harness, job, **_kwargs):
+        asked.append(job["id"])
+        return None if job["id"] == "a" else {"job_id": job["id"]}
+
+    monkeypatch.setattr(watching, "watch_job", look)
+    assert watching.watch_running_jobs(store, None) == [{"job_id": "b"}]
+    assert asked == ["a", "b"]

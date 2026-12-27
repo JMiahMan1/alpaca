@@ -1074,6 +1074,11 @@ def create_app(
         threading.Thread(
             target=maintenance_loop, args=(stop_sweep, 1.0), name="curator-maintenance", daemon=True
         ).start()
+        helper_s = float(os.environ.get("CURATOR_HELPER_S") or 60)
+        if helper_s > 0:
+            threading.Thread(
+                target=helper_loop, args=(stop_sweep, helper_s), name="curator-helper", daemon=True
+            ).start()
         # Asks closed free models again, so that no guessed cooldown keeps one out.
         avail_s = int(os.environ.get("CURATOR_AVAILABILITY_S", "60") or 0)
         if avail_s > 0:
@@ -1912,14 +1917,20 @@ def create_app(
                     log.info("curator self-recovery: %s", result)
             except Exception:
                 log.exception("curator self-recovery failed")
+            if stop.wait(interval):
+                return
+
+    def helper_loop(stop: threading.Event, interval: float = 60.0) -> None:
+        """Own thread: the orchestrator may take a minute and a half to answer, the watchdog must not wait."""
+        while not stop.wait(interval):
+            if is_drain_active():
+                continue
             try:
                 hints = watch_running_jobs(curator.store, getattr(curator.supervisor, "_default_harness", None))
                 for hint in hints:
                     log.info("curator watch: job=%s action=%s cause=%s", hint.get("job_id"), hint.get("action"), hint.get("cause"))
             except Exception:
                 log.exception("curator watch failed")
-            if stop.wait(interval):
-                return
 
     def leftovers_once() -> list[dict[str, Any]]:
         return leftovers.stop_leftovers(
