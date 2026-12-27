@@ -399,6 +399,39 @@ def test_session_detail_returns_messages_and_tokens(monkeypatch, tmp_path):
     assert any(p["type"] == "text" and "task complete" in p["text"] for p in detail["messages"])
 
 
+def test_claude_session_summary_reads_real_format(monkeypatch, tmp_path):
+    """Assert list_sessions and session_detail work with the repo's recorded session format.
+    See tests/test_curator_harness_history.py::test_read_harness_messages_claude_code_feeds_message_text.
+    """
+    monkeypatch.setattr("history_reader.HISTORY_ROOT", tmp_path / "history")
+    root = tmp_path / "history" / "claude_code"
+    root.mkdir(parents=True)
+    rows = [
+        {"type": "user", "sessionId": "claude-sess-1", "timestamp": "2026-12-01T10:00:00Z", "cwd": str(tmp_path), "isSidechain": False,
+         "message": {"role": "user", "content": "do thing"}},
+        {"type": "assistant", "sessionId": "claude-sess-1", "timestamp": "2026-12-01T10:05:00Z", "cwd": str(tmp_path), "isSidechain": False,
+         "message": {"role": "assistant", "model": "claude-sonnet-4", "content": [{"type": "text", "text": "done"}]}},
+        {"type": "summary", "summary": "noise that must not leak"},
+    ]
+    (root / "claude-sess-1.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in rows), encoding="utf-8"
+    )
+    client = ClaudeCodeClient()
+    sessions = client.list_sessions(cwd=str(tmp_path))
+    assert len(sessions) == 1
+    session = sessions[0]
+    assert session.id == "claude-sess-1"
+    assert session.directory == str(tmp_path)
+    assert session.started is not None
+    assert session.last_used is not None
+    assert session.model == "claude-sonnet-4"
+    detail = client.session_detail("claude-sess-1", cwd=str(tmp_path))
+    assert detail is not None
+    assert detail["id"] == "claude-sess-1"
+    assert any(p["type"] == "text" and "do thing" in p.get("text", "") for p in detail["messages"])
+    assert any(p["type"] == "text" and "done" in p.get("text", "") for p in detail["messages"])
+
+
 def test_delete_session_removes_file(monkeypatch, tmp_path):
     _setup_fake(monkeypatch, tmp_path, "good")
     client = ClaudeCodeClient()
