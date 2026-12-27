@@ -127,7 +127,7 @@
   function openTable (g) {
     ask("POST", "/api/tv-home/tables", { game: g.game }, function (data) {
       if (!data || !data.code) { about.textContent = "The games server did not answer. Try again."; return; }
-      table = { code: data.code, game: g };
+      table = { code: data.code, game: g, tv_key: data.tv_key };
       $("table-title").textContent = g.title;
       $("table-code").textContent = data.code;
       $("table-url").textContent = data.join_url.replace(/^https?:\/\//, "");
@@ -143,7 +143,7 @@
     for (var i = 0; i < rooms.length; i++) if (rooms[i].code === code) return rooms[i];
     return null;
   }
-  function openRoom (room, extra) {
+  function openRoom (room, extra, tvKey) {
     table = null;
     open = room;
     show("game");
@@ -152,7 +152,9 @@
     game.id = "game";
     game.title = "Game on TV";
     game.setAttribute("allow", "autoplay");
-    game.src = room.stage + (extra || "");
+    var src = room.stage + (extra || "");
+    if (tvKey) src += (src.indexOf("?") >= 0 ? "&" : "?") + "tv_key=" + encodeURIComponent(tvKey);
+    game.src = src;
     game.addEventListener("load", function () { if (game) { game.focus(); game.contentWindow.focus(); } });
     document.body.appendChild(game);
     waiting.hidden = true;
@@ -187,7 +189,7 @@
       if (!data) return;  // network away: keep showing whatever is on screen
       rooms = data.rooms || [];
       if (table) {
-        if (byCode(table.code)) { openRoom(byCode(table.code)); return; }
+        if (byCode(table.code)) { openRoom(byCode(table.code), "", table.tv_key); return; }
         ask("GET", "/api/tv-home/tables/" + encodeURIComponent(table.code), null, function (d, status) {
           // The server started again meanwhile: a new table, or the code on screen would lead nowhere.
           if (status === 404 && table && !byCode(table.code)) openTable(table.game);

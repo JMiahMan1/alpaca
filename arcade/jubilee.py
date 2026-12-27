@@ -64,6 +64,7 @@ left to the computer.
 
 from __future__ import annotations
 
+import hmac
 import importlib
 import random
 import re
@@ -1839,8 +1840,11 @@ def join_room(code: Any, payload: dict[str, Any] | None = None) -> dict[str, Any
     with _lock:
         _prune_unlocked(time.time())
         room = _rooms.get(clean)
-        if room is None and presence.take_table(clean, "family-jubilee"):
-            return _open_room_unlocked(clean, payload)  # a TV waits with this code: the first phone is the host
+        tv_key = presence.take_table(clean, "family-jubilee")
+        if room is None and tv_key:
+            result = _open_room_unlocked(clean, payload)
+            _rooms[clean]["tv_key"] = tv_key
+            return result  # a TV waits with this code: the first phone is the host
         if room is None:
             raise KeyError(f"no such room: {clean}")
         # Coming back to your own seat (a reload, the link opened again, the
@@ -2005,6 +2009,35 @@ def leave_room(code: Any, player_id: Any) -> dict[str, Any]:
                 return {"success": True, "gone": True}
         room["updated_at"] = time.time()
         return {"room": _snapshot_unlocked(room, player_id)}
+
+
+def end_room(code: str, *, tv_key: str | None = None, player_id: str | None = None,
+             admin: bool = False) -> None:
+    """Close a Jubilee! room for everyone: its host, an arcade admin, or a TV holding the TV key."""
+    clean = _clean_code(code)
+    with _lock:
+        _prune_unlocked(time.time())
+        room = _rooms.get(clean)
+        if room is None:
+            raise KeyError(f"no such room: {clean}")
+        if admin:
+            pass
+        elif tv_key is not None:
+            expected = room.get("tv_key")
+            if not expected or not isinstance(tv_key, str):
+                raise PermissionError("Invalid TV key.")
+            try:
+                if not hmac.compare_digest(tv_key.encode("utf-8"), expected.encode("utf-8")):
+                    raise PermissionError("Invalid TV key.")
+            except (AttributeError, UnicodeEncodeError):
+                raise PermissionError("Invalid TV key.") from None
+        elif player_id is not None:
+            seat = _find_seat(room, player_id)
+            if seat is None or room["players"][seat].get("id") != room.get("host_id"):
+                raise PermissionError("Only the host can end the game.")
+        else:
+            raise PermissionError("Only the host can end the game.")
+        _release_screen_async(_rooms.pop(clean, None))
 
 
 def _record_roll(room: dict[str, Any], d1: int, d2: int) -> None:

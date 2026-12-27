@@ -365,6 +365,7 @@ def test_an_idle_room_is_forgotten():
 # --------------------------------------------------------------------------- #
 @pytest.fixture
 def client():
+    pytest.importorskip("flask", reason="flask required for arcade.app HTTP tests")
     import arcade.app as arcade_app
 
     arcade_app.app.config["TESTING"] = True
@@ -596,6 +597,69 @@ def test_http_leave_returns_404_when_the_room_is_dropped(client):
     code, pid = body["room"]["code"], body["player_id"]
     r = client.post(f"/api/checkers/rooms/{code}/leave", json={"player_id": pid})
     assert r.status_code == 404
+
+
+def test_tv_key_ends_checkers_room(client):
+    """A TV holding the room's TV key can end it; wrong or missing key gets 403."""
+    rv = client.post("/api/tv-home/tables", json={"game": "checkers"})
+    assert rv.status_code == 200
+    data = rv.get_json()
+    code = data["code"]
+    tv_key = data["tv_key"]
+    assert tv_key, "table response must carry a tv_key"
+
+    # First phone joins: room gets the tv_key.
+    client.post("/api/checkers/rooms", json={"code": code, "name": "Ann", "device_id": "dev-a"})
+
+    # Wrong key: 403.
+    assert client.post(f"/api/checkers/rooms/{code}/end", json={"tv_key": "wrong"}).status_code == 403
+    # No key: 403.
+    assert client.post(f"/api/checkers/rooms/{code}/end", json={}).status_code == 403
+    # Right key: 200, room is gone.
+    assert client.post(f"/api/checkers/rooms/{code}/end", json={"tv_key": tv_key}).status_code == 200
+    assert client.get(f"/api/checkers/rooms/{code}").status_code == 404
+
+
+def test_host_ends_phone_created_checkers_room(client):
+    """A host calling end_room for a phone-created room succeeds; a joined guest cannot."""
+    # Phone-created room (no TV table): Ann is the creator (RED seat).
+    created = client.post("/api/checkers/rooms", json={"mode": "friend", "name": "Ann", "device_id": "dev-a"})
+    assert created.status_code == 200
+    body = created.get_json()
+    code = body["room"]["code"]
+    host_id = body["player_id"]
+
+    # Bob joins as the guest (BLACK seat).
+    joined = client.post("/api/checkers/rooms", json={"code": code, "name": "Bob", "device_id": "dev-b"})
+    assert joined.status_code == 200
+    guest_id = joined.get_json()["player_id"]
+
+    # A joined guest cannot end the room.
+    assert client.post(f"/api/checkers/rooms/{code}/end", json={"player_id": guest_id}).status_code == 403
+    # The host (creator) ends the room successfully.
+    assert client.post(f"/api/checkers/rooms/{code}/end", json={"player_id": host_id}).status_code == 200
+    assert client.get(f"/api/checkers/rooms/{code}").status_code == 404
+
+
+def test_guest_phone_cannot_end_checkers_room_with_tv_key(client):
+    """A guest phone that knows the room code but not the TV key cannot end it."""
+    r = client.post("/api/checkers/rooms", json={"mode": "friend", "name": "Ann", "device_id": "dev-a"})
+    code = r.get_json()["room"]["code"]
+    client.post("/api/checkers/rooms", json={"code": code, "name": "Bob", "device_id": "dev-b"})
+    assert client.post(f"/api/checkers/rooms/{code}/end", json={"tv_key": "anything"}).status_code == 403
+
+
+def test_tv_key_is_not_in_checkers_public_answer(client):
+    """The TV key is never listed in any public room answer."""
+    rv = client.post("/api/tv-home/tables", json={"game": "checkers"})
+    data = rv.get_json()
+    code = data["code"]
+    _tv_key = data["tv_key"]  # fetched but not asserted on: confirms it exists in the table response
+    assert _tv_key, "table response must carry a tv_key"
+    client.post("/api/checkers/rooms", json={"code": code, "name": "Ann", "device_id": "dev-a"})
+    out = client.get(f"/api/checkers/rooms/{code}").get_json()
+    assert _tv_key not in str(out)
+    assert "tv_key" not in str(out)
 
 
 def test_a_snapshot_never_carries_a_device_marker():

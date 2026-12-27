@@ -58,6 +58,29 @@ Checkers, Jubilee! and Parable Party use one base, so another game joins by addi
 - **The screen stays on.** A game page says that it is being played; the LG app then answers "no" when the TV asks to start its screensaver, Samsung and other browsers use their own call. The menu alone lets the screen rest.
 - **Slow TVs.** LG gets a light look (`html.lowfx`): only moves and fades, no filters or blurred shadows. `?lowfx=0` and `?lowfx=1` force it.
 - **Visitors from the internet** (`arcade/visitors.py`). Guests play from anywhere with a link or a code; they cannot look around. The lists of running games (`/api/rooms/live`, `/api/tv-home/rooms` and `GET /api/<game>/rooms`) hold codes and first names, so they answer only at home; a TV elsewhere adds `?code=` and hears about its own room. A code is a word and two digits (NOAH47), after 10 different wrong codes within an hour a visitor waits, and quick match pairs only people at home. "At home" is a private address: the proxy's `X-Real-IP` (or the last `X-Forwarded-For`), believed only when the proxy itself is in the house. The proxy in front must set one of them.
+
+### Ending a game from the TV
+
+The Back key (461, also Escape and 10009) during a game opens a small menu on the TV, the same in all three games:
+
+- **Keep playing** (chosen first): dismiss the menu, the game goes on.
+- **Back to the games**: the TV leaves the room; phones keep playing and the TV returns to its home page.
+- **End the game**: asks once more, "End the game for everybody?", with **No** chosen first. **Yes** ends the room for everyone: phones show at once that the game was ended and the scores so far, the room leaves the list, and the TV returns to its home page.
+
+Arrow keys, OK and the pointer remote work; Back closes the menu. A page opened directly at `/jubilee/tv/<code>`, `/checkers/tv/<code>` or `/tv/<code>` has the menu too.
+
+### TV key (locks down ending)
+
+Knowing the room code is not enough to end a game from the TV. Each room gets a random **TV key** when a TV opens a table (`POST /api/tv-home/tables` returns it as `tv_key`), and the same key rides in the TV link the host makes with "Show on a TV". The key is:
+
+- Given only to the TV that opened the table and to that TV link.
+- Compared in constant time (`hmac.compare_digest`) when the TV calls `POST /api/<game>/rooms/<code>/end` with `{"tv_key": ...}`.
+- Never listed in any public room answer.
+- The TV address carries the key as a query parameter (`?tv_key=...`), which can appear in the TV browser's history and in access logs, but the key only grants the right to end the one room and is minted once when the room is first shown on a TV, which keeps that exposure short-lived and harmless.
+
+A TV without the key gets "Keep playing" and "Back to the games" only - no "End the game" option. A wrong key or no key gets `403`; a guest's phone cannot end the game this way.
+
+All three games end through their own `end_room` function: Jubilee (`/api/jubilee/rooms/<code>/end`), Checkers (`/api/checkers/rooms/<code>/end`) and Parable Party (`/api/party/rooms/<code>/end`, already existing). Each validates host id, admin token, or TV key, then pops the room and takes its stage off the TV.
 - **Address in the QR code.** `ARCADE_PUBLIC_URL` is the address phones can open from anywhere. Without it the code holds the address the TV itself used. The same configured address is used for family-game share preview (OG) image links; when it is empty, share OG tags are omitted instead of emitting a relative image URL.
 
 ## Party games on the TV (`arcade/party.py`, `/tv`, SharedLLM `tv_stage`)

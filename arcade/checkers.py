@@ -32,6 +32,7 @@ moves down. Red moves first.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import importlib
 import random
 import re
@@ -682,11 +683,13 @@ def join_room(
     with _lock:
         _prune_unlocked(time.time())
         room = _rooms.get(clean)
-        if room is None and presence.take_table(clean, "family-checkers"):
+        tv_key = presence.take_table(clean, "family-checkers")
+        if room is None and tv_key:
             # A TV waits with this code: the first player opens the room.
             creator = _new_player(name, initials, device_id)
             room = _rooms[clean] = _new_room(clean, creator, ai=False)
             room["on_tv"] = True
+            room["tv_key"] = tv_key
             return {"player_id": creator["id"], "room": snapshot_unlocked(room, creator["id"])}
         if room is None:
             raise KeyError(clean)
@@ -857,6 +860,34 @@ def leave_room(code: Any, player_id: Any) -> dict[str, Any] | None:
             return None
         room["updated_at"] = time.time()
         return snapshot_unlocked(room, player_id)
+
+
+def end_room(code: str, *, tv_key: str | None = None, player_id: str | None = None,
+             admin: bool = False) -> None:
+    """Close a Checkers room for everyone: its host, an arcade admin, or a TV holding the TV key."""
+    clean = _clean_code(code)
+    with _lock:
+        room = _rooms.get(clean)
+        if room is None:
+            raise KeyError(clean)
+        if admin:
+            pass
+        elif tv_key is not None:
+            expected = room.get("tv_key")
+            if not expected or not isinstance(tv_key, str):
+                raise PermissionError("Invalid TV key.")
+            try:
+                if not hmac.compare_digest(tv_key.encode("utf-8"), expected.encode("utf-8")):
+                    raise PermissionError("Invalid TV key.")
+            except (AttributeError, UnicodeEncodeError):
+                raise PermissionError("Invalid TV key.") from None
+        elif player_id is not None:
+            red = room["seats"].get(RED)
+            if red is None or red.get("is_ai") or red.get("id") != player_id:
+                raise PermissionError("Only the host can end the game.")
+        else:
+            raise PermissionError("Only the host can end the game.")
+        presence.free_screen(_rooms.pop(clean, None), "checkers", party.show_stage_on_screen)
 
 
 def live_rooms() -> list[dict[str, Any]]:
