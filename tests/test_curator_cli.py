@@ -280,7 +280,7 @@ def test_the_sweep_command_runs_without_a_job(tmp_path, store, monkeypatch, caps
     assert curator_main.main(["sweep"], store=store) == 0
     out = capsys.readouterr().out
     payloads = [json.loads(line) for line in out.strip().splitlines()]
-    assert [payload["event"] for payload in payloads] == ["SWEEP", "SWEEP", "SWEEP"]
+    assert [payload["event"] for payload in payloads] == ["SWEEP", "SWEEP"]
     assert [payload["harness"] for payload in payloads] == ["opencode", "pi"]
     rows = store.fetchall("SELECT * FROM sweep_log ORDER BY created_at, id")
     assert len(rows) == 2
