@@ -203,7 +203,7 @@ def test_cli_run_defaults_to_opencode(store: Store, cli_env, monkeypatch):
         store=store,
     )
     assert code == 0
-    assert captured and captured[0] is opencode
+    assert captured and captured[0].opencode is opencode  # both harnesses, chosen by the model
     job = store.fetchone("SELECT * FROM jobs ORDER BY created_at DESC")
     assert job["harness"] == "opencode"
     assert job["state"] == "awaiting_review"

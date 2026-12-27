@@ -60,6 +60,7 @@ from .lessons import job_lessons
 from .look import add_ui_job_instructions, household_chat_models
 from .lost_code import lost_breakpoints, lost_code
 from .own_changes import branch_has_own_commits_vs_base, comparison_point, own_commits, project_from_worktree
+from .pi_first import REFUSES_PI
 from .pricing import calculate_cost_microusd, extract_session_tokens, resolve_commercial_rates
 from .probes import ProbeRunner, classify_output, parse_reset, provider_words, sanitize_error
 from .router import (
@@ -2558,6 +2559,9 @@ class Supervisor:
         throttled_groups: set[str] = set()
         carry_fixup: list[str] | None = None
         remaining = self._fitting_first(job, remaining, keep=requested)
+        both = self.harness_for("opencode") if self.harness_for else None
+        if str(job.get("harness") or "") == "pi" and hasattr(both, "takes_pi"):
+            remaining = [entry for entry in remaining if both.takes_pi(entry.native_id)]
         self._plans[job_id] = [*remaining]
         # Capacity/exhaustion tracking for LOCAL_LAST:
         # - EXHAUSTED: quota_exhausted, unavailable, paid_only, too_large, safety_blocked, cooldown > threshold
@@ -2763,6 +2767,13 @@ class Supervisor:
                     # cumulative per route, and adding it again on every retry
                     # counted one attempt several times over.
                     attempts += entry.attempt_numbers - attempts_before
+                    if self._refused_pi(job, entry, outcome):
+                        # Nothing is wrong with the model, only not with Pi: no cooldown, no limit noted.
+                        attempts -= entry.attempt_numbers - attempts_before
+                        entry.attempt_numbers = attempts_before
+                        if getattr(self.harness, "for_model", None):
+                            continue
+                        break
                     directive = self.router.directive(outcome, entry)
                     if directive is Directive.DONE:
                         # Record the success (and clear any stale cooldown) so
@@ -3107,6 +3118,18 @@ class Supervisor:
             or (job.get("needs_vision") and entry.route.get("vision"))
             for entry in remaining
         )
+
+    def _refused_pi(self, job: dict[str, Any], entry: PlanEntry, outcome: AttemptOutcome) -> bool:
+        """Whether the model does not work with Pi; it is remembered for the next jobs."""
+        both = self.harness_for("opencode") if self.harness_for else None
+        in_pi = str(job.get("harness") or "") == "pi" or (both is self.harness and hasattr(both, "for_model")
+                                                          and both.for_model(entry.native_id) == "pi")
+        detail = outcome.terminal.detail or ""
+        if outcome.terminal.ok or not in_pi or not hasattr(both, "refuse") or not REFUSES_PI.search(detail):
+            return False
+        both.refuse(entry.native_id, detail)
+        self.emit(job["id"], "MODEL_REFUSES_PI", {"native_id": entry.native_id, "detail": detail})
+        return True
 
     def _ask_again(self, job_id: str, entries: list[PlanEntry]) -> list[PlanEntry]:
         """The passed-over models that can take the job after all, in their old order.
@@ -4758,6 +4781,12 @@ class Supervisor:
     def _session_for(self, job: dict[str, Any], entry: PlanEntry, wanted: str) -> tuple[str, str]:
         """The session this launch continues, or "" and the reason for a new one."""
         session = wanted or self._resumable_session(job)
+        chooser = getattr(self.harness, "for_model", None)
+        if session and chooser and self.harness.holder(session) != chooser(entry.native_id):
+            # Neither harness can open a session of the other: on in the newest one of its own, with the notes.
+            session = self._resumable_session(job, held_by=chooser(entry.native_id))
+            if not session:
+                return "", f"{entry.native_id} runs in another harness, which cannot open the earlier session"
         if not session:
             return "", "there is no earlier session that can still be opened"
         tries = self.store.fetchall(
@@ -4818,6 +4847,10 @@ class Supervisor:
             result[index] = entry
         return result
 
+    def _same_harness(self, entry: PlanEntry, session: str) -> bool:
+        chooser = getattr(self.harness, "for_model", None)
+        return chooser is None or self.harness.holder(session) == chooser(entry.native_id)
+
     def _smaller_copy(
         self, job: dict[str, Any], entry: PlanEntry, session: str, size: int | None
     ) -> tuple[str, str]:
@@ -4830,6 +4863,7 @@ class Supervisor:
             other for other in self._plans.get(str(job["id"]), [])
             if self._holds(other, size) and not other.is_cooling(now) and other.route_id != entry.route_id
             and str(other.route.get("privacy_class") or "") != "local"
+            and self._same_harness(other, session)
         ]
         if self._holds(entry, size):
             able.append(entry)
@@ -4882,12 +4916,15 @@ class Supervisor:
             log.warning("could not write the earlier sessions of job %s: %s", job["id"], exc)
             return None
 
-    def _resumable_session(self, job: dict[str, Any]) -> str:
+    def _resumable_session(self, job: dict[str, Any], held_by: str = "") -> str:
         """The newest session of this job that is still in the worktree.
 
         A job that has none yet goes on in the session of the job before it in
         the same worktree: a sent-back or follow-up job knows the code already.
+        ``held_by`` asks for the newest one of that harness.
         """
+        if held_by:
+            return self._newest_session_of(job, held_by)
         row = self.store.fetchone(
             "SELECT session_id FROM attempts WHERE job_id=? AND session_id IS NOT NULL"
             " ORDER BY started_at DESC LIMIT 1",
@@ -4908,6 +4945,18 @@ class Supervisor:
         except Exception:  # a session we cannot see is one we cannot continue
             return ""
         return session if session in alive else ""
+
+    def _newest_session_of(self, job: dict[str, Any], held_by: str) -> str:
+        rows = self.store.fetchall(
+            "SELECT session_id FROM attempts WHERE job_id=? AND session_id IS NOT NULL ORDER BY started_at DESC", (job["id"],)
+        )
+        mine = [str(row["session_id"]) for row in rows if self.harness.holder(str(row["session_id"])) == held_by]
+        try:
+            alive = {raw_session_id(raw) for raw in self.harness.list_sessions(cwd=job["worktree"])
+                     if session_directory(raw) == canonical(job["worktree"])}
+        except Exception:  # a session we cannot see is one we cannot continue
+            return ""
+        return next((session for session in mine if session in alive), "")
 
     def _job_session_ids(self, job: dict[str, Any], extra: str = "") -> list[str]:
         """Session IDs this job's own attempts used, never counted as writers."""

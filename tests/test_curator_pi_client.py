@@ -702,7 +702,7 @@ def test_a_compacted_copy_leaves_the_original_alone(tmp_path: Path, monkeypatch:
         def close(self) -> None:
             closed.append(True)
 
-    def start(argv: list[str], *, cwd: str) -> Rpc:
+    def start(argv: list[str], *, cwd: str, env: dict[str, str]) -> Rpc:
         started.append(argv)
         return Rpc()
 

@@ -123,6 +123,7 @@ from .harness import OpenCodeClient
 from .history_reader import IMPORTED_HARNESSES, find_harness_session
 from .notifier import KNOWN_EVENT_NAMES, build_notifier
 from .pi_client import PiClient
+from .pi_first import PiFirst
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_chat_model, is_denied, route_vision_caveat
 from .probes import DIRECT_PROBE_MAX_CONCURRENT
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route, write_fixup_brief
@@ -1009,13 +1010,13 @@ def create_app(
     else:
         # The service builds its own API, so it wires a real probe executor
         # through the harness: on-demand probes run the one-line probe, they do
-        # not fall back to shelling out to the CLI. OpenCode stays the default
-        # harness; PI is registered alongside it for jobs that ask for it.
-        harness = OpenCodeClient()
+        # not fall back to shelling out to the CLI. A job runs in PI where its
+        # model allows that and in OpenCode otherwise (pi_first.py).
+        harness, pi, store = OpenCodeClient(), PiClient(), store or Store()
         curator = CuratorAPI(
-            store or Store(),
+            store,
             harness=harness,
-            harnesses={"opencode": harness, "pi": PiClient(), "cline": ClineClient()},
+            harnesses={"opencode": PiFirst(harness, pi, store), "pi": pi, "cline": ClineClient()},
             probe_executor=default_probe_executor(harness),
             opencode_config_dir=os.environ.get("CURATOR_OPENCODE_CONFIG_DIR")
             or (Path.home() / ".config" / "opencode"),

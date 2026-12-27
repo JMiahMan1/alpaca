@@ -37,6 +37,7 @@ from .events import event_line, event_payload
 from .harness import OpenCodeClient
 from .harnesses import REMINDER_HARNESSES
 from .pi_client import PiClient
+from .pi_first import PiFirst
 from .store import Store
 from .supervisor import TERMINAL_STATES
 
@@ -165,13 +166,13 @@ def build_api(
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> CuratorAPI:
     store = store or Store(args.db)
-    harness = OpenCodeClient()
-    # OpenCode stays the default harness; PI and Cline are registered for jobs
-    # that ask for them. Building a client starts nothing: it only resolves paths.
+    harness, pi = OpenCodeClient(), PiClient()
+    # A job runs in PI where its model allows that and in OpenCode otherwise; PI
+    # and Cline alone are registered for jobs that ask for them. Building a client starts nothing: it only resolves paths.
     return CuratorAPI(
         store,
         harness=harness,
-        harnesses={"opencode": harness, "pi": PiClient(), "cline": ClineClient()},
+        harnesses={"opencode": PiFirst(harness, pi, store), "pi": pi, "cline": ClineClient()},
         printer=printer,
         on_event=on_event,
     )
