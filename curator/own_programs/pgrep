@@ -53,7 +53,7 @@ def main():
     while args:
         arg = args.pop(0)
         named = re.fullmatch(r"-(?:SIG)?([A-Z][A-Z0-9]*|\d+)", arg)
-        if kill and named:
+        if kill and named and (named[1].isdigit() or hasattr(signal, "SIG" + named[1])):  # -P and -U are no signals
             number = named[1]
         elif kill and arg.startswith("--signal"):
             number = arg.split("=", 1)[1] if "=" in arg else args.pop(0)

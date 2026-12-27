@@ -225,7 +225,7 @@ class GoingLive:
 
     def _lands(self, job_id: str) -> bool:
         row = self.store.fetchone("SELECT state FROM landings WHERE job_id=?", (job_id,))
-        return bool(row and row["state"] not in ("merged", "taken back"))
+        return bool(row and row["state"] not in ("merged", "taken back", "reviewed again", "not here"))
 
     def _red_points(self, repo: str, red: list[dict[str, Any]]) -> list[str]:
         """What failed, by the name of the test: the notes the checks write beside the run."""

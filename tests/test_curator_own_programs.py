@@ -82,6 +82,12 @@ def test_pkill_leaves_the_other_job_alone(two_jobs, command):
     assert theirs.poll() is None
 
 
+def test_the_children_of_a_program_can_be_stopped(two_jobs):
+    (one, _two), _programs = two_jobs
+    done = in_job(one, "sleep 50 & pkill -P $$ -x sleep; wait; echo ended", timeout=10)
+    assert done.stdout.strip() == "ended" and "Traceback" not in done.stderr
+
+
 def test_checks_never_name_the_live_shell():
     assert checks._sanitized_check_env()["CURATOR_CONFINE_SHELL"] != str(Path.home() / ".local/bin/curator-confine")
 
