@@ -8753,12 +8753,14 @@ async def generate_videos(request: Request) -> JSONResponse:
     try:
         payload = await request.json()
     except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON payload.")
+        raise HTTPException(status_code=400, detail="Invalid JSON payload.") from None
 
     # 1. Validate parameters first
     requested_model = payload.get("model") or default_image_model()
     try:
-        loras = settle_loras(payload, requested_model)
+        # settle_loras still runs for its side effects: it takes any "lora" out of the
+        # payload and folds trigger words into the prompt before the defaults fill in.
+        settle_loras(payload, requested_model)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     fill_image_defaults(payload, requested_model)

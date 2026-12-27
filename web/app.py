@@ -3660,9 +3660,9 @@ def video_generate_api():
     Supports text-to-video, reference-image motion, and AI motion stitching
     from ordered keyframes. Output format can be video or GIF.
     """
-    import requests
     import base64
-    from io import BytesIO
+
+    import requests
 
     try:
         payload = request.form or request.get_json(force=True) or {}
@@ -3676,7 +3676,7 @@ def video_generate_api():
             for i, img in enumerate(ref_images):
                 if isinstance(img, str) and img.startswith("data:image"):
                     # Decode base64 data URL
-                    header, data = img.split(",", 1)
+                    _header, data = img.split(",", 1)
                     b = base64.b64decode(data)
                     files.append(("ref_images", (f"ref_{i}.png", b, "image/png")))
                 elif isinstance(img, (str, bytes)):
@@ -3710,16 +3710,16 @@ def video_generate_api():
 
         if init_image:
             if isinstance(init_image, str) and init_image.startswith("data:image"):
-                header, data = init_image.split(",", 1)
+                _header, data = init_image.split(",", 1)
                 b = base64.b64decode(data)
-                form_data["init_image"] = (f"init.png", b, "image/png")
+                form_data["init_image"] = ("init.png", b, "image/png")
             else:
                 form_data["init_image"] = init_image
         if end_image:
             if isinstance(end_image, str) and end_image.startswith("data:image"):
-                header, data = end_image.split(",", 1)
+                _header, data = end_image.split(",", 1)
                 b = base64.b64decode(data)
-                form_data["end_image"] = (f"end.png", b, "image/png")
+                form_data["end_image"] = ("end.png", b, "image/png")
             else:
                 form_data["end_image"] = end_image
         if keyframes:
