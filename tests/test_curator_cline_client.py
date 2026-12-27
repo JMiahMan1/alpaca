@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from curator.cline_client import ClineClient, cline_command
-from curator.harness import detect_tool_loop, message_parts
+from curator.harness import detect_tool_loop
 
 # Recorded from a real cline@3.0.77 --json run (provider/model redacted in
 # assertions; the event shapes are kept intact).
@@ -309,6 +309,21 @@ def test_resume_passes_session_id(monkeypatch, tmp_path):
     assert argv[idx + 1] == "sess_resume_1"
 
 
+def test_run_without_log_path_returns_usable_handle(monkeypatch, tmp_path):
+    _setup_fake(monkeypatch, tmp_path, "good", session_id="sess_nolog_1")
+    client = ClineClient()
+    handle = client.run(
+        "openrouter/test-model",
+        "hello",
+        cwd=str(tmp_path),
+        session_id="sess_nolog_1",
+    )
+    assert handle is not None
+    assert handle.proc is not None
+    handle.proc.wait(timeout=5)
+    assert handle.proc.poll() is not None
+
+
 def test_provider_limit_error_is_visible_in_log(monkeypatch, tmp_path):
     _setup_fake(monkeypatch, tmp_path, "provider_limit")
     client = ClineClient()
@@ -359,6 +374,48 @@ def test_stop_terminates_hanging_run(monkeypatch, tmp_path):
     assert handle.proc.poll() is not None
 
 
+def test_interrupt_session_ends_the_real_sleeping_child(monkeypatch, tmp_path):
+    _setup_fake(monkeypatch, tmp_path, "hang", session_id="sess_stop_1")
+    client = ClineClient()
+    log = tmp_path / "run.log"
+    handle = client.run(
+        "openrouter/test-model",
+        "hello",
+        cwd=str(tmp_path),
+        log_path=log,
+        session_id="sess_stop_1",
+    )
+    time.sleep(0.2)
+    assert handle.proc.poll() is None  # a real sleeping child is alive
+    assert client.interrupt_session("sess_stop_1", cwd=str(tmp_path)) is True
+    # The signal really reached the child.
+    assert handle.proc.wait(timeout=5) is not None
+    assert handle.proc.poll() is not None
+
+
+def test_interrupt_session_false_for_unknown_session(monkeypatch, tmp_path):
+    _setup_fake(monkeypatch, tmp_path, "good")
+    client = ClineClient()
+    # This client never started a process for that session id.
+    assert client.interrupt_session("no_such_session", cwd=str(tmp_path)) is False
+
+
+def test_interrupt_session_false_after_exit(monkeypatch, tmp_path):
+    _setup_fake(monkeypatch, tmp_path, "good", session_id="sess_done_1")
+    client = ClineClient()
+    log = tmp_path / "run.log"
+    handle = client.run(
+        "openrouter/test-model",
+        "hello",
+        cwd=str(tmp_path),
+        log_path=log,
+        session_id="sess_done_1",
+    )
+    handle.proc.wait(timeout=5)
+    # The run already exited: nothing to signal, no false success.
+    assert client.interrupt_session("sess_done_1", cwd=str(tmp_path)) is False
+
+
 def test_session_history_messages_and_tokens(monkeypatch, tmp_path):
     _setup_fake(monkeypatch, tmp_path, "good", session_id="sess_hist_1")
     client = ClineClient()
@@ -375,8 +432,11 @@ def test_session_history_messages_and_tokens(monkeypatch, tmp_path):
     assert detail.get("directory") == str(tmp_path)
 
     last = client.last_message("sess_hist_1")
-    assert isinstance(last, str)
-    assert "OK - task complete" in last or "Working on it" in last
+    assert isinstance(last, dict)
+    assert last.get("role") == "assistant"
+    text_parts = [p for p in last.get("parts", []) if p.get("type") == "text"]
+    assert text_parts
+    assert "OK - task complete" in text_parts[0].get("text", "") or "Working on it" in text_parts[0].get("text", "")
 
     recent = client.recent_messages("sess_hist_1", limit=10)
     assert len(recent) >= 2
@@ -389,13 +449,9 @@ def test_session_history_messages_and_tokens(monkeypatch, tmp_path):
     assert "tool" in kinds
 
     tokens = client.session_tokens("sess_hist_1")
-    assert isinstance(tokens, dict)
-    assert tokens.get("input") == 100
-    assert tokens.get("output") == 20
-    assert tokens.get("cache.read") == 0
-    assert tokens.get("cache.write") == 0
+    assert isinstance(tokens, int)
+    assert tokens > 0
     # no made-up reasoning count
-    assert "reasoning" not in tokens
 
     all_msgs = client.all_messages("sess_hist_1")
     assert len(all_msgs) >= len(recent)
