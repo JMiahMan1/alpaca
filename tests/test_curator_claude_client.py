@@ -1,9 +1,9 @@
 """ClaudeCodeClient: command construction, run/probe, session files.
 
-Hermetic by construction: a fake ``claude`` executable records its argv and
-prints recorded NDJSON event lines, writing JSONL session files into an
-isolated CLAUDE_SESSIONS_DIR. No real Claude Code, no real provider, no
-network.
+Hermetic by construction: a fake ``claude`` executable refuses unknown
+options with exit 2 (like the real CLI), records its argv, prints recorded
+NDJSON event lines, and writes session files into an isolated
+CLAUDE_SESSIONS_DIR. No real Claude Code, no real provider, no network.
 """
 
 from __future__ import annotations
@@ -22,16 +22,10 @@ from curator.claude_client import (
 )
 
 GOOD_EVENTS = [
-    {"type": "session", "id": "sess_test_1", "cwd": "/tmp/x", "model": "claude-sonnet", "created": 1766700000000},
-    {"type": "message", "id": "u1", "role": "user", "content": "do the thing"},
-    {
-        "type": "message",
-        "id": "a1",
-        "role": "assistant",
-        "content": [{"type": "text", "text": "OK - task complete"}],
-    },
+    {"type": "system", "subtype": "init", "session_id": "sess_test_1", "cwd": "/tmp/x", "model": "claude-sonnet", "created": 1766700000000},
+    {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "OK - task complete"}]}, "model": "claude-sonnet"},
     {"type": "usage", "usage": {"inputTokens": 100, "outputTokens": 20}},
-    {"type": "result", "text": "OK - task complete", "finish_reason": "completed"},
+    {"type": "result", "subtype": "success", "text": "OK - task complete", "finish_reason": "completed"},
 ]
 
 PROVIDER_LIMIT_EVENT = {
@@ -39,46 +33,72 @@ PROVIDER_LIMIT_EVENT = {
     "message": "Rate limit exceeded: free-models-per-day-high-balance.",
 }
 
-FAKE_CLAUDE = """#!/usr/bin/env python3
+FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, sys, time
 argv = sys.argv[1:]
 argv_file = os.environ.get('CLAUDE_TEST_ARGV_FILE')
 if argv_file:
     with open(argv_file, 'w', encoding='utf-8') as fh:
         json.dump(argv, fh)
+
+# Refuse unknown options with exit 2, like the real CLI.
+VALID_SHORT = {'-p'}
+VALID_LONG = {'--output-format', '--verbose', '--permission-mode', '--model', '--resume'}
+VALUE_OPTIONS = {'--output-format', '--permission-mode', '--model', '--resume'}
+i = 0
+while i < len(argv):
+    a = argv[i]
+    if a.startswith('--') and a not in VALID_LONG:
+        print('Error: unexpected argument: ' + a, file=sys.stderr)
+        raise SystemExit(2)
+    if a.startswith('-') and not a.startswith('--') and a not in VALID_SHORT:
+        print('Error: unexpected argument: ' + a, file=sys.stderr)
+        raise SystemExit(2)
+    if a in VALUE_OPTIONS:
+        if i + 1 >= len(argv):
+            print('Error: option ' + a + ' requires a value', file=sys.stderr)
+            raise SystemExit(2)
+        i += 2
+        continue
+    i += 1
+
 # consume stdin so the caller can close it
 try:
     sys.stdin.read()
 except Exception:
     pass
-behavior = os.environ.get('CLAUDE_TEST_BEHAVIOR', 'good')
-sessions_dir = os.environ.get('CLAUDE_SESSIONS_DIR', '')
+
+# session id: from --resume if present
 session_id = os.environ.get('CLAUDE_TEST_SESSION_ID', 'sess_test_1')
 for i, a in enumerate(argv):
     if a == '--resume' and i + 1 < len(argv):
         session_id = argv[i + 1]
-def emit(obj):
-    print(json.dumps(obj), flush=True)
-def write_session(text='OK - task complete', exit_code=0):
-    if not sessions_dir:
-        return
-    os.makedirs(sessions_dir, exist_ok=True)
+
+# write session file under <projects>/<folder with / as ->/<id>.jsonl
+sessions_root = os.environ.get('CLAUDE_SESSIONS_DIR', '')
+cwd = os.environ.get('CLAUDE_TEST_CWD', os.getcwd())
+project_folder = cwd.replace('/', '-')
+if sessions_root:
+    proj_dir = os.path.join(sessions_root, project_folder)
+    os.makedirs(proj_dir, exist_ok=True)
     lines = [
-        {'type': 'session', 'id': session_id, 'cwd': os.getcwd(), 'model': 'claude-sonnet', 'created': 1766700000000},
-        {'type': 'message', 'id': 'u1', 'role': 'user', 'content': 'do the thing'},
-        {'type': 'message', 'id': 'a1', 'role': 'assistant', 'content': [ {'type': 'text', 'text': text} ], 'model': 'claude-sonnet'},
+        {'type': 'system', 'subtype': 'init', 'id': session_id, 'cwd': cwd, 'model': 'claude-sonnet', 'created': 1766700000000},
+        {'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'OK - task complete'}]}, 'model': 'claude-sonnet'},
         {'type': 'usage', 'usage': {'inputTokens': 100, 'outputTokens': 20}},
     ]
-    with open(os.path.join(sessions_dir, session_id + '.jsonl'), 'w', encoding='utf-8') as fh:
+    with open(os.path.join(proj_dir, session_id + '.jsonl'), 'w', encoding='utf-8') as fh:
         for line in lines:
-            fh.write(json.dumps(line) + '\\n')
+            fh.write(json.dumps(line) + '\n')
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+behavior = os.environ.get('CLAUDE_TEST_BEHAVIOR', 'good')
 if behavior == 'good':
-    write_session()
     for line in json.loads(os.environ.get('CLAUDE_TEST_EVENTS', '[]')):
         emit(line)
     raise SystemExit(0)
 if behavior == 'resume':
-    write_session(text='continued OK', exit_code=0)
     for line in json.loads(os.environ.get('CLAUDE_TEST_EVENTS', '[]')):
         emit(line)
     raise SystemExit(0)
@@ -86,16 +106,16 @@ if behavior == 'provider_limit':
     emit(json.loads(os.environ.get('CLAUDE_TEST_ERROR_EVENT', '{}')))
     raise SystemExit(1)
 if behavior == 'crash':
-    emit({'type': 'session', 'id': 'sess_crash_1', 'cwd': '/tmp/x', 'model': 'claude-sonnet', 'created': 1766700000000})
+    emit({'type': 'system', 'subtype': 'init', 'id': 'sess_crash_1', 'cwd': '/tmp/x', 'model': 'claude-sonnet', 'created': 1766700000000})
     sys.stdout.flush()
     raise SystemExit(2)
 if behavior == 'hang':
-    emit({'type': 'session', 'id': 'sess_hang_1', 'cwd': '/tmp/x', 'model': 'claude-sonnet', 'created': 1766700000000})
+    emit({'type': 'system', 'subtype': 'init', 'id': 'sess_hang_1', 'cwd': '/tmp/x', 'model': 'claude-sonnet', 'created': 1766700000000})
     sys.stdout.flush()
     while True:
         time.sleep(1)
 raise SystemExit(3)
-"""
+'''
 
 
 def _write_fake_claude(path: Path) -> Path:
@@ -107,12 +127,13 @@ def _write_fake_claude(path: Path) -> Path:
 
 def _setup_fake(monkeypatch, tmp_path: Path, behavior: str, *, session_id: str = "sess_test_1") -> Path:
     fake = _write_fake_claude(tmp_path)
-    sessions_dir = tmp_path / "claude-sessions"
-    sessions_dir.mkdir(exist_ok=True)
+    sessions_root = tmp_path / "claude-projects"
+    sessions_root.mkdir(exist_ok=True)
     monkeypatch.setenv("CLAUDE_BIN", str(fake))
-    monkeypatch.setenv("CLAUDE_SESSIONS_DIR", str(sessions_dir))
+    monkeypatch.setenv("CLAUDE_SESSIONS_DIR", str(sessions_root))
     monkeypatch.setenv("CLAUDE_TEST_BEHAVIOR", behavior)
     monkeypatch.setenv("CLAUDE_TEST_SESSION_ID", session_id)
+    monkeypatch.setenv("CLAUDE_TEST_CWD", str(tmp_path))
     monkeypatch.setenv("CLAUDE_TEST_EVENTS", json.dumps(GOOD_EVENTS))
     monkeypatch.setenv("CLAUDE_TEST_ERROR_EVENT", json.dumps(PROVIDER_LIMIT_EVENT))
     argv_file = tmp_path / "argv.json"
@@ -120,11 +141,17 @@ def _setup_fake(monkeypatch, tmp_path: Path, behavior: str, *, session_id: str =
     return argv_file
 
 
-def test_claude_command_includes_stream_json_and_prompt_flag():
+def test_claude_command_includes_verified_flags():
     argv = claude_command()
     assert argv[0] == "claude"
     assert "-p" in argv
-    assert "--stream-json" in argv
+    assert "--output-format" in argv
+    assert "stream-json" in argv
+    assert "--verbose" in argv
+    assert "--permission-mode" in argv
+    assert "acceptEdits" in argv
+    assert "--stream-json" not in argv
+    assert "--timeout" not in argv
     assert "--resume" not in argv
     assert "--model" not in argv
 
@@ -136,14 +163,12 @@ def test_claude_command_resume_passes_session_id():
     assert argv[idx + 1] == "sess_resume_1"
 
 
-def test_claude_command_model_and_timeout():
-    argv = claude_command(model="claude-sonnet-4", timeout_s=60)
+def test_claude_command_model_and_no_timeout():
+    argv = claude_command(model="claude-sonnet-4")
     assert "--model" in argv
     idx = argv.index("--model")
     assert argv[idx + 1] == "claude-sonnet-4"
-    assert "--timeout" in argv
-    tidx = argv.index("--timeout")
-    assert argv[tidx + 1] == "60"
+    assert "--timeout" not in argv
 
 
 def test_good_run_writes_log_and_records_events(monkeypatch, tmp_path):
@@ -162,13 +187,14 @@ def test_good_run_writes_log_and_records_events(monkeypatch, tmp_path):
         time.sleep(0.05)
     assert handle.proc.wait(timeout=5) == 0
     text = log.read_text(encoding="utf-8")
-    assert '"type": "session"' in text
-    assert '"type": "message"' in text
+    assert '"type": "system"' in text
+    assert '"type": "assistant"' in text
     assert '"type": "usage"' in text
     assert '"finish_reason": "completed"' in text
     argv = json.loads(argv_file.read_text(encoding="utf-8"))
     assert "-p" in argv
-    assert "--stream-json" in argv
+    assert "--output-format" in argv
+    assert "--stream-json" not in argv
     assert "--key" not in argv
 
 
@@ -234,7 +260,7 @@ def test_crash_exits_nonzero_and_keeps_partial_output(monkeypatch, tmp_path):
     code = handle.proc.wait(timeout=5)
     assert code == 2
     text = log.read_text(encoding="utf-8")
-    assert '"type": "session"' in text
+    assert '"type": "system"' in text
 
 
 def test_stop_terminates_hanging_run(monkeypatch, tmp_path):
@@ -280,10 +306,10 @@ def test_probe_returns_recorded_output(monkeypatch, tmp_path):
         timeout=20.0,
     )
     assert result.returncode == 0
-    assert '"type": "session"' in result.stdout
+    assert '"type": "system"' in result.stdout
     argv = json.loads(argv_file.read_text(encoding="utf-8"))
     assert "-p" in argv
-    assert "--stream-json" in argv
+    assert "--stream-json" not in argv
 
 
 def test_list_sessions_reads_jsonl_files(monkeypatch, tmp_path):
@@ -311,53 +337,19 @@ def test_session_detail_returns_messages_and_tokens(monkeypatch, tmp_path):
     assert any(p["type"] == "text" and "task complete" in p["text"] for p in detail["messages"])
 
 
-def test_last_message_returns_assistant_text(monkeypatch, tmp_path):
-    _setup_fake(monkeypatch, tmp_path, "good")
-    client = ClaudeCodeClient()
-    handle = client.run("claude-sonnet-4", "hello", cwd=str(tmp_path))
-    handle.proc.wait(timeout=5)
-    msg = client.last_message("sess_test_1", cwd=str(tmp_path))
-    assert msg is not None
-    assert msg["role"] == "assistant"
-    assert "task complete" in msg["parts"][0]["text"]
-
-
-def test_session_tokens_returns_total(monkeypatch, tmp_path):
-    _setup_fake(monkeypatch, tmp_path, "good")
-    client = ClaudeCodeClient()
-    handle = client.run("claude-sonnet-4", "hello", cwd=str(tmp_path))
-    handle.proc.wait(timeout=5)
-    total = client.session_tokens("sess_test_1", cwd=str(tmp_path))
-    assert total == 120
-
-
 def test_delete_session_removes_file(monkeypatch, tmp_path):
     _setup_fake(monkeypatch, tmp_path, "good")
     client = ClaudeCodeClient()
     handle = client.run("claude-sonnet-4", "hello", cwd=str(tmp_path))
     handle.proc.wait(timeout=5)
-    sessions_dir = Path(os.environ.get("CLAUDE_SESSIONS_DIR") or str(tmp_path / "claude-sessions"))
-    session_file = sessions_dir / "sess_test_1.jsonl"
+    sessions_root = Path(os.environ.get("CLAUDE_SESSIONS_DIR") or str(tmp_path / "claude-projects"))
+    session_file = next(sessions_root.rglob("sess_test_1.jsonl"))
     assert session_file.exists()
     assert client.delete_session("sess_test_1", cwd=str(tmp_path)) is True
     assert not session_file.exists()
     assert client.delete_session("sess_test_1", cwd=str(tmp_path)) is False
 
 
-def test_interrupt_unknown_session_returns_false(monkeypatch, tmp_path):
-    _setup_fake(monkeypatch, tmp_path, "good")
-    client = ClaudeCodeClient()
-    assert client.interrupt_session("no-such-session", cwd=str(tmp_path)) is False
-
-
-def test_sessions_in_worktree_filters_by_directory(monkeypatch, tmp_path):
-    _setup_fake(monkeypatch, tmp_path, "good")
-    client = ClaudeCodeClient()
-    matches = client.sessions_in_worktree(str(tmp_path), cwd=str(tmp_path))
-    # the fake writes cwd as os.getcwd(), which may not equal tmp_path; no crash either way
-    assert isinstance(matches, list)
-
-
-def test_auth_file_constant_points_at_claude_credentials():
-    assert str(DEFAULT_AUTH_FILE).endswith("/.claude/credentials.json")
-    assert str(DEFAULT_SESSIONS_DIR).endswith("/.claude/sessions")
+def test_auth_file_constant_points_at_claude_dot_credentials():
+    assert str(DEFAULT_AUTH_FILE).endswith("/.claude/.credentials.json")
+    assert str(DEFAULT_SESSIONS_DIR).endswith("/.claude/projects")

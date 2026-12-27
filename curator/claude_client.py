@@ -119,6 +119,13 @@ def _session_header(items: list[dict[str, Any]]) -> dict[str, Any]:
     for item in items:
         if item.get("type") == "session":
             return item
+        if item.get("type") == "system" and item.get("subtype") == "init":
+            # Stream-json init event carries session_id/cwd/model.
+            return {
+                "id": item.get("session_id") or item.get("id") or "",
+                "cwd": item.get("cwd") or "",
+                "model": item.get("model") or "",
+            }
     return {}
 
 
@@ -171,9 +178,15 @@ def _session_id_from_events(items: list[dict[str, Any]]) -> str:
 def _text_parts(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     parts: list[dict[str, Any]] = []
     for item in items:
-        if item.get("type") != "message":
+        content = None
+        if item.get("type") == "message":
+            content = item.get("content")
+        elif item.get("type") == "assistant":
+            msg = item.get("message")
+            if isinstance(msg, dict):
+                content = msg.get("content")
+        if content is None:
             continue
-        content = item.get("content")
         if isinstance(content, str) and content.strip():
             parts.append({"type": "text", "text": content.strip()})
         elif isinstance(content, list):
@@ -304,6 +317,21 @@ class ClaudeCodeClient:
         """Return the last assistant message in the harness message shape."""
         items = _read_session_file(session_id)
         for item in reversed(items):
+            if item.get("type") == "assistant":
+                msg = item.get("message")
+                if isinstance(msg, dict):
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        chunks = []
+                        for chunk in content:
+                            if isinstance(chunk, dict):
+                                t = chunk.get("text") or chunk.get("content")
+                                if isinstance(t, str) and t.strip():
+                                    chunks.append(t.strip())
+                        text = "\n".join(chunks).strip()
+                        if text:
+                            return {"id": item.get("id"), "role": "assistant", "parts": [{"type": "text", "text": text}]}
+                continue
             if item.get("type") != "message" or item.get("role") != "assistant":
                 continue
             content = item.get("content")
