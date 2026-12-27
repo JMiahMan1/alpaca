@@ -129,6 +129,10 @@ def _setup_fake(monkeypatch, tmp_path: Path, behavior: str, *, session_id: str =
     fake = _write_fake_claude(tmp_path)
     sessions_root = tmp_path / "claude-projects"
     sessions_root.mkdir(exist_ok=True)
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True, exist_ok=True)
+    (home / ".claude" / ".credentials.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("CLAUDE_BIN", str(fake))
     monkeypatch.setenv("CLAUDE_SESSIONS_DIR", str(sessions_root))
     monkeypatch.setenv("CLAUDE_TEST_BEHAVIOR", behavior)
@@ -294,6 +298,64 @@ def test_interrupt_session_ends_the_real_sleeping_child(monkeypatch, tmp_path):
     assert handle.proc.poll() is None
     assert client.interrupt_session("sess_stop_1", cwd=str(tmp_path)) is True
     assert handle.proc.poll() is not None
+
+
+def test_probe_says_not_installed_when_binary_missing(monkeypatch, tmp_path):
+    _setup_fake(monkeypatch, tmp_path, "good")
+    monkeypatch.setenv("CLAUDE_BIN", str(tmp_path / "missing" / "claude"))
+    client = ClaudeCodeClient()
+    result = client.probe(
+        "claude-sonnet-4",
+        "probe prompt",
+        cwd=str(tmp_path),
+        timeout=20.0,
+    )
+    assert result.returncode == 1
+    assert result.stderr == "not installed"
+    assert not (tmp_path / "argv.json").exists()
+
+
+def test_probe_says_not_signed_in_when_auth_missing(monkeypatch, tmp_path):
+    _setup_fake(monkeypatch, tmp_path, "good")
+    home = tmp_path / "signed-out"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    client = ClaudeCodeClient()
+    result = client.probe(
+        "claude-sonnet-4",
+        "probe prompt",
+        cwd=str(tmp_path),
+        timeout=20.0,
+    )
+    assert result.returncode == 1
+    assert result.stderr == "not signed in"
+    assert not (tmp_path / "argv.json").exists()
+
+
+def test_run_raises_not_installed_instead_of_spawning(monkeypatch, tmp_path):
+    _setup_fake(monkeypatch, tmp_path, "good")
+    monkeypatch.setenv("CLAUDE_BIN", str(tmp_path / "missing" / "claude"))
+    client = ClaudeCodeClient()
+    try:
+        client.run("claude-sonnet-4", "hello", cwd=str(tmp_path))
+    except RuntimeError as exc:
+        assert str(exc) == "not installed"
+    else:
+        raise AssertionError("run() should refuse when the CLI is missing")
+
+
+def test_run_raises_not_signed_in_instead_of_spawning(monkeypatch, tmp_path):
+    _setup_fake(monkeypatch, tmp_path, "good")
+    home = tmp_path / "signed-out"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    client = ClaudeCodeClient()
+    try:
+        client.run("claude-sonnet-4", "hello", cwd=str(tmp_path))
+    except RuntimeError as exc:
+        assert str(exc) == "not signed in"
+    else:
+        raise AssertionError("run() should refuse when the CLI is signed out")
 
 
 def test_probe_returns_recorded_output(monkeypatch, tmp_path):
