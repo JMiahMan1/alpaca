@@ -880,6 +880,20 @@ def _migration_029(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_030(conn: sqlite3.Connection) -> None:
+    # Which merged work is live, and since which commit (curator/going_live.py).
+    conn.executescript(
+        """
+        CREATE TABLE going_live (
+            job_id TEXT PRIMARY KEY REFERENCES jobs(id),
+            repo TEXT NOT NULL,
+            sha TEXT NOT NULL,
+            live_at TEXT NOT NULL
+        );
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -910,6 +924,7 @@ _MIGRATIONS: Sequence = (
     _migration_027,
     _migration_028,
     _migration_029,
+    _migration_030,
 )
 
 # Reminder bounds enforced by the store; the HTTP layer validates first so a

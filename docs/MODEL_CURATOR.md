@@ -988,6 +988,21 @@ Post-merge and post-deployment failures create an alert and may create a precise
 - A deployment that rebuilds every service can take longer than the deployment script's 15 minute wait. The gate waits for the image build of the exact commit SHA first, matches workflow runs by SHA rather than only by branch, and only then deploys.
 - Never redeploy or restart a service that a long-running benchmark, settings scan, model pull, voice job, or GPU job depends on while that job is active. Alpaca uses its idle-aware restart path and waits for a quiet window.
 
+### 11.4 Going live after a merge
+
+`curator/going_live.py` looks at the newest commit of each base branch every five minutes. When every check that belongs
+to it is green, it runs the operator's command (`CURATOR_DEPLOY_<OWNER>_<NAME>`, from the environment only) with that
+commit; all merges in it go live together. A green run of the same commit on `land/**` counts. `scripts/live/put_live.py`
+is that command for this project and SharedLLM: it works out which services changed, deploys them, and compares the
+faults in the logs with those of the day before. Addresses stand only in `~/.curator-live/env` on the machine it runs on.
+
+- Red checks on the base, and new faults in the logs after a deploy, become one job of their own that names the failing
+  test or the log line. No merged job is blamed, and no second repair starts while one is open.
+- A deploy that fails is tried three times, ten minutes apart; then a person is told. Curator restarts itself for its own
+  new code once no job runs, after three hours at the latest.
+- What is live is kept in the `going_live` table and shown as a `LIVE` event on the job.
+- The deploy copies no new Android or Windows program: downloading those needs somebody who is signed in to GitHub.
+
 ## 12. Privacy, security, and cost boundaries
 
 ### 12.1 Data classification

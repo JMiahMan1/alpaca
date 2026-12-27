@@ -87,7 +87,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import __version__, landing, leftovers, look_back, self_recovery
+from . import __version__, going_live, landing, leftovers, look_back, self_recovery
 from .api import (
     HARNESS_NAMES,
     HARNESS_REGISTRY,
@@ -1067,6 +1067,9 @@ def create_app(
                 target=landing_loop, args=(stop_sweep, 30.0), name="curator-landing", daemon=True
             ).start()
             threading.Thread(
+                target=going_live_loop, args=(stop_sweep, 30.0), name="curator-going-live", daemon=True
+            ).start()
+            threading.Thread(
                 target=look_back_loop, args=(stop_sweep, 60.0), name="curator-look-back", daemon=True
             ).start()
         # Maintenance drain loop: its own thread (not the watchdog). At the
@@ -1819,6 +1822,29 @@ def create_app(
     lander = landing.Landing(curator.store, send_back_from_landing, landing_needs_person)
     app.state.lander = lander
 
+    def repair_on_base(repo: str, base: str, head: str, title: str, brief: str) -> str:
+        """A job of its own for a fault of the base branch, in a new folder at exactly that commit."""
+        folder = going_live.folder_of(curator.store, repo)
+        name = f"repair-{head[:9]}"
+        place = Path(folder).parent / f"{repo.split('/')[-1]}-{name}"
+        landing.git(folder, "fetch", "-q", "--no-tags", landing.push_address(repo), base)
+        landing.git(folder, "worktree", "prune")
+        landing.git(folder, "worktree", "add", "-q", "-B", f"curator/{name}", str(place), head)
+        made = app.state.submit_job(dict(
+            worktree=str(place), kind="backend_agentic", privacy="dev", lane=1, priority=1,
+            requested_by="going live", title=title, brief=brief))
+        return str(made.get("id") or made.get("job_id") or (made.get("job") or {}).get("id") or "")
+
+    def not_live(repo: str, why: str) -> None:
+        log.error("%s is not live: %s", repo, why)
+        row = curator.store.fetchone(
+            "SELECT job_id FROM landings WHERE repo=? AND state='merged' ORDER BY updated_at DESC LIMIT 1", (repo,))
+        if row:
+            curator.supervisor.emit(str(row["job_id"]), "JOB_NEEDS_HUMAN", {"job_id": row["job_id"], "reason": why, "source": "going live"})
+
+    goer = going_live.GoingLive(curator.store, repair_on_base, not_live)
+    app.state.goer = goer
+
     def nothing_to_do() -> bool:
         with pending_lock:
             if pending or is_drain_active():
@@ -1844,6 +1870,15 @@ def create_app(
                 lander.tick()
             except Exception:
                 log.exception("curator landing failed")
+
+    def going_live_loop(stop: threading.Event, interval: float) -> None:
+        while not stop.wait(interval):
+            if is_drain_active():
+                continue
+            try:
+                goer.tick()
+            except Exception:
+                log.exception("putting merged work live failed")
 
     def is_drain_active() -> bool:
         """Check if maintenance drain is currently active."""
