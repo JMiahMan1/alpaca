@@ -1092,3 +1092,109 @@ def test_a_local_model_asked_for_by_name_runs_before_free_remote_ones(store, tmp
     )
     started = [e["payload"]["native_id"] for e in store.events(job_id) if e["type"] == "ATTEMPT_STARTED"]
     assert started[0] == runs_on
+
+
+def _rate_limited_worker(worktree: str, text: str = "429 Too Many Requests") -> Any:
+    def behavior(entry: Any, prompt: str, resume: bool, state: Any) -> FakeHandle:
+        if not state.log_path:
+            state.log_path = str(Path(worktree).parent / f"{state.attempt_id}.log")
+        Path(state.log_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(state.log_path).write_text(f"> build\nError: {text}\n", encoding="utf-8")
+        return FakeHandle(exit_after=1, exit_code=1)
+
+    return behavior
+
+
+def test_balanced_local_fallback_promotes_warm_local_ahead_of_demoted_remote_tail(store, tmp_path, monkeypatch):
+    """Healthy remote routes run first; once only demoted slow/silent remote routes
+    remain, the already-loaded local household model runs before the demoted tail."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "curator.supervisor.household_chat_models",
+        lambda: {CAPABLE_LOCAL.split("/", 1)[-1]},
+    )
+    worktree = init_worktree(tmp_path / "wt")
+    brief = tmp_path / "brief.md"
+    brief.write_text("fix the parser\n", encoding="utf-8")
+
+    healthy_remote = route_row("nvidia/healthy-fast-free", concurrency_group="account:nvidia")
+    demoted_remote = route_row("nvidia/stalling-tail-free", concurrency_group="account:nvidia2")
+    local = local_route_row(CAPABLE_LOCAL, concurrency_group="local:single-gpu")
+
+    clock = Clock()
+    leases = LeaseManager(store)
+    leases.set_capacity("local:single-gpu", 1)
+    behaviors = [
+        _rate_limited_worker(worktree),
+        finishing_worker(worktree, tmp_path / "data" / "curator" / "jobs" / "done"),
+    ]
+    launcher = scripted_launcher(behaviors)
+    supervisor = SupervisorFor(store, FakeHarness(worktree=worktree), launcher, clock, leases)
+    monkeypatch.setattr(supervisor, "_recently_silent", lambda: {demoted_remote["native_id"]})
+    job_id = supervisor.create_job(worktree=worktree, brief_path=str(brief), kind="backend_agentic")
+    behaviors[1] = finishing_worker(worktree, tmp_path / "data" / "curator" / "jobs" / job_id)
+
+    result = supervisor.run(job_id, selection_for([healthy_remote, demoted_remote, local]))
+
+    assert result["status"] == "awaiting_review"
+    tried = [c["entry"].native_id for c in launcher.calls]
+    assert tried == [healthy_remote["native_id"], CAPABLE_LOCAL]
+    promoted = [e for e in store.events(job_id) if e["type"] == "LOCAL_FALLBACK_PROMOTED"]
+    assert len(promoted) == 1
+    assert promoted[0]["payload"]["reason"] == "only demoted remote routes left"
+
+
+def test_balanced_local_fallback_promotes_warm_local_after_remote_failure_cap(store, tmp_path, monkeypatch):
+    """After CURATOR_LOCAL_FALLBACK_REMOTE_TRIES remote failures, the warm local
+    household model is promoted instead of walking through the rest of the remote tail,
+    but a cold local model is never promoted to avoid evicting household VRAM."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CURATOR_LOCAL_FALLBACK_REMOTE_TRIES", "2")
+    worktree = init_worktree(tmp_path / "wt")
+    brief = tmp_path / "brief.md"
+    brief.write_text("fix the parser\n", encoding="utf-8")
+
+    r1 = route_row("nvidia/r1-free", concurrency_group="account:nv1")
+    r2 = route_row("openrouter/r2-free", concurrency_group="account:or1")
+    r3 = route_row("google/r3-free", concurrency_group="account:g1")
+    local = local_route_row(CAPABLE_LOCAL, concurrency_group="local:single-gpu")
+
+    # 1. Warm local in VRAM -> promoted right after 2 remote failures, skipping r3.
+    monkeypatch.setattr(
+        "curator.supervisor.household_chat_models",
+        lambda: {CAPABLE_LOCAL.split("/", 1)[-1]},
+    )
+    harness = FakeHarness(worktree=worktree)
+    leases = LeaseManager(store)
+    leases.set_capacity("local:single-gpu", 1)
+    behaviors = [
+        _rate_limited_worker(worktree),
+        _rate_limited_worker(worktree),
+        finishing_worker(worktree, tmp_path / "placeholder"),
+    ]
+    launcher = scripted_launcher(behaviors)
+    supervisor = SupervisorFor(store, harness, launcher, Clock(), leases)
+    job_id = supervisor.create_job(worktree=worktree, brief_path=str(brief), kind="backend_agentic")
+    behaviors[2] = finishing_worker(worktree, tmp_path / "data" / "curator" / "jobs" / job_id)
+
+    result = supervisor.run(job_id, selection_for([r1, r2, r3, local]))
+    assert result["status"] == "awaiting_review"
+    assert [c["entry"].native_id for c in launcher.calls] == [r1["native_id"], r2["native_id"], CAPABLE_LOCAL]
+
+    # 2. Cold local (another model is in VRAM) -> NOT promoted; r3 runs instead.
+    worktree2 = init_worktree(tmp_path / "wt2")
+    monkeypatch.setattr("curator.supervisor.household_chat_models", lambda: {"some-other-household-model"})
+    behaviors2 = [
+        _rate_limited_worker(worktree2),
+        _rate_limited_worker(worktree2),
+        finishing_worker(worktree2, tmp_path / "placeholder2"),
+    ]
+    launcher2 = scripted_launcher(behaviors2)
+    supervisor2 = SupervisorFor(store, FakeHarness(worktree=worktree2), launcher2, Clock(), leases)
+    job_id2 = supervisor2.create_job(worktree=worktree2, brief_path=str(brief), kind="backend_agentic")
+    behaviors2[2] = finishing_worker(worktree2, tmp_path / "data" / "curator" / "jobs" / job_id2)
+
+    result2 = supervisor2.run(job_id2, selection_for([r1, r2, r3, local]))
+    assert result2["status"] == "awaiting_review"
+    assert [c["entry"].native_id for c in launcher2.calls] == [r1["native_id"], r2["native_id"], r3["native_id"]]
+
