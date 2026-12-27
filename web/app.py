@@ -71,6 +71,7 @@ from web.benchmark_jobs import BenchmarkRunStore
 from web.model_tracker import model_tracker
 from web.shared_llm_benchmark import SharedLLMModelBenchmark
 
+
 # Load .env file if present
 def load_dotenv_custom():
     base_dir = Path(__file__).resolve().parent.parent
