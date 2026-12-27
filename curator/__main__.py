@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import signal
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -38,6 +37,7 @@ from .events import event_line, event_payload
 from .harness import OpenCodeClient
 from .harnesses import REMINDER_HARNESSES
 from .pi_client import PiClient
+from .pi_first import PiFirst
 from .store import Store
 from .supervisor import TERMINAL_STATES
 
@@ -166,13 +166,13 @@ def build_api(
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> CuratorAPI:
     store = store or Store(args.db)
-    harness = OpenCodeClient()
-    # OpenCode stays the default harness; PI and Cline are registered for jobs
-    # that ask for them. Building a client starts nothing: it only resolves paths.
+    harness, pi = OpenCodeClient(), PiClient()
+    # A job runs in PI where its model allows that and in OpenCode otherwise; PI
+    # and Cline alone are registered for jobs that ask for them. Building a client starts nothing: it only resolves paths.
     return CuratorAPI(
         store,
         harness=harness,
-        harnesses={"opencode": harness, "pi": PiClient(), "cline": ClineClient()},
+        harnesses={"opencode": PiFirst(harness, pi, store), "pi": pi, "cline": ClineClient()},
         printer=printer,
         on_event=on_event,
     )
@@ -442,15 +442,14 @@ def cmd_maintenance(args: argparse.Namespace, store: Store) -> int:
 
 
 def cmd_serve(args: argparse.Namespace, store: Store) -> int:
-    from .harness import ensure_opencode_server
-    from .opencode_setup import confine_shell_path
+    from .harness import ensure_opencode_server, replace_unconfined_service
+    from .opencode_setup import use_confine_shell
     from .server import serve
 
     # Every agent and OpenCode service started from here runs its commands as ``$SHELL -c <command>``.
     # This one lets a command write only in the folder of its job (curator/confine.py).
-    shell = confine_shell_path()
-    if os.access(shell, os.X_OK):
-        os.environ["SHELL"] = str(shell)
+    if use_confine_shell():
+        replace_unconfined_service()  # no job runs yet
     # Start the opencode server at nice 0 before any job, so a niced client never starts it.
     ensure_opencode_server()
     serve(args.host, args.port, store=store)

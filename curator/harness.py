@@ -389,6 +389,34 @@ def _renice_pid(pid: int | None, nice: int) -> None:
         os.setpriority(os.PRIO_PROCESS, pid, nice)
 
 
+def _service_shell(pid: int) -> str | None:
+    """The shell a running service gives its commands; None when that cannot be read."""
+    try:
+        entries = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    except OSError:
+        return None
+    return next((entry[6:].decode(errors="replace") for entry in entries if entry.startswith(b"SHELL=")), "")
+
+
+def replace_unconfined_service() -> bool:
+    """End a service that was started without the shell that confines the jobs; the next start has it."""
+    pid = _service_pid(_read_service_json() or {})
+    if not pid or not _process_alive(pid):
+        return False
+    shell = _service_shell(pid)
+    if shell is None or shell == os.environ.get("SHELL", ""):
+        return False
+    log.error("the OpenCode service runs commands in %r, not in the shell that confines the jobs; it is replaced", shell)
+    for sign in (signal.SIGTERM, signal.SIGKILL):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, sign)
+        for _ in range(50):
+            if not _process_alive(pid):
+                return True
+            time.sleep(0.1)
+    return not _process_alive(pid)
+
+
 def ensure_opencode_server(*, binary: str = OPENCODE_BIN, timeout_s: float = 15.0) -> bool:
     """Start the shared opencode server at nice 0 if it is not already running.
 

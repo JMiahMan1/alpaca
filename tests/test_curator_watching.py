@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 
 from curator.harness import CommandResult
-from curator.store import Store
+from curator.store import Store, utc_now_iso
 from curator.watching import (
     MAX_HINTS,
     build_prompt,
@@ -19,10 +19,11 @@ from curator.watching import (
     hints_for_job_page,
     hints_so_far,
     may_hint,
+    orchestrators,
     signals_for,
     watch_job,
 )
-from tests.curator_fakes import FakeHarness
+from tests.curator_fakes import FakeHarness, seed_probe_ok, seed_route
 
 
 def _store(tmp_path: Path) -> Store:
@@ -389,3 +390,63 @@ def test_one_model_is_asked_per_pass(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(watching, "watch_job", look)
     assert watching.watch_running_jobs(store, None) == [{"job_id": "b"}]
     assert asked == ["a", "b"]
+
+
+def test_the_model_for_stuck_jobs_is_free_works_now_and_has_a_name_opencode_knows(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    assert orchestrators(store) == []
+    seed_route(store, "local", native_id="alpaca-local/small", free=1, privacy_class="local")
+    seed_route(store, "paid", native_id="openrouter/dear", free=0, privacy_class="hosted")
+    seed_route(store, "a-untried", native_id="openrouter/untried:free", free=1, privacy_class="hosted")
+    seed_route(store, "online", native_id="openrouter/good:free", free=1, privacy_class="hosted")
+    for route in ("local", "paid", "online"):
+        seed_probe_ok(store, route)
+    _job(store, tmp_path)
+    seed_route(store, "worker", native_id="openrouter/worker:free", free=1, privacy_class="hosted")
+    store.execute("INSERT INTO attempts (id, job_id, route_id, attempt_number, started_at, ended_at, error_class)"
+                  " VALUES ('a', 'job-1', 'worker', 1, ?, ?, 'ok')", (utc_now_iso(), utc_now_iso()))
+    names = [one["model"] for one in orchestrators(store)]
+    assert names == ["openrouter/worker:free", "openrouter/good:free", "alpaca-local/small"]
+    assert [one["route_id"] for one in orchestrators(store, private=True)] == ["local"]
+
+
+def test_a_stuck_job_is_asked_about_without_a_model_being_named(tmp_path: Path) -> None:
+    """Every call for help ended in "no model" on Dec 26, 2026: the lookup itself was broken."""
+    store = _store(tmp_path)
+    job = _job(store, tmp_path)
+    harness = FakeHarness(worktree=job["worktree"])
+    harness.add_session("ses-1", directory=job["worktree"], updated_epoch=1778198400.0)
+    harness.chat_history["ses-1"] = [_msg(_tool("read", {"filePath": f"file{n}.py"}, output=f"{n}")) for n in range(16)]
+    for n in range(MAX_HINTS):
+        store.append_event("job-1", "WATCH_HINT", {"kind": "no_model"}, now=f"2026-05-08T00:0{n}:00Z")
+    seed_route(store, "local", native_id="alpaca-local/small", free=1, privacy_class="local")
+    seed_probe_ok(store, "local")
+    record = watch_job(store, harness, job, now=1778198400.0 + 90000)
+    assert record is not None
+    assert record["model"] == "alpaca-local/small"
+
+
+def test_the_next_model_is_asked_when_the_first_says_nothing(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job = {**_job(store, tmp_path), "privacy": "dev"}
+    harness = FakeHarness(worktree=job["worktree"])
+    harness.add_session("ses-1", directory=job["worktree"], updated_epoch=1778198400.0)
+    harness.chat_history["ses-1"] = [_msg(_tool("read", {"filePath": f"file{n}.py"}, output=f"{n}")) for n in range(16)]
+    for name in ("one", "two", "three"):
+        seed_route(store, name, native_id=f"openrouter/{name}:free", free=1, privacy_class="hosted")
+        seed_probe_ok(store, name)
+    asked = []
+
+    def probe(model, prompt, *, cwd, timeout):
+        asked.append(model)
+        return CommandResult(["probe"], 0, "" if len(asked) == 1 else "words, no JSON", "")
+
+    harness.probe = probe
+    record = watch_job(store, harness, job, now=1778198400.0 + 700)
+    assert len(asked) == 2 and record["model"] == asked[1]
+    assert record["refused"] == "the answer was not JSON"
+
+    harness.probe = lambda *args, **kwargs: CommandResult(["probe"], 1, "", "")
+    record = watch_job(store, harness, job, now=1778198400.0 + 1400)
+    assert record["cause"] == "no model answered"
+    assert may_hint(store, "job-1", 1778198400.0 + 90000) == (True, "")

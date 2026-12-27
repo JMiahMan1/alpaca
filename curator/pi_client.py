@@ -29,6 +29,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sys
 import threading
 import time
 from datetime import datetime
@@ -334,11 +335,43 @@ def _assistant_message(
 
 
 class _PiRpcRunHandle(RunHandle):
-    """RunHandle for a live RPC process, with the RPC session attached."""
+    """RunHandle for a live RPC process, with the RPC session attached.
+
+    Pi ends with 0 also when the provider refused the last request. Read as a finished run without work, a
+    used-up model counted as a failed check of the job (Dec 2026), so such a run ends with 1 and its reason.
+    """
 
     def __init__(self, rpc: PiRpcSession, log_path: str | None = None) -> None:
         super().__init__(rpc.proc, log_path)
         self.rpc = rpc
+        self.refusal = ""
+        self._said = False
+        rpc.add_event_listener(self._note)
+
+    def _note(self, event: dict[str, Any]) -> None:
+        message = event.get("message")
+        if event.get("type") == "message_end" and isinstance(message, dict) and message.get("role") == "assistant":
+            failed = message.get("stopReason") == "error"
+            self.refusal = str(message.get("errorMessage") or "the provider gave no reason") if failed else ""
+
+    def _code(self, code: int | None) -> int | None:
+        if code is None:
+            return None
+        reader = self.rpc._stdout_thread
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(timeout=2.0)  # the last events may still be on their way
+        if not self.refusal:
+            return code
+        if not self._said:
+            self._said = True
+            self.rpc._log_line("Error: " + " ".join(self.refusal.split())[:1500])
+        return code or 1
+
+    def poll(self) -> int | None:
+        return self._code(self.proc.poll())
+
+    def wait(self, timeout: float | None = None) -> int:
+        return int(self._code(self.proc.wait(timeout=timeout)) or 0)
 
 
 class PiClient:
@@ -361,6 +394,20 @@ class PiClient:
         self._rpc_sessions: dict[str, PiRpcSession] = {}  # session_id -> live rpc
         self._rpc_by_file: dict[str, PiRpcSession] = {}    # session file path -> live rpc
         self._rpc_unbound: list[PiRpcSession] = []          # started but session id unknown yet
+
+    def _locked_in(self, argv: list[str]) -> tuple[list[str], dict[str, str]]:
+        """The command and environment that keep all of Pi in the job's folder.
+
+        OpenCode refuses writes outside it by a rule and gives the commands a confined shell. Pi has neither,
+        so the whole program starts in the same lock (Landlock): its commands and its own write tool alike.
+        """
+        env = {key: value for key, value in os.environ.items() if key != "CURATOR_TOKEN"}
+        if sys.platform != "linux":
+            return argv, env
+        self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        env["CURATOR_PI_SESSIONS"] = str(self.sessions_dir)
+        lock = str(Path(__file__).resolve().with_name("confine.py"))
+        return [sys.executable, "-I", lock, "-c", 'exec "$0" "$@"', *argv], env
 
     # ------------------------------------------------------------- live rpc
     def _register_rpc(self, rpc: PiRpcSession) -> None:
@@ -678,7 +725,8 @@ class PiClient:
             return ""
         copy_id = ""
         compacted = False
-        rpc = start_pi_rpc_process([*pi_rpc_command(self.binary, model), "--fork", str(path)], cwd=cwd)
+        argv, env = self._locked_in([*pi_rpc_command(self.binary, model), "--fork", str(path)])
+        rpc = start_pi_rpc_process(argv, cwd=cwd, env=env)
         try:
             copy_id = str(rpc.get_state(timeout=30.0).get("sessionId") or "")
             if copy_id and copy_id != session_id:
@@ -756,12 +804,8 @@ class PiClient:
     def probe(
         self, model: str, prompt: str, *, cwd: str, timeout: float, session_id: str | None = None
     ) -> CommandResult:
-        return self.runner(
-            [*pi_command(self.binary, model, session_id), prompt],
-            cwd=cwd,
-            stdin_text="",
-            timeout=timeout,
-        )
+        argv, env = self._locked_in([*pi_command(self.binary, model, session_id), prompt])
+        return self.runner(argv, cwd=cwd, stdin_text="", timeout=timeout, env=env)
 
     def run(
         self, model: str, prompt: str, *, cwd: str, log_path: str | None = None, session_id: str | None = None
@@ -774,8 +818,9 @@ class PiClient:
         wait() on it as before. The live RPC session is registered for notifier
         delivery.
         """
-        argv = pi_rpc_command(self.binary, model, session_id=session_id)
-        rpc = start_pi_rpc_process(argv, cwd=cwd, log_path=log_path)
+        argv, env = self._locked_in(pi_rpc_command(self.binary, model, session_id=session_id))
+        rpc = start_pi_rpc_process(argv, cwd=cwd, log_path=log_path, env=env)
+        handle = _PiRpcRunHandle(rpc, log_path)
         # If resuming a known session, bind immediately.
         if session_id:
             self._bind_rpc(rpc, session_id=str(session_id))
@@ -806,8 +851,9 @@ class PiClient:
             # Send the initial prompt.
             try:
                 rpc.prompt(prompt, timeout=30.0)
-            except Exception:
+            except Exception as exc:
                 # If prompt fails, close so supervisor does not hang.
+                handle.refusal = str(exc) or "the prompt was not accepted"
                 with contextlib.suppress(Exception):
                     rpc.close()
                 return
@@ -815,7 +861,7 @@ class PiClient:
             self._watch_run_completion(rpc)
 
         threading.Thread(target=_bootstrap, name="pi-rpc-bootstrap", daemon=True).start()
-        return _PiRpcRunHandle(rpc, log_path)
+        return handle
 
     def _watch_run_completion(self, rpc: PiRpcSession) -> None:
         """Close the RPC process once the prompted work is idle/complete.

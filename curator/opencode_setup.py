@@ -89,6 +89,15 @@ exec nice -n 15 {python} -I "{program}" "$@"
     return target
 
 
+def use_confine_shell() -> bool:
+    """Every OpenCode service started from here on runs its commands as ``$SHELL -c <command>``: confined."""
+    shell = confine_shell_path()
+    if not os.access(shell, os.X_OK):
+        return False
+    os.environ["SHELL"] = str(shell)
+    return True
+
+
 def keep_confine_shell() -> None:
     """Put the shell of the jobs back when something else took its place."""
     target = confine_shell_path()
@@ -504,6 +513,10 @@ def connect_zen_key(
 def main() -> None:
     zen_key = os.environ.get("OPENCODE_ZEN_API_KEY", "").strip()
     target = prepare(Path.home(), zen_key=zen_key)
+    # Before the first opencode call: that one starts the service all jobs share. Without this it ran every
+    # command of every job unconfined, and a job installed packages into Curator's own Python (Dec 26, 2026).
+    if not use_confine_shell():
+        print("opencode: the shell that confines the jobs is missing", flush=True)
     providers = sorted(json.loads(target.read_text()))
     print(f"opencode auth ready: {', '.join(providers) or 'no providers'}", flush=True)
     try:
