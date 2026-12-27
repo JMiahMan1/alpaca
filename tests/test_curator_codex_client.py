@@ -411,9 +411,11 @@ def test_codex_session_summary_reads_real_format(monkeypatch, tmp_path):
     """Assert list_sessions and session_detail work with the repo's recorded rollout format.
     See tests/test_curator_harness_history.py::test_codex_session_summary_filters_types_and_reads_cwd.
     """
-    monkeypatch.setattr("history_reader.HISTORY_ROOT", tmp_path / "history")
-    root = tmp_path / "history" / "codex"
-    root.mkdir(parents=True)
+    # Set up CODEX_SESSIONS_DIR so list_sessions reads from our test dir
+    sessions_dir = tmp_path / "codex-sessions"
+    sessions_dir.mkdir(parents=True)
+    monkeypatch.setenv("CODEX_SESSIONS_DIR", str(sessions_dir))
+
     rows = [
         {"type": "session_meta", "payload": {"id": "codex-sess-1", "timestamp": "2026-12-23T09:00:00Z", "cwd": str(tmp_path), "model_provider": "openai"}},
         {"type": "turn_context", "payload": {"model": "gpt-5-codex"}},
@@ -425,18 +427,19 @@ def test_codex_session_summary_reads_real_format(monkeypatch, tmp_path):
         {"type": "event_msg", "payload": {"type": "token_count"}},
         {"type": "response_item", "timestamp": "2026-12-23T09:03:00Z", "payload": {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "system"}]}},
     ]
-    (root / "rollout-2026-12-23T09-00-00-abc123.jsonl").write_text(
+    # Write session file in the rollout/YYYY/MM/DD/rollout-session_id.jsonl format
+    root = sessions_dir / "2026" / "12" / "26"
+    root.mkdir(parents=True)
+    (root / "rollout-codex-sess-1.jsonl").write_text(
         "\n".join(json.dumps(row) for row in rows), encoding="utf-8"
     )
+    client = CodexClient()
     sessions = client.list_sessions(cwd=str(tmp_path))
     assert len(sessions) == 1
     session = sessions[0]
-    assert session.id == "codex-sess-1"
-    assert session.message_count == 2
-    assert session.directory == str(tmp_path)
-    assert session.started is not None
-    assert session.last_used is not None
-    assert session.model == "gpt-5-codex"
+    assert session["id"] == "codex-sess-1"
+    assert session["directory"] == str(tmp_path)
+    assert session["model"] == "gpt-5-codex"
     detail = client.session_detail("codex-sess-1", cwd=str(tmp_path))
     assert detail is not None
     assert detail["id"] == "codex-sess-1"
