@@ -14141,8 +14141,11 @@ function vcStartRename(item, v) {
 }
 
 // ═══════════════════════════ PODCAST STUDIO ═══════════════════════════
-// Two curated Kokoro voices take alternating tagged turns; a synthesized bed
-// is looped to length, ducked under the speech and faded at both ends.
+// Two curated voices take alternating tagged turns; a synthesized bed is
+// looped to length, ducked under the speech and faded at both ends.
+// Each host speaks with the selected engine: Breeze TTS 2 (a natural-language
+// description per host, or a saved voice reference) by default, Kokoro plus
+// an optional OpenVoice clone as the fast fallback.
 //
 // Module-global (like the Audio Studio block above) because switchTab() lives
 // inside the DOMContentLoaded closure and cannot see closure-scoped names.
@@ -14204,6 +14207,7 @@ async function refreshPodcastStatus() {
 
     fillPodcastSelect('podcast-pair', (status.host_pairs || []).map(p => ({ value: p.id, label: p.label })));
     fillPodcastSelect('podcast-bed', (status.bed_presets || []).map(b => ({ value: b.id, label: b.label })));
+    fillPodcastEngineSelect();
 
     // The roster (which slot, which curated voice, which gender) lives on
     // /api/podcast/voices, not on /status.
@@ -14215,6 +14219,7 @@ async function refreshPodcastStatus() {
 
     const audioOk = !!(status.audio && status.audio.online);
     const proxyOk = !!(status.proxy && status.proxy.online);
+    const breezeOk = !!(status.breeze && status.breeze.online);
     const duck = Number(podcastEl('podcast-duck').value);
     // Which model will write the script. The backend refuses a draft when
     // nothing is loaded rather than quietly picking one, so say it here first:
@@ -14227,8 +14232,9 @@ async function refreshPodcastStatus() {
             ? `Write the script with ${draftModel}`
             : 'No model is loaded. Load one from the sidebar first.';
     }
+    const engineNote = breezeOk ? 'Breeze TTS 2 ✓' : 'Kokoro fast mode';
     if (audioOk && proxyOk && draftModel) {
-        setPodcastChip(`audio ✓ · proxy ✓ · drafts with ${draftModel} · ${status.target_sample_rate} Hz · bed ducked ${duck} dB`, 'ok');
+        setPodcastChip(`audio ✓ · proxy ✓ · ${engineNote} · drafts with ${draftModel} · ${status.target_sample_rate} Hz · bed ducked ${duck} dB`, 'ok');
     } else if (audioOk && proxyOk) {
         setPodcastChip('no model loaded - load one from the sidebar to draft a script', 'warn');
     } else if (audioOk) {
@@ -14240,7 +14246,10 @@ async function refreshPodcastStatus() {
     const meta = podcastEl('podcast-hosts-meta');
     if (meta) {
         meta.textContent = audioOk
-            ? `The bed is synthesized at ${status.target_sample_rate} Hz to match Kokoro, so the mix never resamples.`
+            ? `The bed is synthesized at ${status.target_sample_rate} Hz to match the voices, so the mix never resamples.`
+              + (breezeOk
+                  ? ' Breeze TTS 2 is available for lifelike voices; Kokoro stays one click away as the fast path.'
+                  : ' Breeze TTS 2 is not available right now, so narration uses Kokoro.')
               + (status.max_tts_chars ? ` TTS cap ${status.max_tts_chars} chars per call, so long turns are split.` : '')
             : 'The audio-server is not reachable, so neither narration nor the bed can be rendered.';
     }
@@ -14262,6 +14271,38 @@ function fillPodcastSelect(id, options) {
     if (previous && options.some(o => o.value === previous)) sel.value = previous;
 }
 
+// The engine picker offers both voices at all times; Breeze is simply disabled
+// (and Kokoro becomes the default) when the stack cannot serve it, so the
+// panel never presents an engine that would fail on click.
+function fillPodcastEngineSelect() {
+    const sel = podcastEl('podcast-engine');
+    if (!sel) return;
+    const breezeOnline = !!(_podcastStatus && _podcastStatus.breeze && _podcastStatus.breeze.online);
+    const previous = sel.value;
+    sel.innerHTML = '';
+    const options = [
+        { value: 'breeze', label: breezeOnline ? 'Breeze TTS 2 (lifelike)' : 'Breeze TTS 2 (unavailable)', disabled: !breezeOnline },
+        { value: 'kokoro', label: 'Kokoro (fast fallback)', disabled: false },
+    ];
+    for (const opt of options) {
+        const el = document.createElement('option');
+        el.value = opt.value;
+        el.textContent = opt.label;
+        el.disabled = opt.disabled;
+        sel.appendChild(el);
+    }
+    if (previous && options.some(o => o.value === previous && !o.disabled)) sel.value = previous;
+    else sel.value = breezeOnline ? 'breeze' : 'kokoro';
+}
+
+// The engine actually in force: the picker's value, falling back to Kokoro
+// when the picker is absent or empty (an older cached panel, or a test DOM).
+function podcastEngine() {
+    const sel = podcastEl('podcast-engine');
+    const value = sel ? String(sel.value || '') : '';
+    return value === 'breeze' ? 'breeze' : 'kokoro';
+}
+
 function podcastRosterFor(pairId) {
     return ((_podcastVoices && _podcastVoices.roster) || []).filter(r => r.pair_id === pairId);
 }
@@ -14273,15 +14314,16 @@ function renderPodcastHosts() {
     const roster = podcastRosterFor(pairId);
     const kokoro = ((_podcastStatus && _podcastStatus.audio && _podcastStatus.audio.voices) || []);
     const saved = ((_podcastVoices && _podcastVoices.saved_profiles) || []);
+    const engine = podcastEngine();
     box.innerHTML = '';
     podcastEl('podcast-duck-val').textContent = `${Number(podcastEl('podcast-duck').value)} dB`;
 
     if (!roster.length) {
         const empty = document.createElement('div');
-        empty.style.cssText = 'font-size:0.75rem; color:#64748b;';
+        empty.style.cssText = 'font-size:0.78rem; color:#64748b;';
         empty.textContent = _podcastVoices
             ? 'No roster for this host pair.'
-            : 'Saved voices could not be loaded; the curated Kokoro voices will be used.';
+            : 'Saved voices could not be loaded; the curated voices will be used.';
         box.appendChild(empty);
     }
 
@@ -14291,62 +14333,120 @@ function renderPodcastHosts() {
             + ' border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:0.5rem;';
 
         const label = document.createElement('div');
+        label.className = 'podcast-host-label';
         label.style.cssText = 'font-size:0.78rem; color:#e2e8f0; min-width:84px;';
         label.textContent = `${host.name} (${host.role})`;
 
-        const voice = document.createElement('select');
-        voice.className = 'js-podcast-voice';
-        voice.style.cssText = 'background:#0f172a; border:1px solid rgba(255,255,255,0.12); border-radius:6px;'
-            + ' color:#e2e8f0; padding:0.3rem; font-size:0.78rem; flex:1; min-width:110px;';
-        voice.dataset.slot = host.slot;
-        const choices = [...new Set([host.voice, ...kokoro])].filter(Boolean);
-        for (const v of choices) {
-            const o = document.createElement('option');
-            o.value = v; o.textContent = v;
-            voice.appendChild(o);
-        }
-        voice.value = choices.includes(host.voice) ? host.voice : choices[0];
+        if (engine === 'breeze') {
+            // Breeze TTS 2: an editable voice description, and an optional
+            // saved voice reference the engine imitates instead.
+            const how = document.createElement('textarea');
+            how.className = 'js-podcast-how';
+            how.rows = 2;
+            how.placeholder = 'Describe this voice...';
+            how.style.cssText = 'background:#0f172a; border:1px solid rgba(255,255,255,0.12); border-radius:6px;'
+                + ' color:#e2e8f0; padding:0.3rem; font-size:0.78rem; flex:2; min-width:160px; resize:vertical;';
+            how.dataset.slot = host.slot;
+            how.value = host.how || '';
 
-        const clone = document.createElement('select');
-        clone.className = 'js-podcast-clone';
-        clone.style.cssText = 'background:#0f172a; border:1px solid rgba(255,255,255,0.12); border-radius:6px;'
-            + ' color:#e2e8f0; padding:0.3rem; font-size:0.75rem; flex:1; min-width:130px;';
-        clone.dataset.slot = host.slot;
-        const none = document.createElement('option');
-        none.value = ''; none.textContent = 'No clone (Kokoro)';
-        clone.appendChild(none);
-        for (const profile of saved) {
-            const o = document.createElement('option');
-            o.value = profile.id;
-            const src = podcastVoiceGender(host.voice);
-            const sameGender = !src || !profile.gender || profile.gender === src;
-            o.textContent = sameGender
-                ? profile.name
-                : `${profile.name} - cross-gender clone, timbre may be poor`;
-            o.dataset.warning = sameGender ? '' : '1';
-            clone.appendChild(o);
-        }
+            const ref = document.createElement('select');
+            ref.className = 'js-podcast-ref';
+            ref.style.cssText = 'background:#0f172a; border:1px solid rgba(255,255,255,0.12); border-radius:6px;'
+                + ' color:#e2e8f0; padding:0.3rem; font-size:0.78rem; flex:1; min-width:130px;';
+            ref.dataset.slot = host.slot;
+            const none = document.createElement('option');
+            none.value = ''; none.textContent = 'No reference (use description)';
+            ref.appendChild(none);
+            for (const profile of saved) {
+                // Only a saved voice that carries Breeze reference audio can
+                // be imitated; a profile without one would be silently
+                // dropped by the backend, so do not offer it.
+                if (!profile || !(profile.ref_b64 || profile.ref)) continue;
+                const o = document.createElement('option');
+                o.value = profile.id;
+                o.textContent = `Reference: ${profile.name}`;
+                ref.appendChild(o);
+            }
 
-        row.append(label, voice, clone);
+            row.append(label, how, ref);
+        } else {
+            // Kokoro fast mode: a Kokoro voice and an optional OpenVoice clone.
+            const voice = document.createElement('select');
+            voice.className = 'js-podcast-voice';
+            voice.style.cssText = 'background:#0f172a; border:1px solid rgba(255,255,255,0.12); border-radius:6px;'
+                + ' color:#e2e8f0; padding:0.3rem; font-size:0.78rem; flex:1; min-width:110px;';
+            voice.dataset.slot = host.slot;
+            const choices = [...new Set([host.voice, ...kokoro])].filter(Boolean);
+            for (const v of choices) {
+                const o = document.createElement('option');
+                o.value = v; o.textContent = v;
+                voice.appendChild(o);
+            }
+            voice.value = choices.includes(host.voice) ? host.voice : choices[0];
+
+            const clone = document.createElement('select');
+            clone.className = 'js-podcast-clone';
+            clone.style.cssText = 'background:#0f172a; border:1px solid rgba(255,255,255,0.12); border-radius:6px;'
+                + ' color:#e2e8f0; padding:0.3rem; font-size:0.78rem; flex:1; min-width:130px;';
+            clone.dataset.slot = host.slot;
+            const none = document.createElement('option');
+            none.value = ''; none.textContent = 'No clone (Kokoro)';
+            clone.appendChild(none);
+            for (const profile of saved) {
+                const o = document.createElement('option');
+                o.value = profile.id;
+                const src = podcastVoiceGender(host.voice);
+                const sameGender = !src || !profile.gender || profile.gender === src;
+                o.textContent = sameGender
+                    ? profile.name
+                    : `${profile.name} - cross-gender clone, timbre may be poor`;
+                o.dataset.warning = sameGender ? '' : '1';
+                clone.appendChild(o);
+            }
+
+            row.append(label, voice, clone);
+        }
         box.appendChild(row);
     }
 }
 
 function collectPodcastRequest() {
     const pairId = podcastEl('podcast-pair').value;
+    const engine = podcastEngine();
     const voiceProfiles = {};
+    const voiceOverrides = {};
+    const voiceHows = {};
+    const voiceRefs = {};
     for (const sel of document.querySelectorAll('#podcast-hosts select.js-podcast-clone')) {
         if (sel.value) voiceProfiles[`host_clone_${pairId}_${sel.dataset.slot}`] = sel.value;
+    }
+    // The Kokoro voice each host was set to. Sent even when empty so the
+    // backend always sees the panel's explicit choice rather than guessing.
+    for (const sel of document.querySelectorAll('#podcast-hosts select.js-podcast-voice')) {
+        if (sel.value) voiceOverrides[`host_voice_${pairId}_${sel.dataset.slot}`] = sel.value;
+    }
+    for (const ta of document.querySelectorAll('#podcast-hosts textarea.js-podcast-how')) {
+        const v = String(ta.value || '').trim();
+        if (v) voiceHows[`host_how_${pairId}_${ta.dataset.slot}`] = v;
+    }
+    for (const sel of document.querySelectorAll('#podcast-hosts select.js-podcast-ref')) {
+        if (sel.value) voiceRefs[`host_ref_${pairId}_${sel.dataset.slot}`] = { profile_id: sel.value };
     }
     const sting = podcastEl('podcast-sting').value.trim();
     const body = {
         script: podcastEl('podcast-script').value,
         pair_id: pairId,
+        tts_engine: engine,
         bed_preset: podcastEl('podcast-bed').value,
         duck_db: Number(podcastEl('podcast-duck').value),
         voice_profiles: voiceProfiles,
+        voice_overrides: voiceOverrides,
         return_data_uri: true,
     };
+    if (engine === 'breeze') {
+        body.voice_hows = voiceHows;
+        body.voice_refs = voiceRefs;
+    }
     if (sting) body.sting_prompt = sting;
     return body;
 }
@@ -14384,7 +14484,9 @@ async function renderPodcast() {
     if (!script) { setPodcastChip('the script is empty - draft or paste one first', 'warn'); return; }
     const btn = podcastEl('btn-podcast-render');
     btn.disabled = true;
-    btn.textContent = 'rendering… (one TTS call per turn)';
+    btn.textContent = podcastEngine() === 'breeze'
+        ? 'rendering… (Breeze TTS 2, one order)'
+        : 'rendering… (one TTS call per turn)';
     setPodcastChip('rendering narration…', 'warn');
     try {
         const res = await fetch('/api/podcast/render', {
@@ -14416,6 +14518,10 @@ function wirePodcastStudio() {
     _podcastWired = true;
     podcastEl('podcast-pair').addEventListener('change', renderPodcastHosts);
     podcastEl('podcast-duck').addEventListener('input', renderPodcastHosts);
+    // Switching the engine swaps the per-host controls (Kokoro voice + clone
+    // vs. Breeze description + reference), so re-render the host rows.
+    const engineSel = podcastEl('podcast-engine');
+    if (engineSel) engineSel.addEventListener('change', renderPodcastHosts);
     podcastEl('btn-podcast-draft').addEventListener('click', draftPodcast);
     podcastEl('btn-podcast-render').addEventListener('click', renderPodcast);
 }

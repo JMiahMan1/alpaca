@@ -725,6 +725,180 @@ def test_a_very_long_turn_is_split_into_several_tts_requests(client):
 
 
 # --------------------------------------------------------------------------
+# Breeze TTS 2 - the lifelike engine - and the Kokoro fast fallback
+# --------------------------------------------------------------------------
+
+
+def _breeze_talk_response(count: int) -> dict:
+    """A /v1/audio/talk body: one rendered line per spoken turn. The ``status``
+    key also makes the audio-server health probe pass, so a single mock can
+    serve both the availability check and the talk call."""
+    return {"status": "ok", "lines": [{"audio_b64": _wav_b64()} for _ in range(count)]}
+
+
+def test_status_reports_breeze_availability_alongside_kokoro(client):
+    http = _upstream({"status": "ok", "tts": {"voices": ["af_nicole"]}, "vram_free_mb": 100})
+    with _patched(http), patch("web.app._find_proxy_url", return_value=PROXY_URL):
+        body = client.get("/api/podcast/status").get_json()
+    assert body["breeze"]["online"] is True
+    assert body["breeze"]["engine"] == "breeze-tts-2"
+    assert body["breeze"]["via"] == f"{PROXY_URL}/v1/audio/talk"
+    assert body["breeze"]["max_lines"] == pm.BREEZE_MAX_LINES
+    assert body["breeze"]["max_chars"] == pm.BREEZE_MAX_CHARS
+    # Kokoro is still reported exactly as it always was.
+    assert body["audio"]["online"] is True
+    assert body["audio"]["voices"] == ["af_nicole"]
+
+
+def test_status_says_breeze_is_offline_without_a_proxy(client):
+    http = _upstream({"status": "ok", "tts": {"voices": []}})
+    with _patched(http), patch("web.app._find_proxy_url", return_value=None):
+        body = client.get("/api/podcast/status").get_json()
+    assert body["breeze"]["online"] is False
+    assert body["breeze"]["reason"], "an offline Breeze must say why"
+
+
+def test_voices_roster_carries_a_breeze_how_description_per_host(client):
+    http = _upstream({"voices": []})
+    with _patched(http):
+        body = client.get("/api/podcast/voices").get_json()
+    roster = body["roster"]
+    assert roster, "the roster should not be empty"
+    for row in roster:
+        assert row["how"].strip(), f"host {row['name']} has no Breeze how description"
+        assert row["voice"], f"host {row['name']} has no Kokoro fallback voice"
+
+
+def test_render_dispatches_to_breeze_with_how_descriptions(client):
+    http = _upstream(_breeze_talk_response(2))
+    with _patched(http), patch("web.app._find_proxy_url", return_value=PROXY_URL):
+        resp = client.post(
+            "/api/podcast/render",
+            json={"script": "[host_a] Hello there.\n[host_b] Hi to you too.\n", "tts_engine": "breeze"},
+        )
+    assert resp.status_code == 200
+    # One talk order to the proxy, not one request per turn.
+    assert http.post.call_count == 1
+    assert http.post.call_args.args[0] == f"{PROXY_URL}/v1/audio/talk"
+    order = http.post.call_args.kwargs["json"]
+    assert set(order["speakers"]) == {"Ada", "Rowan"}
+    for spk in order["speakers"].values():
+        assert spk["how"].strip()
+    assert len(order["lines"]) == 2
+    body = resp.get_json()
+    assert body["ok"] is True
+    assert body["turn_count"] == 2
+
+
+def test_render_breeze_uses_the_ui_edited_description_and_reference(client):
+    http = _upstream(_breeze_talk_response(2))
+    with _patched(http), patch("web.app._find_proxy_url", return_value=PROXY_URL):
+        resp = client.post(
+            "/api/podcast/render",
+            json={
+                "script": "[host_a] Hello.\n[host_b] Hi.\n",
+                "tts_engine": "breeze",
+                "voice_hows": {"host_how_duo_warm_a": "A brisk, cheerful woman"},
+                "voice_refs": {"host_ref_duo_warm_b": {"ref_b64": _wav_b64(), "ref_text": "the exact words"}},
+            },
+        )
+    assert resp.status_code == 200
+    order = http.post.call_args.kwargs["json"]
+    assert order["speakers"]["Ada"]["how"] == "A brisk, cheerful woman"
+    # Rowan has a saved reference, so he speaks with ref + ref_text, not how.
+    assert order["speakers"]["Rowan"]["ref_b64"]
+    assert order["speakers"]["Rowan"]["ref_text"] == "the exact words"
+    assert "how" not in order["speakers"]["Rowan"]
+
+
+def test_render_resolves_a_profile_id_ref_against_the_saved_profiles(client):
+    """The panel sends a saved voice profile's id; the render needs the
+    profile's reference audio, so the id is resolved through the audio
+    server's voice list."""
+    voices_payload = {"voices": [{"id": "p1", "ref_b64": "ZmFrZQ==", "ref_text": "the exact words"}]}
+    talk_payload = _breeze_talk_response(2)
+    http = Mock()
+    http.get = Mock(return_value=_resp_only(voices_payload))
+    http.post = Mock(return_value=_resp_only(talk_payload))
+    with _patched(http), patch("web.app._find_proxy_url", return_value=PROXY_URL):
+        resp = client.post(
+            "/api/podcast/render",
+            json={
+                "script": "[host_a] Hello.\n[host_b] Hi.\n",
+                "tts_engine": "breeze",
+                "voice_refs": {"host_ref_duo_warm_b": {"profile_id": "p1"}},
+            },
+        )
+    assert resp.status_code == 200
+    order = http.post.call_args.kwargs["json"]
+    spk = order["speakers"]["Rowan"]
+    assert spk["ref_b64"] == "ZmFrZQ==", "the profile id became the reference audio"
+    assert spk["ref_text"] == "the exact words"
+    assert "how" not in spk, "a reference replaces the description"
+
+
+def test_render_falls_back_to_kokoro_when_it_is_chosen(client):
+    http = _tts_http()
+    with _patched(http), patch("web.app._find_proxy_url", return_value=PROXY_URL):
+        resp = client.post(
+            "/api/podcast/render",
+            json={"script": "[host_a] Hello.\n[host_b] Hi.\n", "tts_engine": "kokoro"},
+        )
+    assert resp.status_code == 200
+    # The Kokoro path: one request per turn to the audio-server, not the proxy.
+    assert http.post.call_count == 2
+    assert all(c.args[0] == f"{AUDIO_SERVER_URL}/api/tts" for c in http.post.call_args_list)
+
+
+def test_render_breeze_needs_a_proxy_and_says_so(client):
+    http = _upstream(_breeze_talk_response(1))
+    with _patched(http), patch("web.app._find_proxy_url", return_value=None):
+        resp = client.post(
+            "/api/podcast/render",
+            json={"script": "[host_a] Hello.\n", "tts_engine": "breeze"},
+        )
+    assert resp.status_code == 502
+    assert "proxy" in resp.get_json()["error"].lower()
+
+
+def test_render_default_engine_is_breeze_when_the_stack_can_serve_it(client):
+    # No tts_engine in the body: the health probe passes (status == "ok") and
+    # a proxy is reachable, so Breeze is the default.
+    http = _upstream(_breeze_talk_response(1))
+    with _patched(http), patch("web.app._find_proxy_url", return_value=PROXY_URL):
+        resp = client.post("/api/podcast/render", json={"script": "[host_a] Hello.\n"})
+    assert resp.status_code == 200
+    assert http.post.call_args.args[0] == f"{PROXY_URL}/v1/audio/talk"
+
+
+def test_render_default_engine_is_kokoro_when_breeze_cannot_be_served(client):
+    # The audio-server answers, but not with a health body, so Breeze is
+    # unavailable and the render falls back to Kokoro without being asked.
+    http = _tts_http()
+    with _patched(http), patch("web.app._find_proxy_url", return_value=PROXY_URL):
+        resp = client.post("/api/podcast/render", json={"script": "[host_a] Hello.\n"})
+    assert resp.status_code == 200
+    assert http.post.call_args.args[0] == f"{AUDIO_SERVER_URL}/api/tts"
+
+
+def test_render_breeze_splits_long_turns_at_the_breeze_char_cap(client):
+    """Breeze caps a line at 900 characters, far tighter than Kokoro's 4000,
+    so a long turn becomes several lines in the one talk order."""
+    http = _upstream({"status": "ok", "lines": []})
+    long_turn = " ".join(f"Sentence number {i} of a long monologue." for i in range(120))
+    with _patched(http), patch("web.app._find_proxy_url", return_value=PROXY_URL):
+        # The response has fewer lines than the order will have, so this 502s;
+        # what matters is the order the route built before that happened.
+        client.post(
+            "/api/podcast/render",
+            json={"script": f"[host_a] {long_turn}", "tts_engine": "breeze"},
+        )
+    order = http.post.call_args.kwargs["json"]
+    assert len(order["lines"]) > 1
+    assert all(len(line["text"]) <= pm.BREEZE_MAX_CHARS for line in order["lines"])
+
+
+# --------------------------------------------------------------------------
 # which model writes the script
 # --------------------------------------------------------------------------
 #

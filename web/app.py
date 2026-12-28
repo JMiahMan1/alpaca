@@ -343,6 +343,32 @@ def _find_proxy_url() -> str | None:
     return None
 
 
+def _breeze_tts_available() -> bool:
+    """Can Podcast Studio render with Breeze TTS 2 right now?
+
+    Breeze (talk_voices.py) lives on the audio-server, but a conversation is
+    asked for through the proxy's ``/v1/audio/talk``, which clears both GPU
+    cards of language models first so the engine can load. So both have to be
+    up: the audio-server must answer its health endpoint with a real health
+    body (``status == "ok"``, not merely a 200 from some other route), and a
+    proxy must be reachable to front the talk call. Returns False on any
+    error, so a render falls back to Kokoro instead of failing.
+    """
+    import httpx
+
+    try:
+        with httpx.Client(timeout=2.0) as client:
+            resp = client.get(f"{AUDIO_SERVER_URL}/health")
+            if resp.status_code != 200:
+                return False
+            body = resp.json()
+        if not isinstance(body, dict) or body.get("status") != "ok":
+            return False
+    except Exception:
+        return False
+    return _find_proxy_url() is not None
+
+
 active_pulls: dict[str, dict[str, Any]] = {}
 active_pulls_lock = threading.Lock()
 
@@ -2559,6 +2585,40 @@ def audio_voice_item_api(pid):
 # holds a GPU.
 
 
+def _podcast_saved_refs_by_id() -> dict[str, dict[str, Any]]:
+    """Saved voice profiles that carry a Breeze TTS 2 reference, by profile id.
+
+    The panel offers a saved voice profile as a host's reference; the render
+    needs the reference audio itself (``ref_b64`` + ``ref_text``), so a
+    ``profile_id`` selection is resolved against the profiles the audio
+    server lists. A profile without a reference is absent from the map, so a
+    selection the audio server cannot honour is dropped rather than sent to
+    the engine as a bogus id.
+    """
+    import httpx
+
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.get(f"{AUDIO_SERVER_URL}/api/voices")
+            if resp.status_code != 200:
+                return out
+            body = resp.json()
+            profiles = body.get("voices") if isinstance(body, dict) else body
+            for prof in profiles or []:
+                if not isinstance(prof, dict):
+                    continue
+                ref_b64 = prof.get("ref_b64") or prof.get("ref")
+                if ref_b64:
+                    out[str(prof.get("id") or "")] = {
+                        "ref_b64": str(ref_b64),
+                        "ref_text": str(prof.get("ref_text") or prof.get("text") or ""),
+                    }
+    except Exception:
+        return out
+    return out
+
+
 @app.route("/api/podcast/status")
 def podcast_status():
     """What the Podcast Studio can currently do, without calling anything.
@@ -2566,6 +2626,12 @@ def podcast_status():
     Reports the audio-server and proxy state plus the bed presets and host
     pairs the mixer offers, so the panel can disable its buttons honestly
     instead of failing on click.
+
+    ``breeze`` reports Breeze TTS 2 availability: the engine itself lives on
+    the audio-server (``talk_voices.py``), but a conversation is asked for
+    through the proxy's ``/v1/audio/talk``, which clears both cards first.
+    Both have to be up for the lifelike path to work, so ``breeze.online`` is
+    the conjunction of the two.
     """
     import httpx
 
@@ -2581,8 +2647,17 @@ def podcast_status():
         "host_pairs": [dict(p) for p in mixer.HOST_PAIRS],
         "target_sample_rate": mixer.TARGET_SR,
         "max_tts_chars": 4000,
+        "breeze": {
+            "online": False,
+            "engine": "breeze-tts-2",
+            "via": None,
+            "max_lines": mixer.BREEZE_MAX_LINES,
+            "max_chars": mixer.BREEZE_MAX_CHARS,
+            "reason": "the audio-server and the proxy must both be reachable",
+        },
     }
 
+    body: dict[str, Any] = {}
     try:
         with httpx.Client(timeout=2.0) as client:
             resp = client.get(f"{AUDIO_SERVER_URL}/health")
@@ -2600,6 +2675,13 @@ def podcast_status():
     out["proxy"] = {"online": proxy is not None, "url": proxy}
     # Which model would write the script, so the panel can name it before the click.
     out["draft_model"] = _model_for_writing() if proxy else None
+    # Breeze needs a real health body (the same bar _breeze_tts_available()
+    # holds a render to), not just a 200 from whatever answers /health.
+    health_ok = isinstance(body, dict) and body.get("status") == "ok"
+    if out["audio"]["online"] and proxy and health_ok:
+        out["breeze"]["online"] = True
+        out["breeze"]["via"] = f"{proxy}/v1/audio/talk"
+        out["breeze"]["reason"] = None
     return jsonify(out)
 
 
@@ -2610,6 +2692,11 @@ def podcast_voices():
     A host only adopts a clone when its ``host_clone_<pair>_<slot>`` entry
     names one, so listing every profile here is informational; the pairing
     itself is decided at render time.
+
+    Each roster row carries both voices a host can speak with: the Kokoro
+    ``voice`` (the fast fallback) and the Breeze TTS 2 ``how`` description
+    (the lifelike default), plus any optional saved voice reference. The
+    saved profiles are also what the panel offers as a Breeze ``ref``.
     """
     import httpx
 
@@ -2628,14 +2715,7 @@ def podcast_voices():
 
     roster = []
     for pair in mixer.HOST_PAIRS:
-        for slot in ("a", "b"):
-            host = mixer.HostSpec(
-                name=pair[slot]["name"],
-                voice=pair[slot]["voice"],
-                key=slot,
-                role=pair[slot].get("role", "host"),
-                gender=pair[slot].get("gender", ""),
-            )
+        for slot, host in zip(("a", "b"), mixer.host_roster(pair["id"]), strict=True):
             roster.append(
                 {
                     "pair_id": pair["id"],
@@ -2794,6 +2874,15 @@ def podcast_render():
     the caller already has the audio. ``bed_preset`` selects a synthesized
     bed; ``sting_prompt`` asks MusicGen for a short theme instead, which is
     the one place a song generator is the right tool.
+
+    ``tts_engine`` picks the voice: ``"breeze"`` (Breeze TTS 2, the lifelike
+    default, via the proxy's ``/v1/audio/talk``) or ``"kokoro"`` (the fast
+    fallback). When omitted, Breeze is used if the stack can serve it and
+    Kokoro otherwise. Per-host edits ride along as ``voice_overrides``
+    (``host_voice_<pair>_<slot>`` -> Kokoro voice), ``voice_hows``
+    (``host_how_<pair>_<slot>`` -> Breeze description) and ``voice_refs``
+    (``host_ref_<pair>_<slot>`` -> ``{ref_b64, ref_text}``, or ``{"profile_id": ...}``
+    resolved against the saved voice profiles).
     """
     import base64 as _b64
 
@@ -2831,10 +2920,42 @@ def podcast_render():
             raise _BadNumber(key, raw) from None
 
     pair_id = str(data.get("pair_id") or "duo_warm")
-    voice_profiles = data.get("voice_profiles") or {}
-    if not isinstance(voice_profiles, dict):
-        voice_profiles = {}
-    hosts = mixer.host_roster(pair_id, voice_profiles)
+
+    def _obj(key: str) -> dict[str, Any]:
+        val = data.get(key)
+        return val if isinstance(val, dict) else {}
+
+    voice_profiles = _obj("voice_profiles")
+    voice_refs = _obj("voice_refs")
+    voice_overrides = _obj("voice_overrides")
+    voice_hows = _obj("voice_hows")
+    # The panel sends a saved voice profile's id in a ref selection; the
+    # roster wants the profile's reference audio, so resolve ids first.
+    wanted_refs = {
+        str(ref.get("profile_id") or "").strip()
+        for ref in voice_refs.values()
+        if isinstance(ref, dict)
+    }
+    if wanted_refs:
+        saved_refs = _podcast_saved_refs_by_id()
+        for key, ref in list(voice_refs.items()):
+            if isinstance(ref, dict):
+                pid = str(ref.get("profile_id") or "").strip()
+                if pid and pid in saved_refs:
+                    voice_refs[key] = saved_refs[pid]
+    hosts = mixer.host_roster(pair_id, voice_profiles, voice_refs)
+    # The panel's per-host edits win over the curated pair: a Kokoro voice the
+    # user picked, a Breeze ``how`` they reworded. Absent keys keep the curated
+    # value, so a half-filled form never silences a host.
+    mixer.apply_voice_overrides(hosts, pair_id, voice_overrides, voice_hows)
+
+    # --- TTS engine ------------------------------------------------------
+    # Breeze TTS 2 is the lifelike default; Kokoro + OpenVoice is the fast
+    # fallback the user can always pick. When the caller does not say, the
+    # engine is whichever the stack can actually serve right now.
+    engine = str(data.get("tts_engine") or "").strip().lower()
+    if engine not in ("breeze", "kokoro"):
+        engine = "breeze" if _breeze_tts_available() else "kokoro"
 
     # --- turn list -------------------------------------------------------
     pre_rendered = bool(segments_in)
@@ -2860,9 +2981,12 @@ def podcast_render():
         turns = mixer.spoken_turns(mixer.parse_script(script, hosts))
         if not turns:
             return jsonify({"error": "the script produced no spoken turns"}), 400
+        # Breeze TTS 2 caps a line at 900 characters (talk_voices.MAX_CHARS),
+        # far tighter than Kokoro's 4000, so a long turn becomes several lines.
+        chunk_cap = mixer.BREEZE_MAX_CHARS if engine == "breeze" else 3800
         segments = []
         for turn in turns:
-            for chunk in mixer.split_for_tts(turn.text):
+            for chunk in mixer.split_for_tts(turn.text, chunk_cap):
                 host = hosts[turn.host_index] if isinstance(turn.host_index, int) and turn.host_index < len(hosts) else hosts[0]
                 segments.append(
                     {
@@ -2881,6 +3005,20 @@ def podcast_render():
                 )
 
     if len(segments) > 200:
+        # talk_voices refuses an order over MAX_LINES outright, so the Breeze
+        # path says that ceiling instead of letting the engine reject it.
+        if engine == "breeze" and not pre_rendered:
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            f"{len(segments)} lines is more than Breeze TTS 2 will synthesize in one order "
+                            f"({mixer.BREEZE_MAX_LINES}); split the episode or render it in Kokoro fast mode"
+                        )
+                    }
+                ),
+                400,
+            )
         return jsonify({"error": f"{len(segments)} turns is more than this mixer will do in one request (200)"}), 400
 
     # Resolve every knob now, before a single TTS request goes out. Validating
@@ -2903,11 +3041,77 @@ def podcast_render():
     if pre_rendered:
         # The caller already has the audio; the only thing left to do is mix.
         synthesized = segments
+    elif engine == "breeze":
+        # One order for the whole episode: talk_voices lays the speakers out
+        # across both cards and writes a WAV per line, which is what makes the
+        # lifelike path worth its wait. The proxy fronts it so both GPUs are
+        # cleared of language models before the engine loads.
+        active = [(i, seg) for i, seg in enumerate(segments) if str(seg.get("text") or "").strip()]
+        order = mixer.breeze_talk_order(hosts, [seg for _, seg in active])
+        for name, spk in order["speakers"].items():
+            if not spk.get("how") and not spk.get("ref_b64"):
+                return (
+                    jsonify(
+                        {
+                            "error": (
+                                f"host {name} has no Breeze TTS 2 voice: give it a 'how' description "
+                                "or a saved voice reference, or render in Kokoro fast mode"
+                            )
+                        }
+                    ),
+                    400,
+                )
+        proxy = _find_proxy_url()
+        if proxy is None:
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            "Breeze TTS 2 needs the proxy (/v1/audio/talk) to free both GPUs first, "
+                            "but no proxy is reachable; use Kokoro fast mode"
+                        )
+                    }
+                ),
+                502,
+            )
+        try:
+            with httpx.Client(timeout=900.0) as client:
+                resp = client.post(f"{proxy}/v1/audio/talk", json=order)
+                if resp.status_code != 200:
+                    detail = ""
+                    try:
+                        detail = str(resp.json().get("error") or "")[:200]
+                    except Exception:
+                        detail = resp.text[:200]
+                    return jsonify({"error": f"Breeze TTS 2 rejected the order: {detail}"}), 502
+                body = resp.json()
+            lines = body.get("lines") if isinstance(body, dict) else None
+            lines = list(lines or [])
+            if len(lines) != len(active):
+                return (
+                    jsonify({"error": f"Breeze TTS 2 returned {len(lines)} lines for {len(active)} asked"}),
+                    502,
+                )
+            for pos, (_orig_i, seg) in enumerate(active):
+                audio_b64 = lines[pos].get("audio_b64") if isinstance(lines[pos], dict) else None
+                if not audio_b64:
+                    return jsonify({"error": f"Breeze TTS 2 line {pos + 1} produced no audio"}), 502
+                synthesized.append(
+                    {
+                        "wav": _b64.b64decode(audio_b64),
+                        "host_index": seg.get("host_index"),
+                        "text": seg.get("text", ""),
+                        "line_no": seg.get("line_no"),
+                        "speed": seg.get("speed"),
+                    }
+                )
+        except Exception as e:
+            return jsonify({"error": f"Breeze TTS 2 unreachable: {e}"}), 502
     else:
-        # Each turn is a separate request: the audio-server caps a request at
-        # 4000 characters of input text and synthesises sentence by sentence
-        # anyway, so one long request is not faster and is more likely to be
-        # refused.
+        # Kokoro fast mode: each turn is a separate request. The audio-server
+        # caps a request at 4000 characters of input text and synthesises
+        # sentence by sentence anyway, so one long request is not faster and
+        # is more likely to be refused.
         try:
             with httpx.Client(timeout=600.0) as client:
                 for seg in segments:

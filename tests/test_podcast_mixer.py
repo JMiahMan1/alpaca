@@ -884,6 +884,92 @@ def test_an_unknown_pair_id_falls_back_to_the_first_pair():
     assert pm.host_roster("no-such-pair")[0].voice == pm.HOST_PAIRS[0]["a"]["voice"]
 
 
+def test_every_curated_host_carries_a_breeze_how_description():
+    """Breeze TTS 2 speaks a host's ``how`` description; a curated host without
+    one could only be voiced by the Kokoro fallback, which defeats the point of
+    the lifelike engine."""
+    for pair in pm.HOST_PAIRS:
+        for slot in ("a", "b"):
+            how = pair[slot].get("how", "")
+            assert how.strip(), f"{pair['id']} {slot} has no Breeze how description"
+            # A description is a sentence about a voice, not a voice id.
+            assert "_" not in how, f"{pair['id']} {slot} how looks like a voice id, not a description"
+
+
+def test_host_roster_wires_the_how_description_and_optional_reference():
+    roster = pm.host_roster("duo_warm")
+    assert roster[0].how == pm.HOST_PAIRS[0]["a"]["how"]
+    assert roster[1].how == pm.HOST_PAIRS[0]["b"]["how"]
+    assert roster[0].breeze_ref is None
+
+    refs = {"host_ref_duo_warm_b": {"ref_b64": "ZmFrZQ==", "ref_text": "the exact words"}}
+    wired = pm.host_roster("duo_warm", {}, refs)
+    assert wired[0].breeze_ref is None, "a reference is only attached to the slot that asked"
+    assert wired[1].breeze_ref == "ZmFrZQ=="
+    assert wired[1].breeze_ref_text == "the exact words"
+
+
+def test_apply_voice_overrides_replaces_only_what_the_panel_edited():
+    hosts = pm.host_roster("duo_warm")
+    pm.apply_voice_overrides(
+        hosts,
+        "duo_warm",
+        {"host_voice_duo_warm_a": "af_heart"},
+        {"host_how_duo_warm_b": "A gravelled old sailor"},
+    )
+    assert hosts[0].voice == "af_heart", "the Kokoro voice override is applied"
+    assert hosts[0].how == pm.HOST_PAIRS[0]["a"]["how"], "an untouched how keeps its curated value"
+    assert hosts[1].how == "A gravelled old sailor", "the Breeze how override is applied"
+    assert hosts[1].voice == pm.HOST_PAIRS[0]["b"]["voice"], "an untouched voice keeps its curated value"
+
+
+def test_apply_voice_overrides_ignores_blank_and_malformed_entries():
+    hosts = pm.host_roster("duo_warm")
+    before = [h.voice for h in hosts], [h.how for h in hosts]
+    pm.apply_voice_overrides(
+        hosts,
+        "duo_warm",
+        {"host_voice_duo_warm_a": "   ", "host_voice_duo_warm_b": 42},
+        {"host_how_duo_warm_a": ""},
+    )
+    assert [h.voice for h in hosts] == before[0], "a blank or non-string override must not wipe a voice"
+    assert [h.how for h in hosts] == before[1]
+
+
+def test_breeze_talk_order_groups_lines_by_host_with_how_or_ref():
+    hosts = pm.host_roster("duo_warm")
+    segments = [
+        {"text": "Hello.", "host_index": 0},
+        {"text": "Hi there.", "host_index": 1},
+        {"text": "How are you?", "host_index": 0},
+    ]
+    order = pm.breeze_talk_order(hosts, segments)
+    assert set(order["speakers"]) == {"Ada", "Rowan"}
+    assert order["speakers"]["Ada"]["how"] == hosts[0].how
+    assert order["speakers"]["Rowan"]["how"] == hosts[1].how
+    assert [line["speaker"] for line in order["lines"]] == ["Ada", "Rowan", "Ada"]
+    assert [line["text"] for line in order["lines"]] == ["Hello.", "Hi there.", "How are you?"]
+
+
+def test_breeze_talk_order_prefers_a_saved_reference_over_the_description():
+    hosts = pm.host_roster("duo_warm")
+    hosts[0].breeze_ref = "ZmFrZQ=="
+    hosts[0].breeze_ref_text = "the exact words"
+    order = pm.breeze_talk_order(hosts, [{"text": "Hello.", "host_index": 0}])
+    spk = order["speakers"]["Ada"]
+    assert spk["ref_b64"] == "ZmFrZQ=="
+    assert spk["ref_text"] == "the exact words"
+    assert "how" not in spk, "a reference replaces the description, it does not ride along"
+
+
+def test_breeze_talk_order_skips_blank_lines():
+    hosts = pm.host_roster("duo_warm")
+    segments = [{"text": "Hello.", "host_index": 0}, {"text": "   ", "host_index": 1}]
+    order = pm.breeze_talk_order(hosts, segments)
+    assert len(order["lines"]) == 1
+    assert set(order["speakers"]) == {"Ada"}, "a host with no spoken line is not a speaker"
+
+
 def test_curate_voice_pair_finds_the_pair_that_owns_a_voice():
     assert pm.curate_voice_pair(["am_puck"]) == "duo_witty"
     assert pm.curate_voice_pair(["af_sky"]) == "duo_bright"

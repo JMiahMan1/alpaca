@@ -2727,7 +2727,7 @@
                                     <span>🎙️ Podcast Studio</span>
                                     <span style="font-size:0.7rem; padding:0.15rem 0.5rem; border-radius:12px; background:rgba(244, 114, 182, 0.2); color:#f472b6; border:1px solid rgba(244, 114, 182, 0.3);">2 hosts + mixed bed</span>
                                 </h3>
-                                <p style="font-size: 0.78rem; color: #94a3b8; margin:0;">Two curated Kokoro voices take alternating tagged turns; a synthesized bed is looped to length, ducked under the speech and faded at both ends. All local.</p>
+                                <p style="font-size: 0.78rem; color: #94a3b8; margin:0;">Two curated voices take alternating tagged turns - Breeze TTS 2 for lifelike speech, Kokoro for the fast path; a synthesized bed is looped to length, ducked under the speech and faded at both ends. All local.</p>
                             </div>
                             <div id="podcast-status-chip" style="font-size:0.72rem; padding:0.35rem 0.7rem; border-radius:10px; background:#090d16; border:1px solid rgba(255,255,255,0.08); color:#94a3b8;">
                                 checking podcast services…
@@ -2738,10 +2738,14 @@
                     <div class="podcast-studio-grid">
                         <!-- Hosts pane -->
                         <div class="card" style="border-left:4px solid #a78bfa;">
-                            <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">🎭 Hosts &amp; Bed <span style="font-weight:400; font-size:0.7rem; color:#94a3b8;">Kokoro pairs · 24 kHz</span></h3>
+                            <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">🎭 Hosts &amp; Bed <span style="font-weight:400; font-size:0.7rem; color:#94a3b8;">voice pairs · 24 kHz</span></h3>
                             <div style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
-                                <label style="font-size:0.75rem; color:#94a3b8;">Host pair</label>
+                                <label style="font-size:0.78rem; color:#94a3b8;">Host pair</label>
                                 <select id="podcast-pair" style="flex:1; min-width:150px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;"></select>
+                            </div>
+                            <div style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center; margin-top:0.45rem;">
+                                <label style="font-size:0.78rem; color:#94a3b8;" title="Breeze TTS 2 is the lifelike voice. Kokoro is the fast fallback when Breeze is unavailable or you want a quick draft.">TTS engine</label>
+                                <select id="podcast-engine" style="flex:1; min-width:150px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;"></select>
                             </div>
                             <div id="podcast-hosts" style="margin-top:0.6rem; display:flex; flex-direction:column; gap:0.45rem;"></div>
                             <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.65rem; align-items:center;">
