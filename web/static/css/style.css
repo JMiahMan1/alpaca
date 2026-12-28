@@ -4564,6 +4564,11 @@ a.badge {
     #view-audio input[type="range"],
     #view-podcast input[type="range"] {
         width: 100% !important;
+    }
+    #view-audio input[type="range"] {
+        min-height: 28px;
+    }
+    #view-podcast input[type="range"] {
         min-height: 44px;
     }
     #podcast-sting,
