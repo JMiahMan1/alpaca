@@ -125,21 +125,43 @@ def test_subscription_rule_honours_the_env_setting(monkeypatch):
 
 def test_sign_in_is_unknown_without_a_config_marker(tmp_path, monkeypatch):
     # The binary being installed says nothing about sign-in; only a config
-    # marker does. (Old code answered "yes" for opencode/pi from the binary.)
+    # marker does. Harnesses without a job client, or without a marker check,
+    # answer "unknown"; claude_code/codex have job clients so they answer "no"
+    # when their auth file is absent.
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/local/bin/" + str(name))
+    expected = {
+        "opencode": "unknown",
+        "pi": "unknown",
+        "claude_code": "no",
+        "codex": "no",
+        "cline": "unknown",
+        "antigravity": "unknown",
+    }
     for name in HARNESS_NAMES:
-        assert HARNESS_REGISTRY[name].is_signed_in() == "unknown", name
+        assert HARNESS_REGISTRY[name].is_signed_in() == expected[name], name
 
 
 def test_sign_in_is_yes_only_with_a_config_marker(tmp_path, monkeypatch):
-    # is_signed_in returns unknown for harnesses without a job client,
-    # regardless of config marker presence. Only opencode/pi can return yes.
+    # claude_code/codex have job clients: they answer "no" when their auth
+    # file is absent and "yes" only when the marker file is present.
     home = tmp_path / "home"
-    (home / ".claude").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
-    assert HARNESS_REGISTRY["claude_code"].is_signed_in() == "unknown"
-    assert HARNESS_REGISTRY["codex"].is_signed_in() == "unknown"
+    # No markers in this empty HOME: not signed in.
+    assert HARNESS_REGISTRY["claude_code"].is_signed_in() == "no"
+    assert HARNESS_REGISTRY["codex"].is_signed_in() == "no"
+    # Markers present: signed in.
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / ".credentials.json").write_text("{}", encoding="utf-8")
+    (home / ".codex").mkdir(parents=True)
+    (home / ".codex" / "auth.json").write_text("{}", encoding="utf-8")
+    assert HARNESS_REGISTRY["claude_code"].is_signed_in() == "yes"
+    assert HARNESS_REGISTRY["codex"].is_signed_in() == "yes"
+    # Markers removed: signed out again (proves marker is required, not stale state).
+    (home / ".claude" / ".credentials.json").unlink()
+    (home / ".codex" / "auth.json").unlink()
+    assert HARNESS_REGISTRY["claude_code"].is_signed_in() == "no"
+    assert HARNESS_REGISTRY["codex"].is_signed_in() == "no"
 
 
 def test_registry_reports_truthful_state_with_an_allowed_flag(api, monkeypatch):
@@ -510,9 +532,8 @@ def test_post_jobs_rejects_a_subscription_harness_by_default(api, tmp_path, work
 
 
 def test_post_jobs_allows_a_subscription_harness_when_named(api, tmp_path, worktree, monkeypatch):
-    # Subscription flag is overridden by can_run_job gate: harnesses without
-    # a job client are always rejected at submission, regardless of
-    # CURATOR_SUBSCRIPTION_HARNESSES.
+    # claude_code now has a job client, so naming it in
+    # CURATOR_SUBSCRIPTION_HARNESSES lets a job run on it.
     monkeypatch.delenv("CURATOR_TOKEN", raising=False)
     monkeypatch.setenv("CURATOR_SUBSCRIPTION_HARNESSES", "claude_code")
     client = job_client(api, tmp_path, lambda *_a: None)
@@ -520,17 +541,15 @@ def test_post_jobs_allows_a_subscription_harness_when_named(api, tmp_path, workt
         "/api/jobs",
         json={"title": "Paid job", "worktree": str(worktree), "brief": "x", "harness": "claude_code"},
     )
-    assert resp.status_code == 422
-    detail = resp.json()["detail"]
-    assert "cannot run jobs" in detail
-    assert "opencode" in detail and "pi" in detail
+    assert resp.status_code == 202
 
 
 def test_post_jobs_rejects_non_job_harnesses_even_when_subscription_named(api, tmp_path, worktree, monkeypatch):
+    # antigravity still has no job client, so it is rejected even when named.
     monkeypatch.delenv("CURATOR_TOKEN", raising=False)
     monkeypatch.setenv("CURATOR_SUBSCRIPTION_HARNESSES", "claude_code,codex,antigravity")
     client = job_client(api, tmp_path, lambda *_a: None)
-    for harness in ("antigravity", "codex"):
+    for harness in ("antigravity",):
         resp = client.post(
             "/api/jobs",
             json={"title": "Bad job", "worktree": str(worktree), "brief": "x", "harness": harness},

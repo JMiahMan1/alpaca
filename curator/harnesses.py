@@ -64,6 +64,18 @@ class HarnessInfo:
             if auth_file.exists():
                 return "yes"
             return "unknown"
+        # Claude Code stores its OAuth credentials when signed in
+        if self.id == "claude_code":
+            auth_file = Path.home() / ".claude" / ".credentials.json"
+            if auth_file.exists():
+                return "yes"
+            return "no"
+        # Codex stores its credentials when signed in
+        if self.id == "codex":
+            auth_file = Path.home() / ".codex" / "auth.json"
+            if auth_file.exists():
+                return "yes"
+            return "no"
         return "unknown"
 
     def as_dict(self) -> dict[str, Any]:
@@ -113,9 +125,9 @@ HARNESS_REGISTRY: dict[str, HarnessInfo] = {
         id="claude_code",
         display_name="Claude Code",
         cli_name="claude",
-        can_run_job=False,  # No job client yet
-        can_continue_session=False,  # No job client yet
-        can_compact=False,  # No job client yet
+        can_run_job=True,
+        can_continue_session=True,
+        can_compact=False,
         can_read_history=True,
         can_take_message_while_running=False,
         can_choose_model=True,
@@ -125,8 +137,8 @@ HARNESS_REGISTRY: dict[str, HarnessInfo] = {
         id="codex",
         display_name="Codex CLI",
         cli_name="codex",
-        can_run_job=False,  # No job client yet
-        can_continue_session=False,  # No job client yet
+        can_run_job=True,
+        can_continue_session=True,
         can_compact=False,
         can_read_history=True,
         can_take_message_while_running=False,

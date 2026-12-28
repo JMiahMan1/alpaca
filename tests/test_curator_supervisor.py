@@ -1005,6 +1005,83 @@ def test_a_throttled_route_hands_its_session_to_the_next_group(store, worktree, 
     assert THROTTLE_COOLDOWN_S > 0
 
 
+@pytest.mark.parametrize("why", ["not installed", "not signed in"])
+def test_an_unavailable_harness_hands_the_job_to_another_harness(store, worktree, harness, tmp_path,
+                                                                monkeypatch, why):
+    """A launcher that refuses (CLI missing or signed out) must not crash the job."""
+    from tests.curator_fakes import route_row
+
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    calls: list[Any] = []
+    behaviors: list[Any] = []
+    refused_lease: list[Any] = []
+
+    def held_slots() -> list[Any]:
+        return store.fetchall(
+            "SELECT resource_id, owner_id, fencing_token FROM leases"
+            " WHERE resource_id LIKE ?",
+            ("slot:account:opencode:%",),
+        )
+
+    def launcher(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
+        index = len(calls)
+        calls.append({"entry": entry, "prompt": prompt, "resume": resume, "state": state})
+        if index == 0:
+            assert entry.lease is not None
+            refused_lease.append(entry.lease)
+            raise RuntimeError(why)
+        # The refused attempt's slot must be free by the time the next harness
+        # launches: this group's capacity is one, so a leaked lease would have
+        # stopped the second route from being acquired at all and we would not
+        # be here. Exactly one row (this attempt's) is the observable proof.
+        rows = held_slots()
+        assert len(rows) == 1, f"refused route still holds a lease: {rows}"
+        assert entry.lease is not None and rows[0]["resource_id"] == entry.lease.resource_id
+        # The refused route's lease row is absent from held_slots(): the held
+        # slot belongs to this fallback attempt, not the refused one (same
+        # resource_id may be reused at capacity 1, so check the lease identity).
+        assert refused_lease
+        refused = refused_lease[0]
+        refused_row_present = any(
+            row["resource_id"] == refused.resource_id and row["fencing_token"] == refused.fencing_token
+            for row in rows
+        )
+        assert not refused_row_present, f"refused route lease still held: {rows}"
+        assert rows[0]["fencing_token"] != refused.fencing_token
+        return behaviors[0](entry, prompt, resume, state)
+
+    # Capacity one on the shared opencode account group: the refused route and
+    # the fallback route compete for the same slot, so a stranded lease from the
+    # refusal shows up as a skipped route rather than a hand-off.
+    leases = LeaseManager(store, clock=clock)
+    leases.set_capacity("account:opencode", 1)
+    supervisor = make_supervisor(store, harness, launcher, clock, leases=leases)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    behaviors.append(finishing_worker(worktree, job_dir(tmp_path, job_id)))
+
+    first = route_row("opencode/deepseek-v4.1-flash-free")
+    second = route_row("opencode/mimo-v2.6-flash-free")
+    plan = SimpleNamespace(ranked=[SimpleNamespace(route=r) for r in (first, second)])
+
+    result = supervisor.run(job_id, plan)
+
+    # The job survived the refusal and finished on the next harness.
+    assert result["status"] == "awaiting_review"
+    assert [c["entry"].native_id for c in calls] == [first["native_id"], second["native_id"]]
+    unavailable = next(e for e in store.events(job_id) if e["type"] == "HARNESS_UNAVAILABLE")
+    assert unavailable["payload"]["why"] == why
+    assert unavailable["payload"]["native_id"] == first["native_id"]
+    # No row is left behind for the refused route and the slot is acquirable
+    # by a different owner, so the lease was actually handed back.
+    assert held_slots() == [], f"a lease row survived the job: {held_slots()}"
+    other = leases.acquire("account:opencode", "job_other_owner")
+    assert other is not None, "another owner could not acquire the refused route's slot group"
+    leases.release(other)
+    # The job did not end as an error because one harness was unavailable.
+    assert result["status"] != "failed"
+
+
 def test_a_used_up_model_does_not_speak_for_its_neighbours(store, worktree, harness, tmp_path, monkeypatch):
     from tests.curator_fakes import route_row
 

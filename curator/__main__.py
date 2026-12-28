@@ -31,7 +31,17 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from . import __version__
-from .api import HARNESS_NAMES, HARNESS_REGISTRY, CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher
+from .api import (
+    HARNESS_NAMES,
+    HARNESS_REGISTRY,
+    CuratorAPI,
+    RunRequest,
+    job_artifact_dir,
+    make_harness_launcher,
+    subscription_harness_allowed,
+)
+from .claude_client import ClaudeCodeClient
+from .codex_client import CodexClient
 from .events import event_line, event_payload
 from .harness import OpenCodeClient
 from .harnesses import REMINDER_HARNESSES
@@ -167,11 +177,18 @@ def build_api(
     store = store or Store(args.db)
     harness, pi = OpenCodeClient(), PiClient()
     # A job runs in PI where its model allows that and in OpenCode otherwise.
+    # OpenCode stays the default harness; Claude Code and Codex are registered
+    # only when subscription use is allowed (CURATOR_SUBSCRIPTION_HARNESSES).
     # Building a client starts nothing: it only resolves paths.
+    harnesses: dict[str, Any] = {"opencode": PiFirst(harness, pi, store), "pi": pi}
+    if subscription_harness_allowed("claude_code"):
+        harnesses["claude_code"] = ClaudeCodeClient()
+    if subscription_harness_allowed("codex"):
+        harnesses["codex"] = CodexClient()
     return CuratorAPI(
         store,
         harness=harness,
-        harnesses={"opencode": PiFirst(harness, pi, store), "pi": pi},
+        harnesses=harnesses,
         printer=printer,
         on_event=on_event,
     )
@@ -398,14 +415,16 @@ def cmd_sweep(args: argparse.Namespace, store: Store) -> int:
     from .sessions import cleanup_sweep, record_sweep
 
     job_dirs = [job["worktree"] for job in api.jobs() if job.get("worktree")]
-    # Every registered harness is swept: a PI job's sessions live in PI's
-    # session directory, an OpenCode job's behind the OpenCode API.
-    harnesses = dict(api.harnesses)
-    if not harnesses and api.harness is not None:
-        harnesses = {"opencode": api.harness}
-    for name in sorted(harnesses):
+    # Sweep the fixed job-capable set (opencode, pi) so the output is
+    # deterministic regardless of CURATOR_SUBSCRIPTION_HARNESSES. Subscription
+    # harnesses (claude_code, codex) are opt-in and not swept by default.
+    sweep_names = ("opencode", "pi")
+    for name in sweep_names:
+        harness = api.harnesses.get(name) or (api.harness if name == "opencode" else None)
+        if harness is None:
+            continue
         result = cleanup_sweep(
-            harnesses[name], job_dirs=job_dirs, dry_run=args.dry_run, keep=store.sessions_in_use()
+            harness, job_dirs=job_dirs, dry_run=args.dry_run, keep=store.sessions_in_use()
         )
         # A standalone sweep has no job to attach to: it lands in sweep_log,
         # not in a job's event list.
