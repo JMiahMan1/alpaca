@@ -665,6 +665,84 @@ def test_video_generate_api_reports_errors(web, monkeypatch):
     assert "error" in resp.get_json()
 
 
+def test_video_generate_api_forwards_json_not_multipart(web, monkeypatch):
+    """Review point 7: the bridge sends one JSON body, never multipart files.
+
+    The old multipart forward (data=form_data, files=files with 3-tuple
+    values) made the proxy answer HTTP 400. The JSON body must carry the
+    base64/data-URL strings for init_image, end_image, ref_audios and keep
+    the numeric frames/fps/temporal_tiling knobs numeric.
+    """
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append((url, kwargs))
+        return _FakeResp(200, {"id": "vid-2", "data": []})
+
+    monkeypatch.setattr("requests.post", fake_post)
+    with web.test_client() as c:
+        resp = c.post(
+            "/api/video/generate",
+            json={
+                "model": "wan2.2-flf2v",
+                "prompt": "motion",
+                "init_image": "data:image/png;base64,AAAA",
+                "end_image": "data:image/png;base64,BBBB",
+                "ref_audios": ["data:audio/wav;base64,CCCC"],
+                "frames": 24,
+                "fps": 12,
+                "temporal_tiling": 1,
+            },
+        )
+    assert resp.status_code == 200
+    url, kwargs = calls[0]
+    assert url.endswith("/v1/videos/generations")
+    # One JSON body; no multipart form/files kwargs at all.
+    assert "json" in kwargs
+    assert "files" not in kwargs
+    assert "data" not in kwargs
+    body = kwargs["json"]
+    assert body["init_image"] == "data:image/png;base64,AAAA"
+    assert body["end_image"] == "data:image/png;base64,BBBB"
+    assert body["ref_audios"] == ["data:audio/wav;base64,CCCC"]
+    # Numeric knobs stay numeric.
+    assert body["frames"] == 24
+    assert body["fps"] == 12
+    assert body["temporal_tiling"] == 1
+
+
+def test_video_routes_require_alpaca_proxy_url_env(web, monkeypatch):
+    """Review point 9: the env var is the only proxy source; no silent fallback.
+
+    Unset or blank ALPACA_PROXY_URL must fail with a clear 500 naming the
+    variable, and no network call may happen instead of a hardcoded default.
+    """
+    import re as _re
+
+    source = (REPO_ROOT / "web" / "app.py").read_text(encoding="utf-8")
+    # No os.getenv("ALPACA_PROXY_URL", <default>) anywhere in the app.
+    assert not _re.search(r'os\.getenv\(\s*"ALPACA_PROXY_URL"\s*,', source)
+
+    def no_network(*args, **kwargs):
+        raise AssertionError("network call must not happen without ALPACA_PROXY_URL")
+
+    monkeypatch.setattr("requests.get", no_network)
+    monkeypatch.setattr("requests.post", no_network)
+    with web.test_client() as c:
+        for path in ("/api/video/models", "/api/video/capabilities"):
+            monkeypatch.delenv("ALPACA_PROXY_URL", raising=False)
+            resp = c.get(path)
+            assert resp.status_code == 500
+            assert "ALPACA_PROXY_URL" in resp.get_json()["error"]
+        monkeypatch.setenv("ALPACA_PROXY_URL", "   ")
+        resp = c.get("/api/video/models")
+        assert resp.status_code == 500
+        assert "ALPACA_PROXY_URL" in resp.get_json()["error"]
+        resp = c.post("/api/video/generate", json={"prompt": "x"})
+        assert resp.status_code == 500
+        assert "ALPACA_PROXY_URL" in resp.get_json()["error"]
+
+
 def test_video_clips_list_serve_and_delete(web, tmp_path, monkeypatch):
     """The saved-clips gallery backend: list, serve, and delete real files."""
     import web.app as web_app
