@@ -440,6 +440,35 @@ def test_claude_session_summary_reads_real_format(monkeypatch, tmp_path):
         assert "noise" not in p.get("text", "")
 
 
+def test_claude_session_ignores_sidechain_rows(monkeypatch, tmp_path):
+    """Sidechain rows must not leak into session messages or model metadata."""
+    sessions_dir = tmp_path / "claude-projects"
+    sessions_dir.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_SESSIONS_DIR", str(sessions_dir))
+    rows = [
+        {"type": "user", "sessionId": "claude-side-1", "timestamp": "2026-12-01T10:00:00Z", "cwd": str(tmp_path), "isSidechain": False,
+         "message": {"role": "user", "content": "real question"}},
+        {"type": "assistant", "sessionId": "claude-side-1", "timestamp": "2026-12-01T10:05:00Z", "cwd": str(tmp_path), "isSidechain": True,
+         "message": {"role": "assistant", "model": "sidechain-model", "content": [{"type": "text", "text": "sidechain noise"}]}},
+        {"type": "assistant", "sessionId": "claude-side-1", "timestamp": "2026-12-01T10:06:00Z", "cwd": str(tmp_path), "isSidechain": False,
+         "message": {"role": "assistant", "model": "claude-sonnet-4", "content": [{"type": "text", "text": "real answer"}]}},
+    ]
+    project_folder = str(tmp_path).replace("/", "-")
+    session_file = sessions_dir / project_folder / "claude-side-1.jsonl"
+    session_file.parent.mkdir(parents=True, exist_ok=True)
+    session_file.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+    client = ClaudeCodeClient()
+    detail = client.session_detail("claude-side-1", cwd=str(tmp_path))
+    assert detail is not None
+    messages = detail.get("messages", [])
+    assert any("real question" in p.get("text", "") for p in messages)
+    assert any("real answer" in p.get("text", "") for p in messages)
+    assert not any("sidechain noise" in p.get("text", "") for p in messages)
+    # model should come from non-sidechain row
+    sessions = client.list_sessions(cwd=str(tmp_path))
+    assert sessions[0]["model"] == "claude-sonnet-4"
+
+
 def test_delete_session_removes_file(monkeypatch, tmp_path):
     _setup_fake(monkeypatch, tmp_path, "good")
     client = ClaudeCodeClient()

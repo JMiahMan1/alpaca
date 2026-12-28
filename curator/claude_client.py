@@ -172,6 +172,8 @@ def _session_header(items: list[dict[str, Any]]) -> dict[str, Any]:
             }
         if item.get("type") not in ("user", "assistant"):
             continue
+        if item.get("isSidechain"):
+            continue
         if not draft["id"]:
             for key in ("sessionId", "session_id", "id", "conversationId", "conversation_id"):
                 val = item.get(key)
