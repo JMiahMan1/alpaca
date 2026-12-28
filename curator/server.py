@@ -1823,7 +1823,17 @@ def create_app(
         )
         verdict = {"verdict": "needs_fixes", "summary": f"Approved, but it did not land: {why}", "issues": issues}
         path = write_fixup_brief(job, "landing", verdict, briefs / f"landing_{job_id}_{int(time.time())}.md")
-        queue_fixup(job, str(path), 1, requested_by="landing")
+        landing_priority = min(urgency(job.get("priority")), 1)
+        curator.store.execute(
+            "UPDATE jobs SET priority=? WHERE id=?",
+            (landing_priority, job_id),
+        )
+        curator.store.append_event(
+            job_id,
+            "LANDING_FIXUP_QUEUED",
+            {"why": why, "points": points, "brief": str(path), "priority": landing_priority},
+        )
+        queue_fixup({**job, "priority": landing_priority}, str(path), 1, requested_by="landing")
 
     def landing_needs_person(job_id: str, reason: str) -> None:
         curator.store.execute("UPDATE jobs SET state='needs_human', updated_at=? WHERE id=?", (utc_now_iso(), job_id))

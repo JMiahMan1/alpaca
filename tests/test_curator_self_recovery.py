@@ -264,3 +264,16 @@ def test_nothing_is_left_alone_for_more_than_a_quarter_of_an_hour(world):
         event("AI_REVIEW_EXHAUSTED", NOW)
         assert sr.needs_review(store, row, NOW + 900)
     assert not sr.needs_review(store, row, NOW + 600)
+
+
+def test_landing_fixup_queued_advances_restart_sequence(world):
+    """A job sent back from landing starts its watchdog budget anew."""
+    store, job, event, *_ = world
+    row = job(state="queued")
+    event("JOB_STARTED", NOW - 10000)
+    event("ATTEMPT_STARTED", NOW - 9900)
+    before = sr.restart_sequence(store, row["id"])
+    assert before == 0
+    event("LANDING_FIXUP_QUEUED", NOW - 60, why="the checks failed twice")
+    after = sr.restart_sequence(store, row["id"])
+    assert after > before
