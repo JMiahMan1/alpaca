@@ -839,6 +839,9 @@ def _check_base_voice(voice: str) -> str:
 
 def create_profile(name: str, recordings: list[tuple[str, bytes]]) -> dict:
     """Build a profile from [(prompt_id, raw_audio_bytes), ...]. Raises ValueError on unusable input."""
+    import base64
+    import io
+
     import numpy as np
     import soundfile as sf
     import torch
@@ -888,6 +891,15 @@ def create_profile(name: str, recordings: list[tuple[str, bytes]]) -> dict:
 
     slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40] or "voice"
     pid = f"{slug}-{secrets.token_hex(3)}"
+    # A profile's first enrolled take doubles as a Breeze TTS 2 voice reference:
+    # the reference audio plus the exact words spoken (from its prompt). A
+    # profile without one simply won't appear in the saved-ref roster, which is
+    # fine - the curated how description still works.
+    prompt_text = {p["id"]: p["text"] for p in PROMPTS}
+    ref_buf = io.BytesIO()
+    sf.write(ref_buf, takes[0], SR, subtype="PCM_16")
+    ref_b64 = base64.b64encode(ref_buf.getvalue()).decode("ascii")
+    ref_text = prompt_text.get(reports[0].get("prompt_id", ""), "")
     meta = {
         "id": pid,
         "name": name,
@@ -899,6 +911,8 @@ def create_profile(name: str, recordings: list[tuple[str, bytes]]) -> dict:
         "intraspeaker_spread": round(float(spread), 4),
         "take_count": len(takes),
         "median_f0_hz": round(person_f0, 1) if person_f0 else None,
+        "ref_b64": ref_b64,
+        "ref_text": ref_text,
     }
     # meta.json is written last and is the only thing that makes a profile
     # visible, so a failure part-way leaves a directory that list_profiles and
