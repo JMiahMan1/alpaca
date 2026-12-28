@@ -53,7 +53,7 @@ def start_drain(
 
     running_jobs: list[str] = []
     for job in store.fetchall(
-        "SELECT id, worktree, branch, state FROM jobs WHERE state IN ('running', 'cancelling', 'paused_checking', 'starting')"
+        "SELECT id, worktree, branch, state FROM jobs WHERE state IN ('running', 'paused_checking', 'starting')"
     ):
         job_id = str(job["id"])
         running_jobs.append(job_id)

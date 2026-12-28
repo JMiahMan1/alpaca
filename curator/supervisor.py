@@ -908,6 +908,8 @@ class StallWatchdog:
         quiet = now - self.last_change
         frozen_after_first_token = (
             quiet >= POST_FIRST_TOKEN_STALL_S
+            and self.saw_output
+            and fingerprint != self.baseline
             and has_first_token(message)
             and not message_is_complete(message)
         )
@@ -1653,14 +1655,15 @@ class Supervisor:
         return ""
 
     def interrupt_last_session(self, entry: PlanEntry) -> None:
-        """Interrupt the session a retrying route left behind (router quiesce)."""
-        if entry.last_session_id:
-            session_id, worktree = entry.last_session_id, entry.last_worktree
-        else:
-            record = self._last_session.get(entry.route_id)
-            if record is None:
-                return
-            session_id, worktree = record
+        """Interrupt the session a retrying route left behind (router quiesce).
+
+        Never falls back to the route-global ``_last_session`` map: when two
+        concurrent jobs share a multi-slot route and Job B fails before opening
+        its own session, interrupting the route-global entry would abort Job A.
+        """
+        if not entry.last_session_id:
+            return
+        session_id, worktree = entry.last_session_id, entry.last_worktree
         # Quiesce is best effort: a retry proceeds whether or not the leftover
         # session could be stopped.
         with contextlib.suppress(Exception):
@@ -2233,6 +2236,34 @@ class Supervisor:
             # If it's already queued but was maintenance-interrupted before,
             # leave it alone.
             return {"job_id": job_id, "state": state, "wip_commit_sha": None, "interrupted": False}
+
+        # If a user already requested cancellation, finalize it as cancelled
+        # instead of committing a WIP or resurrecting it back to queued.
+        if state == "cancelling":
+            attempt = self.store.fetchone(
+                "SELECT id, process_group, session_id FROM attempts WHERE job_id=? AND ended_at IS NULL ORDER BY attempt_number DESC LIMIT 1",
+                (job_id,),
+            )
+            session_id = str(attempt["session_id"]) if attempt and attempt.get("session_id") else None
+            pgid = str(attempt["process_group"]) if attempt and attempt.get("process_group") else None
+            self.maintenance_stopping.add(job_id)
+            interrupter = threading.Thread(target=self._interrupt_quietly, args=(session_id, worktree), daemon=True)
+            interrupter.start()
+            self._signal_process_group(pgid, signal.SIGTERM)
+            while pgid and process_group_alive(pgid) and self.clock() < deadline - 2.0:
+                self.sleep(0.2)
+            if pgid and process_group_alive(pgid):
+                self._signal_process_group(pgid, signal.SIGKILL)
+                self.sleep(0.5)
+            interrupter.join(timeout=max(0.0, deadline - 1.0 - self.clock()))
+            self.store.execute(
+                "UPDATE attempts SET ended_at=?, exit_code=-1, error_class='cancelled', result_class='cancelled'"
+                " WHERE job_id=? AND ended_at IS NULL",
+                (now_iso, job_id),
+            )
+            self._set_state(job_id, "cancelled")
+            self.emit(job_id, "CANCELLED", {"job_id": job_id, "reason": "cancelled during maintenance drain"})
+            return {"job_id": job_id, "state": "cancelled", "wip_commit_sha": None, "interrupted": True}
 
         # (a) Mark the running attempt with its own maintenance flag.
         attempt = self.store.fetchone(
@@ -2907,6 +2938,10 @@ class Supervisor:
                                 # between the DB update and the next attempt resumes at this step.
                                 new_step = current_step + 1
                                 commit_sha = str(outcome.terminal.evidence.get("commit_sha") or "")
+                                # Remove the previous step's report.json so the next step
+                                # cannot pass verification by reusing stale completion evidence.
+                                with contextlib.suppress(OSError):
+                                    worker_report_path(job).unlink()
                                 self.store.execute(
                                     "UPDATE jobs SET step=?, updated_at=? WHERE id=? AND step=?",
                                     (new_step, utc_now_iso(), job_id, current_step),
@@ -2964,7 +2999,7 @@ class Supervisor:
                             sid = str((outcome.terminal.evidence or {}).get("session_id") or "")
                             if not sid:
                                 sid = self._own_last_session(job_id, entry, job.get("worktree") or "")
-                            self._recover_server_restart_once(job_id)
+                            restarted = self._recover_server_restart_once(job_id)
                             cut = self._cutoff_command_for(sid, job.get("worktree") or "")
                             carry_why = "the opencode server restarted"
                             if cut:
@@ -2973,6 +3008,9 @@ class Supervisor:
                                 carry_why = f"{carry_why}; this command was cut off, run it again: (unknown - run git status and continue)"
                             carry_session = sid
                             self.router.quiesce(entry)
+                            if not restarted:
+                                entry.transport_retries += 1
+                                self.router.pause(entry.transport_retries)
                             continue
                         # If this job was resumed after a restart and this is the first
                         # transport error, forgive it (don't count towards retry limit).
@@ -3500,26 +3538,31 @@ class Supervisor:
         except Exception:
             return False
 
-    def _recover_server_restart_once(self, job_id: str) -> None:
-        """Bring the server back and emit one SERVER_RESTARTED event for the incident."""
+    def _recover_server_restart_once(self, job_id: str) -> bool:
+        """Bring the server back and emit one SERVER_RESTARTED event for the incident.
+
+        Returns True only when the server was actually restarted and came back
+        healthy; False when the PID was already alive-but-unresponsive or restart
+        failed so the caller bounds retries and pauses instead of spinning at 0ms.
+        """
         from .harness import _process_alive, _read_service_json, _service_pid, ensure_opencode_server
 
         with self._server_restart_lock:
             service = _read_service_json()
             pid = _service_pid(service) if service else None
             if service and _process_alive(pid):
-                return
+                return False
             now = self.clock()
             if now - self._server_restart_noted_at < 30.0:
-                ensure_opencode_server(timeout_s=15.0)
-                return
+                return bool(ensure_opencode_server(timeout_s=15.0))
             rows = self.store.fetchall(
                 "SELECT COUNT(*) AS n FROM jobs WHERE state IN ('running','dispatching','awaiting_review')"
             )
             affected = int((rows[0]["n"] if rows else 0) or 0)
-            ensure_opencode_server(timeout_s=15.0)
+            ok = bool(ensure_opencode_server(timeout_s=15.0))
             self._server_restart_noted_at = self.clock()
             self.emit(job_id, "SERVER_RESTARTED", {"jobs": affected})
+            return ok
 
     def _cutoff_command_for(self, session_id: str, worktree: str) -> str:
         if not session_id:
@@ -3961,7 +4004,9 @@ class Supervisor:
                         if slow_count == 2 or usual > self.config.steady_first_word_s:
                             plan = self._plans.get(job_id, [])
                             has_other = any(
-                                other.route_id != state.entry.route_id and not other.is_cooling(now)
+                                other.route_id != state.entry.route_id
+                                and other.status == "pending"
+                                and not other.is_cooling(now)
                                 for other in plan
                             )
                             if has_other:
@@ -4280,6 +4325,10 @@ class Supervisor:
                 # Keep this job's worktree lease alive while its attempt is
                 # watched; a dead process lets it expire for the next job.
                 self.leases.heartbeat(worktree_lease)
+            if state.entry.lease is not None and self.leases is not None:
+                # Also renew the provider / local:single-gpu slot lease so long
+                # attempts (> LEASE_TTL_S) do not lose their slot to another job.
+                self.leases.heartbeat(state.entry.lease)
             if (now - last_heartbeat) >= self.config.heartbeat_s:
                 self.emit(
                     job_id,
@@ -4540,11 +4589,21 @@ class Supervisor:
                 ),
                 log_tail=log_tail,
             )
+        head_sha = ""
+        try:
+            head_sha = str(self.git(job["worktree"]).head() or "")
+        except Exception:
+            head_sha = ""
         return AttemptOutcome(
             exit_code=exit_code,
             terminal=TerminalResult(
                 ok=True,
-                evidence={"report": report.as_dict() if report else {}, "worktree": job["worktree"]},
+                evidence={
+                    "report": report.as_dict() if report else {},
+                    "worktree": job["worktree"],
+                    "commit_sha": head_sha,
+                    "session_id": state.session_id,
+                },
             ),
             log_tail=log_tail,
         )
@@ -4677,6 +4736,18 @@ class Supervisor:
                 "nothing was committed since the review found faults: correct each finding, or, if one is wrong,"
                 " commit a test that shows it"
             )
+
+        if commits and head and int(job.get("step") or 1) > 1:
+            last_step_row = self.store.fetchone(
+                "SELECT json_extract(payload_json, '$.commit_sha') AS sha FROM job_events"
+                " WHERE job_id=? AND type='STEP_ADVANCED' ORDER BY sequence DESC LIMIT 1",
+                (str(job["id"]),),
+            )
+            prev_step_sha = str((last_step_row or {}).get("sha") or "")
+            if prev_step_sha and prev_step_sha == str(head):
+                reasons.append(
+                    "nothing was committed since the previous step completed: commit the changes for this step"
+                )
 
         if dirty:
             reasons.append(f"worktree is not clean: {len(dirty)} changed paths (explain or commit them)")

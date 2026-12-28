@@ -476,13 +476,15 @@ class Router:
                         )
                     continue
 
-            # Check if this entry's route, quota group, or provider is throttled
+            # Check if this entry's route, quota group, account scope, or provider is throttled
             entry_quota_group = entry.route.get("quota_group") or entry.concurrency_group
             if (entry.route_id in throttled_groups or
                 entry_quota_group in throttled_groups or
+                account_scope(entry) in throttled_groups or
                 entry.provider in throttled_groups):
                 self.sleep(THROTTLE_COOLDOWN_S)
-            if not self.acquire(entry, leases, owner_id):
+            active_leases = leases if leases is not None else self.leases
+            if not self.acquire(entry, active_leases, owner_id):
                 if on_event:
                     on_event(
                         "ROUTE_SKIPPED_CAPACITY",
@@ -613,34 +615,24 @@ class Router:
                             # Route/model level: only this specific route is cooled
                             # No need to add to throttled_groups; cooldown handles it
                             # Also record the 429 for capacity recovery tracking
-                            if self.leases is not None:
-                                self.leases.record_429(entry.concurrency_group)
+                            if active_leases is not None:
+                                active_leases.record_429(entry.concurrency_group)
                         elif classification in {"quota_exhausted", "credit_error"}:
                             if is_account_wide_exhaustion(detail):
                                 throttled_groups.add(entry.concurrency_group)
                             else:
                                 throttled_groups.add(entry.route_id)
                         elif classification == "auth_error":
-                            # A rejected key: the same for the whole account
-                            throttled_groups.add(entry.provider)
+                            # Scope auth_error to the failing account, not unrelated accounts under the same harness.
+                            throttled_groups.add(account_scope(entry))
                         else:
                             # Default to concurrency group for backward compatibility
                             throttled_groups.add(entry.concurrency_group)
                         for item in skipped:
                             fallthroughs.append(group_spent_evidence(item, entry, classification))
-                            route_changes += 1
-                            if route_changes >= self.max_route_changes_per_job:
-                                if on_event:
-                                    on_event("MAX_ROUTE_CHANGES_EXCEEDED", {"job_id": owner_id, "max_changes": self.max_route_changes_per_job})
-                                return JobResult(
-                                    status="failed",
-                                    attempts=attempts,
-                                    fallthroughs=fallthroughs,
-                                    reason=f"max route changes per job exceeded ({self.max_route_changes_per_job})",
-                                )
                     break
             finally:
-                self.release(entry)
+                self.release(entry, leases=active_leases)
         return JobResult(
             status="failed",
             attempts=attempts,
@@ -658,9 +650,10 @@ class Router:
         delay = self.backoff_s * retries + min(BACKOFF_JITTER_S, 1.0 * retries)
         self.sleep(delay)
 
-    def release(self, entry: PlanEntry) -> None:
-        if entry.lease is not None and self.leases is not None:
-            self.leases.release(entry.lease)
+    def release(self, entry: PlanEntry, leases: Any | None = None) -> None:
+        active_leases = leases if leases is not None else self.leases
+        if entry.lease is not None and active_leases is not None:
+            active_leases.release(entry.lease)
         entry.lease = None
 
 
