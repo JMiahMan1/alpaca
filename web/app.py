@@ -3776,14 +3776,19 @@ def video_clip_serve_delete(filename):
             return jsonify({"deleted": True})
         except Exception as e:
             return jsonify({"error": str(e)}), 500
-    # Serve the clip
+    # Serve the clip inline by default so <video>/ can render it; use
+    # ?download=1 to force a download (Content-Disposition: attachment).
     mime, _ = mimetypes.guess_type(str(target))
     if mime is None:
         mime = "application/octet-stream"
     try:
         with open(target, "rb") as f:
             data = f.read()
-        return Response(data, mimetype=mime, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+        download = request.args.get("download", "0") == "1"
+        headers = {}
+        if download:
+            headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        return Response(data, mimetype=mime, headers=headers)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
