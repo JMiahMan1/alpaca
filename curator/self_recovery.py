@@ -24,7 +24,7 @@ from typing import Any
 from .store import Store, iso_to_epoch
 
 #: Events after which the watchdog's counters start again.
-RESTART_EVENTS = ("JOB_RECOVERED", "AI_FIXUP_QUEUED", "REVIEW_VERDICT")
+RESTART_EVENTS = ("JOB_RECOVERED", "AI_FIXUP_QUEUED", "REVIEW_VERDICT", "LANDING_FIXUP_QUEUED")
 STOPPED_STATES = ("needs_human", "failed")
 #: Marks where the original brief ends, so briefs never nest.
 CONTINUE_MARK = "<!-- curator:continue -->"
@@ -47,7 +47,7 @@ REVIEW_FIRST_WAIT_S = 60.0
 MAX_REVIEW_RETRIES = 12
 #: One of these after findings: somebody or something has taken them up.
 _FOLLOWS_FINDINGS = (
-    "AI_FIXUP_QUEUED", "AI_REVIEW_LEFT", "AI_REVIEW_APPROVED", "ATTEMPT_STARTED", "JOB_STARTED",
+    "AI_FIXUP_QUEUED", "LANDING_FIXUP_QUEUED", "AI_REVIEW_LEFT", "AI_REVIEW_APPROVED", "ATTEMPT_STARTED", "JOB_STARTED",
     "JOB_NEEDS_HUMAN", "REVIEWED", "REVIEW_VERDICT", "CONTINUED",
 )
 _VERDICT_EVENTS = ("AI_REVIEW_APPROVED", "AI_REVIEW_FINDINGS", "REVIEWED")

@@ -2361,3 +2361,39 @@ def test_a_slow_review_holds_up_no_other(api, tmp_path, monkeypatch):
         assert app.state.self_recovery_once()["reviews"] == [], "nothing is reviewed twice"
     finally:
         release.set()
+
+
+def test_send_back_from_landing_resets_watchdog_and_promotes_priority(api, store, tmp_path, worktree, monkeypatch):
+    """A nearly-merged job sent back by landing CI gets a fresh watchdog budget and priority 1."""
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    brief = tmp_path / "brief.md"
+    brief.write_text("# Feature\n\nOriginal brief.", encoding="utf-8")
+    now_iso = utc_now_iso()
+    job_id = "job_land_bounce"
+    store.execute(
+        "INSERT INTO jobs (id, worktree, kind, lane, priority, privacy, state, brief_path, created_at, updated_at)"
+        " VALUES (?, ?, 'backend_agentic', 3, 2, 'dev', 'done', ?, ?, ?)",
+        (job_id, str(worktree), str(brief), now_iso, now_iso),
+    )
+    store.append_event(job_id, "JOB_STARTED", {"worktree": str(worktree)})
+    app = create_app(api, brief_dir=tmp_path / "briefs")
+    submitted: list[tuple[int, int, str]] = []
+
+    def fake_submit(_fn, *, lane, priority, job_id="", **_kw):
+        submitted.append((lane, priority, job_id))
+
+    monkeypatch.setattr(app.state.jobs_pool, "submit", fake_submit)
+    job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+    app.state.lander.send_back(job, "the checks failed twice", ["run npm run gen:theme-css"])
+
+    updated = store.fetchone("SELECT state, priority FROM jobs WHERE id=?", (job_id,))
+    assert updated["state"] == "queued"
+    assert updated["priority"] == 1
+    assert submitted == [(3, 1, job_id)]
+    ev = store.fetchone(
+        "SELECT type, payload_json FROM job_events WHERE job_id=? ORDER BY sequence DESC LIMIT 1",
+        (job_id,),
+    )
+    assert ev["type"] == "LANDING_FIXUP_QUEUED"
+    from curator.self_recovery import restart_sequence
+    assert restart_sequence(store, job_id) > 0
