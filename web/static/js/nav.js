@@ -6,7 +6,7 @@
     const NAV_GROUPS = [
         { id: 'models', label: 'Models', icon: '⚡', tabs: ['monitor', 'requests', 'profiles', 'curator'] },
         { id: 'bench', label: 'Benchmarks', icon: '🎯', tabs: ['general', 'shared', 'tests'] },
-        { id: 'studios', label: 'Studios', icon: '🎨', tabs: ['sd', 'audio', 'podcast'] },
+        { id: 'studios', label: 'Studios', icon: '🎨', tabs: ['sd', 'audio', 'podcast', 'video'] },
         { id: 'help', label: 'Help', icon: '📖', tabs: ['docs', 'whats-new'] }
     ];
 

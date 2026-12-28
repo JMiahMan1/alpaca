@@ -1,6 +1,7 @@
 FROM python:3.11-slim
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends docker-cli curl && rm -rf /var/lib/apt/lists/*
+# ffmpeg is required for multi-take video stitching (motion video output).
+RUN apt-get update && apt-get install -y --no-install-recommends docker-cli curl ffmpeg && rm -rf /var/lib/apt/lists/*
 RUN pip install fastapi uvicorn httpx psutil python-multipart \
     pillow numpy opencv-python-headless
 COPY alpaca-proxy.py .

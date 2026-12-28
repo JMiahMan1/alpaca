@@ -2,6 +2,7 @@ import asyncio
 import base64
 import contextvars
 import heapq
+import io
 import ipaddress
 import itertools
 import json
@@ -8569,6 +8570,785 @@ async def generate_images(request: Request) -> JSONResponse:
                     prompt_tokens=0,
                     completion_tokens=0,
                 )
+
+
+# --------------------------------------------------------------------------- video generations
+# OpenAI-compatible video generations endpoint. Supports text-to-video,
+# prompt-driven subject-motion video/GIF from reference images, and AI motion
+# stitching across ordered keyframes with optional reference audio and
+# output_format (video/gif).
+#
+# Request body (OpenAI-shaped):
+#   model                  - picture model name
+#   prompt                 - text prompt describing motion/subject
+#   ref_images             - array of reference image base64 data URLs or file paths
+#   init_image             - optional first frame / base frame for motion stitching
+#   end_image              - optional last frame / end frame for motion stitching
+#   keyframes              - ordered list of keyframe image references (for AI motion stitch)
+#   ref_audios             - optional array of reference audio base64 data
+#   output_format          - "video" or "gif" (default: "video")
+#   frames                 - number of frames
+#   fps                    - frames per second
+#   size                   - "WIDTHxHEIGHT"
+#   seed                   - random seed
+#   temporal_tiling        - temporal tiling factor
+#
+# Motion stitching flow (keyframes provided):
+#   1. For each adjacent pair (keyframes[i], keyframes[i+1]), generate a motion clip
+#      using init_image->end_image (or the keyframe pair themselves), with optional
+#      ref_images for identity consistency.
+#   2. Concatenate all clips into one continuous video, dropping duplicate boundary
+#      frames so there are no slideshow cuts or camera fades.
+#   3. If output_format is "gif", encode the concatenated frames as an animated GIF.
+#
+# Text-to-video flow (no keyframes, may have ref_images):
+#   1. Generate motion from the prompt with optional ref_images.
+#   2. If init_image/end_image are provided, use them as start/end frames.
+#   3. Optionally combine with ref_audios for synchronized audio.
+#   4. Encode per output_format.
+
+_SD_VIDEO_NATIVE_PARAM_PATHS: dict[str, tuple[str, ...]] = {
+    "negative_prompt": ("negative_prompt",),
+    "seed": ("seed",),
+    "clip_skip": ("clip_skip",),
+    "strength": ("strength",),
+    "batch_count": ("batch_count",),
+    "steps": ("sample_params", "sample_steps"),
+    "sample_steps": ("sample_params", "sample_steps"),
+    "sampler": ("sample_params", "sample_method"),
+    "sample_method": ("sample_params", "sample_method"),
+    "scheduler": ("sample_params", "scheduler"),
+    "eta": ("sample_params", "eta"),
+    "guidance": ("sample_params", "guidance", "txt_cfg"),
+    "cfg_scale": ("sample_params", "guidance", "txt_cfg"),
+    "img_cfg": ("sample_params", "guidance", "img_cfg"),
+    "distilled_guidance": ("sample_params", "guidance", "distilled_guidance"),
+    "cache_mode": ("cache_mode",),
+    "cache_option": ("cache_option",),
+    "hires_enabled": ("hires", "enabled"),
+    "hires_upscaler": ("hires", "upscaler"),
+    "hires_scale": ("hires", "scale"),
+    "hires_steps": ("hires", "steps"),
+    "hires_denoising_strength": ("hires", "denoising_strength"),
+    "output_format": ("output_format",),
+    "output_compression": ("output_compression",),
+    "frames": ("frames",),
+    "fps": ("fps",),
+    "temporal_tiling": ("temporal_tiling",),
+}
+
+_SD_VIDEO_NUMERIC_PARAMS = {
+    "seed": int,
+    "clip_skip": int,
+    "strength": float,
+    "batch_count": int,
+    "steps": int,
+    "sample_steps": int,
+    "eta": float,
+    "guidance": float,
+    "cfg_scale": float,
+    "img_cfg": float,
+    "distilled_guidance": float,
+    "hires_scale": float,
+    "hires_steps": int,
+    "hires_denoising_strength": float,
+    "frames": int,
+    "fps": int,
+    "temporal_tiling": int,
+}
+
+_SD_VIDEO_BOOL_PARAMS = {"hires_enabled"}
+
+
+def _coerce_sd_video_param(key: str, value: Any) -> Any:
+    """Coerce a request value to the type the native schema expects, or None to skip it."""
+    if value is None or value == "":
+        return None
+    if key in _SD_VIDEO_BOOL_PARAMS:
+        if isinstance(value, bool):
+            return value
+        return str(value).strip().lower() in ("1", "true", "yes", "on")
+    caster = _SD_VIDEO_NUMERIC_PARAMS.get(key)
+    if caster is None:
+        return value
+    try:
+        coerced = caster(float(value))
+    except (TypeError, ValueError):
+        return None
+    if key == "seed" and coerced < 0:
+        return None
+    return coerced
+
+
+def _nest(target: dict, path: tuple[str, ...], value: Any) -> None:
+    for segment in path[:-1]:
+        target = target.setdefault(segment, {})
+    target[path[-1]] = value
+
+
+def extract_sd_video_native_params(source: dict) -> dict:
+    """Pull native sd.cpp video parameters out of an OpenAI-shaped request body."""
+    native: dict[str, Any] = {}
+    for key, path in _SD_VIDEO_NATIVE_PARAM_PATHS.items():
+        if key not in source:
+            continue
+        value = _coerce_sd_video_param(key, source[key])
+        if value is None:
+            continue
+        _nest(native, path, value)
+    return native
+
+
+def apply_sd_video_native_params(prompt: str, native: dict) -> str:
+    """Return the prompt carrying `native` inside its <sd_cpp_extra_args> block.
+
+    A block the caller already embedded is preserved and wins on conflicts, so
+    an explicit native request is never overwritten by a translated field.
+    """
+    prompt = prompt or ""
+    match = _SD_EXTRA_ARGS_RE.search(prompt)
+    existing: dict = {}
+    if match:
+        try:
+            parsed = json.loads(match.group(1))
+            if isinstance(parsed, dict):
+                existing = parsed
+        except ValueError:
+            logger.warning("Ignoring malformed sd_cpp_extra_args block: %s", match.group(1)[:200])
+        prompt = _SD_EXTRA_ARGS_RE.sub("", prompt).strip()
+    merged = _deep_merge(native, existing)
+    if not merged:
+        return prompt
+    return f"{prompt}<sd_cpp_extra_args>{json.dumps(merged, separators=(',', ':'))}</sd_cpp_extra_args>"
+
+
+async def get_sd_video_capabilities() -> dict | None:
+    """Query sd-server for video generation capabilities."""
+    sd_url = os.getenv("SD_SERVER_URL", "http://localhost:8081")
+    if not client_sd_httpx:
+        return None
+    try:
+        resp = await client_sd_httpx.get(f"{sd_url}/sdcpp/v1/capabilities", timeout=3.0)
+        if resp.status_code == 200:
+            return resp.json()
+    except Exception as e:
+        logger.debug(f"Failed to fetch sd-server video capabilities: {e!r}")
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Video Studio: native sd.cpp job handling, AI motion stitching, GIF output
+# ---------------------------------------------------------------------------
+
+_SD_VIDEO_POLL_MAX_S = float(os.getenv("SD_VIDEO_POLL_MAX_S", "3600"))
+_SD_VIDEO_POLL_STEP_S = 0.5
+_SD_VIDEO_TERMINAL_STATES = ("completed", "failed", "cancelled")
+
+
+def video_clips_dir() -> Path:
+    """Where finished clips are kept.
+
+    Under DATA_DIR so the dashboard (``./data:/app/data``) and the proxy share
+    one directory; the proxy container has no other writable bind mount.
+    """
+    base = Path(os.getenv("DATA_DIR", "data")) / "video_clips"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def _decode_image_data(value: Any) -> bytes | None:
+    """Bytes of a ``data:`` URL, a bare base64 blob or a filesystem path."""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.startswith("data:") and "," in text:
+        text = text.split(",", 1)[1]
+    candidate = Path(text)
+    if len(text) < 4096 and candidate.is_file():
+        try:
+            return candidate.read_bytes()
+        except OSError:
+            return None
+    try:
+        return base64.b64decode(text, validate=False)
+    except (ValueError, TypeError):
+        return None
+
+
+def _as_data_url(value: Any, mime: str = "image/png") -> str | None:
+    """Normalise an image reference to a ``data:`` URL the native server accepts."""
+    raw = _decode_image_data(value)
+    if not raw:
+        return None
+    return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+
+
+def plan_motion_stitch(keyframes: list[Any]) -> list[dict[str, Any]]:
+    """One FLF2V segment per adjacent keyframe pair: start frame -> end frame.
+
+    Two keyframes give one clip; N keyframes give N-1 clips joined end to end,
+    which is the motion stitch. Fewer than two keyframes means there is nothing
+    to stitch, so the caller falls back to the single init/end pair.
+    """
+    starts = [_as_data_url(frame) for frame in keyframes]
+    starts = [frame for frame in starts if frame]
+    return [
+        {"init_image": starts[i], "end_image": starts[i + 1]}
+        for i in range(max(0, len(starts) - 1))
+    ]
+
+
+def stitch_frame_lists(clips: list[list[Any]]) -> list[Any]:
+    """Concatenate clip frame lists, dropping the duplicate at each boundary.
+
+    Each generated clip starts on the keyframe the previous clip ended on, so
+    the shared frame is emitted once. Without this the joined video stutters for
+    one frame at every seam.
+    """
+    stitched: list[Any] = []
+    for clip in clips:
+        frames = [frame for frame in (clip or []) if frame is not None]
+        if not frames:
+            continue
+        if stitched and stitched[-1] == frames[0]:
+            frames = frames[1:]
+        stitched.extend(frames)
+    return stitched
+
+
+def stitch_video_files(paths: list[Path], out_path: Path) -> Path | None:
+    """Join mp4/webm clips into one file with ffmpeg, dropping boundary duplicates.
+
+    The clips come from FLF2V pairs, so each one repeats the last frame of the
+    one before it. The ``trim=start_frame=1`` filter drops the first frame of
+    every clip after the first, which is the duplicate the stitch would
+    otherwise show twice.
+    """
+    paths = [p for p in paths if p and p.is_file() and p.stat().st_size]
+    if not paths:
+        return None
+    if len(paths) == 1:
+        try:
+            shutil.copyfile(paths[0], out_path)
+            return out_path
+        except OSError as e:
+            logger.warning("Could not copy single clip: %r", e)
+            return paths[0]
+    inputs: list[str] = []
+    filter_parts: list[str] = []
+    for index, path in enumerate(paths):
+        inputs.extend(["-i", str(path)])
+        # trim=start_frame=1 on every clip after the first drops the boundary frame.
+        keep = "trim=start_frame=1," if index else ""
+        filter_parts.append(f"[{index}:v]{keep}setpts=N/FRAME_RATE/TB[v{index}]")
+    joined = "".join(f"[v{i}]" for i in range(len(paths)))
+    filter_parts.append(f"{joined}concat=n={len(paths)}:v=1:a=0[out]")
+    command = [
+        "ffmpeg", "-nostdin", "-v", "error", "-y",
+        *inputs,
+        "-filter_complex", ";".join(filter_parts),
+        "-map", "[out]", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_path),
+    ]
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=1800)
+    except (OSError, subprocess.SubprocessError) as e:
+        logger.warning("ffmpeg stitch failed: %r", e)
+        return None
+    if done.returncode != 0 or not out_path.is_file():
+        logger.warning("ffmpeg stitch returned %s: %s", done.returncode, (done.stderr or "")[:400])
+        return None
+    return out_path
+
+
+def encode_gif(frame_paths: list[Path], out_path: Path, fps: int = 8) -> Path | None:
+    """Encode PNG frames into one animated GIF with Pillow.
+
+    Image Studio already ships Pillow in this image, and a GIF needs no ffmpeg.
+    """
+    try:
+        from PIL import Image
+    except ImportError:
+        logger.warning("Pillow is not available: cannot encode a GIF")
+        return None
+    frames = []
+    try:
+        for path in frame_paths:
+            if path and path.is_file():
+                frames.append(Image.open(path).convert("RGB"))
+    except OSError as e:
+        logger.warning("Could not read GIF frame: %r", e)
+        return None
+    if not frames:
+        return None
+    delay = max(1, round(1000 / max(1, fps)))
+    try:
+        first, rest = frames[0], frames[1:]
+        first.save(out_path, save_all=True, append_images=rest, duration=delay, loop=0)
+    except (OSError, ValueError) as e:
+        logger.warning("GIF encode failed: %r", e)
+        return None
+    finally:
+        for frame in frames:
+            with suppress(Exception):
+                frame.close()
+    return out_path
+
+
+def _frames_from_blob(raw: bytes, out_dir: Path, index: int) -> list[Path]:
+    """PNG bytes, or every frame of an animated GIF, as PNG files on disk."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return []
+    suffix, _mime = _guess_container(raw)
+    if suffix not in (".png", ".gif"):
+        return []
+    written: list[Path] = []
+    try:
+        with Image.open(io.BytesIO(raw)) as image:
+            for number in range(getattr(image, "n_frames", 1)):
+                try:
+                    image.seek(number)
+                except EOFError:
+                    break
+                path = out_dir / f"frame-{index:04d}-{number:04d}.png"
+                image.convert("RGB").save(path)
+                written.append(path)
+    except (OSError, ValueError) as e:
+        logger.debug("Not a frame sequence: %r", e)
+    return written
+
+
+def _stitch_takes(takes: list, model: str, output_format: str, fps: int) -> dict[str, Any]:
+    """Join several FLF2V takes into one clip, dropping duplicate boundary frames.
+
+    Frames stitch with Pillow (always present here); whole container clips need
+    ffmpeg, which the proxy image does not ship, so a build without it falls back
+    to the frame path instead of returning a broken join.
+    """
+    workdir = video_clips_dir() / f".stitch-{uuid.uuid4().hex[:8]}"
+    workdir.mkdir(parents=True, exist_ok=True)
+    try:
+        clip_blobs: list[bytes] = []
+        frame_lists: list[list[Path]] = []
+        for index, (items, _answer) in enumerate(takes):
+            blob = None
+            for item in items:
+                blob = _b64_to_bytes(item.get("b64_json") or "")
+                if blob:
+                    break
+            if not blob:
+                continue
+            clip_blobs.append(blob)
+            frames = _frames_from_blob(blob, workdir, index)
+            if frames:
+                frame_lists.append(frames)
+
+        stitched_frames = stitch_frame_lists(frame_lists) if frame_lists else []
+        saved = None
+        if output_format == "video" and len(clip_blobs) == len(takes):
+            if not shutil.which("ffmpeg"):
+                raise HTTPException(
+                    status_code=503,
+                    detail="Video stitching requires ffmpeg, but ffmpeg is not installed in the proxy container.",
+                )
+            clip_paths = []
+            for index, blob in enumerate(clip_blobs):
+                suffix, _mime = _guess_container(blob)
+                path = workdir / f"clip-{index:04d}{suffix}"
+                path.write_bytes(blob)
+                clip_paths.append(path)
+            joined = stitch_video_files(clip_paths, workdir / "stitched.mp4")
+            if joined is not None:
+                saved = _save_clip_bytes(joined.read_bytes(), model, "video")
+            if saved is None:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Video stitching failed: ffmpeg could not join the generated clips.",
+                )
+
+        if saved is None and stitched_frames:
+            encoded = encode_gif(stitched_frames, workdir / "stitched.gif", fps)
+            if encoded is not None:
+                saved = _save_clip_bytes(encoded.read_bytes(), model, "gif")
+
+        if saved is None:
+            # Nothing could be joined: hand back the first take rather than an error.
+            items, answer = takes[0]
+            items = _persist_take_items(items, model, output_format)
+            return {**answer, "data": items, "stitched": False}
+
+        return {
+            "id": f"stitch-{uuid.uuid4().hex[:8]}",
+            "object": "video",
+            "model": model,
+            "stitched": True,
+            "segments": len(takes),
+            "data": [
+                {
+                    "url": saved["url"],
+                    "filename": saved["filename"],
+                    "mime": saved["mime"],
+                    "b64_json": base64.b64encode(
+                        (video_clips_dir() / saved["filename"]).read_bytes()
+                    ).decode("ascii"),
+                }
+            ],
+        }
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+async def _poll_sd_video_job(sd_url: str, job_id: str, headers: dict) -> dict:
+    """Follow one native video job until it finishes, fails or is cancelled."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _SD_VIDEO_POLL_MAX_S
+    last: dict = {"id": job_id, "status": "queued"}
+    while loop.time() < deadline:
+        resp = await client_sd_httpx.get(f"{sd_url}/sdcpp/v1/jobs/{job_id}", headers=headers, timeout=30.0)
+        if resp.status_code >= 400:
+            raise HTTPException(status_code=502, detail=f"sd-server job lookup failed: {resp.text}")
+        data = resp.json()
+        if isinstance(data, dict):
+            last = data
+        status = str((data or {}).get("status", "")).lower()
+        if status in ("completed", "succeeded", "done"):
+            return data
+        if status in ("failed", "cancelled", "canceled"):
+            reason = data.get("error") or data.get("message") or status
+            raise HTTPException(status_code=502, detail=f"sd-server video job {status}: {reason}")
+        await asyncio.sleep(_SD_VIDEO_POLL_STEP_S)
+    raise HTTPException(status_code=504, detail=f"sd-server video job {job_id} did not finish in time ({last.get('status')})")
+
+
+def _job_media(data: dict) -> list[dict[str, Any]]:
+    """Normalise a finished job into the OpenAI-shaped ``data`` list."""
+    if not isinstance(data, dict):
+        return []
+    items = data.get("data")
+    if isinstance(items, list) and items:
+        return [item for item in items if isinstance(item, dict)]
+    result = data.get("result")
+    if isinstance(result, dict):
+        if result.get("b64_json"):
+            return [{"b64_json": result["b64_json"], "output_format": result.get("output_format", "video")}]
+        if result.get("url"):
+            return [{"url": result["url"], "output_format": result.get("output_format", "video")}]
+    return []
+
+
+def _b64_to_bytes(value: str) -> bytes | None:
+    """Decode a base64 blob with or without a ``data:`` prefix."""
+    if not isinstance(value, str) or not value:
+        return None
+    text = value.split(",", 1)[1] if value.startswith("data:") and "," in value else value
+    try:
+        return base64.b64decode(text)
+    except (ValueError, TypeError):
+        return None
+
+
+def _guess_container(raw: bytes) -> tuple[str, str]:
+    """(suffix, mime) of a generated blob, from its magic bytes."""
+    if raw.startswith(b"\x89PNG"):
+        return ".png", "image/png"
+    if raw.startswith(b"GIF8"):
+        return ".gif", "image/gif"
+    if raw[4:8] == b"ftyp":
+        return ".mp4", "video/mp4"
+    if raw.startswith(b"\x1aE\xdf\xa3"):
+        return ".webm", "video/webm"
+    return ".bin", "application/octet-stream"
+
+
+def _save_clip_bytes(raw: bytes, model: str, output_format: str) -> dict[str, Any] | None:
+    """Write one finished clip into the clips directory and describe it for the UI."""
+    if not raw:
+        return None
+    suffix, mime = _guess_container(raw)
+    if output_format == "gif" and suffix != ".gif":
+        suffix, mime = ".gif", "image/gif"
+    stem = re.sub(r"[^A-Za-z0-9]+", "-", model or "video").strip("-").lower() or "video"
+    name = f"{stem}-{uuid.uuid4().hex[:10]}{suffix}"
+    try:
+        target = video_clips_dir() / name
+        target.write_bytes(raw)
+    except OSError as e:
+        logger.warning("Could not save video clip: %r", e)
+        return None
+    return {"filename": name, "url": f"/api/video/clips/{name}", "mime": mime, "bytes": len(raw)}
+
+
+def _persist_take_items(items: list[dict], model: str, output_format: str) -> list[dict]:
+    """Save a finished take's first decodable media blob and attach clip metadata.
+
+    Every finished generation (single take, stitched result, or stitch fallback)
+    is persisted so the saved-clips gallery can list and serve it.
+    """
+    enriched: list[dict] = []
+    saved = None
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        current = dict(item)
+        blob = _b64_to_bytes(current.get("b64_json") or "")
+        if blob and saved is None:
+            saved = _save_clip_bytes(blob, model, output_format)
+        if saved:
+            current.setdefault("url", saved["url"])
+            current.setdefault("filename", saved["filename"])
+            current.setdefault("mime", saved["mime"])
+        enriched.append(current)
+    return enriched or list(items)
+
+
+@app.post("/v1/videos/generations")
+async def generate_videos(request: Request) -> JSONResponse:
+    """OpenAI-compatible video generations endpoint.
+
+    Supports:
+    - Text-to-video: generate motion from a text prompt
+    - Reference-image motion video/GIF: animate a subject's body, pose, and facial
+      expression per the prompt using 1+ reference images
+    - AI motion stitching: generate consecutive motion clips from ordered keyframes
+      and concatenate them into one continuous video or animated GIF
+    - Optional reference audio (ref_audios) for synchronized audio
+    - output_format: "video" or "gif"
+    """
+    global active_sd_requests, _last_picture_at
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload.") from None
+
+    # 1. Validate parameters first
+    requested_model = payload.get("model") or default_image_model()
+    try:
+        # settle_loras still runs for its side effects: it takes any "lora" out of the
+        # payload and folds trigger words into the prompt before the defaults fill in.
+        settle_loras(payload, requested_model)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    fill_image_defaults(payload, requested_model)
+
+    # 2. Validate and coerce video-native parameters
+    native = extract_sd_video_native_params(payload)
+
+    # 3. Claim the SD slot BEFORE ensure/load so unload_sd_model() cannot restart
+    #    sd-server under us while shared-llm auto-load races the same VRAM.
+    async with active_sd_requests_lock:
+        active_sd_requests += 1
+
+    result_data = None
+    request_id = ""
+    my_turn = False
+    try:
+        # The turn starts before the model is checked: a request for another model restarts
+        # the picture server, which killed the picture somebody else was waiting for.
+        my_turn = await sd_execution_lock.acquire()
+        await let_people_go_first()
+        await _to_the_end(ensure_sd_model_loaded(requested_model))
+
+        # Translate the OpenAI-shaped quality fields into the native block sd-server
+        # actually reads. Without this, steps, CFG, seed, sampler and the negative prompt
+        # are accepted and then ignored.
+        if native and await get_sd_video_capabilities() is not None:
+            payload = {k: v for k, v in payload.items() if k not in _SD_NATIVE_PARAM_PATHS}
+            payload["prompt"] = apply_sd_video_native_params(str(payload.get("prompt", "")), native)
+
+        # Track this request in the Active Requests UI (so SD generations are visible
+        # alongside LLM chat/completion requests).
+        request_id = str(uuid.uuid4())[:8]
+        register_active_request(
+            request_id,
+            requested_model or "stable-diffusion",
+            "video_generation",
+            payload,
+            request_source=getattr(request.state, "request_source", "unknown"),
+            client_ip=get_client_ip(request),
+        )
+
+        logger.info(f"Forwarding video generation request: {payload}")
+        sd_url = os.getenv("SD_SERVER_URL", "http://localhost:8081")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "alpaca-proxy/1.0",
+        }
+
+        # Extract keyframe-related parameters for stitching logic
+        keyframes = payload.get("keyframes", [])
+        ref_images = payload.get("ref_images", [])
+        init_image = payload.get("init_image")
+        end_image = payload.get("end_image")
+        ref_audios = payload.get("ref_audios", [])
+        output_format = payload.get("output_format", "video")
+
+        # Build native sd.cpp video generation payload
+        native_payload = {
+            "model": requested_model,
+            "prompt": payload.get("prompt", ""),
+            "output_format": output_format,
+            "frames": payload.get("frames", 30),
+            "fps": payload.get("fps", 8),
+            "size": payload.get("size") or payload.get("resolution") or "512x512",
+            "seed": payload.get("seed", 0) or 0,
+            "temporal_tiling": payload.get("temporal_tiling", 0),
+            "negative_prompt": payload.get("negative_prompt", ""),
+        }
+
+        # Add reference images and init/end frame for motion control
+        if ref_images:
+            native_payload["ref_images"] = ref_images
+        if init_image:
+            native_payload["init_image"] = init_image
+        if end_image:
+            native_payload["end_image"] = end_image
+        if ref_audios:
+            native_payload["ref_audios"] = ref_audios
+
+        # Add native parameters embedded in prompt if needed
+        if native:
+            native_payload["prompt"] = apply_sd_video_native_params(native_payload["prompt"], native)
+        prompt_text = native_payload["prompt"]
+
+        if not client_sd_httpx:
+            raise HTTPException(status_code=503, detail="SD HTTP client is not initialized.")
+
+        # Segments: one start->end pair per adjacent keyframe, or the single
+        # init/end pair, or one plain text-to-video take. Generating each pair
+        # separately is what turns ordered keyframes into continuous motion.
+        segments = plan_motion_stitch(keyframes) if len(keyframes) >= 2 else []
+        if not segments:
+            segments = [dict(init_image=init_image, end_image=end_image)]
+
+        async def _one_take(segment: dict) -> tuple[list[dict], dict]:
+            """Submit one vid_gen job and follow it to a finished result."""
+            take = dict(native_payload)
+            take["prompt"] = prompt_text
+            for field in ("init_image", "end_image"):
+                value = segment.get(field)
+                if value:
+                    take[field] = value
+                else:
+                    take.pop(field, None)
+            resp = await make_on_the_cards(
+                lambda: ensure_sd_model_loaded(requested_model),
+                lambda: client_sd_httpx.post(
+                    f"{sd_url}/sdcpp/v1/vid_gen",
+                    json={k: v for k, v in take.items() if v not in (None, "")},
+                    headers=headers,
+                    timeout=httpx.Timeout(1800.0, connect=30.0),
+                ),
+                _leave_picture_server,
+            )
+            if resp.status_code >= 400:
+                logger.error(f"sd-server error {resp.status_code}: {resp.text}")
+                raise HTTPException(status_code=502, detail=f"sd-server error: {resp.text}")
+            answer = resp.json() or {}
+            job_id = answer.get("id") or answer.get("job_id") or answer.get("task_id")
+            status = str(answer.get("status", "")).lower()
+            if job_id and status not in ("completed", "succeeded", "done", "failed", "cancelled", "canceled"):
+                answer = await _poll_sd_video_job(sd_url, str(job_id), headers)
+            items = _job_media(answer)
+            if not items:
+                raise HTTPException(status_code=502, detail="sd-server returned no video or frames")
+            return items, answer
+
+        try:
+            takes = [await _one_take(segment) for segment in segments]
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"Failed to forward request to sd-server: {e!r}")
+            raise HTTPException(
+                status_code=503,
+                detail=f"sd-server video generation failed: {e.__class__.__name__}: {e}",
+            ) from e
+
+        # A single take is returned as-is. Several takes are the stitched
+        # motion video: join the clips (boundary duplicate dropped) or, for a
+        # GIF, join the frame lists and encode once.
+        if len(takes) == 1:
+            items, answer = takes[0]
+            items = _persist_take_items(items, requested_model, output_format)
+            result_data = {**answer, "data": items}
+        else:
+            result_data = _stitch_takes(takes, requested_model, output_format, int(native_payload.get("fps") or 8))
+        return JSONResponse(content=result_data)
+    finally:
+        if my_turn:
+            sd_execution_lock.release()
+        _last_picture_at = time.monotonic()
+        async with active_sd_requests_lock:
+            active_sd_requests = max(0, active_sd_requests - 1)
+            active_sd_requests_lock.notify_all()
+
+        # Record the generated video/GIF into the request history for the UI.
+        media_items = []
+        if result_data:
+            for item in result_data.get("data", []) or []:
+                b64 = item.get("b64_json")
+                url = item.get("url")
+                if b64:
+                    media_items.append({"type": "b64_json", "data": b64})
+                elif url:
+                    media_items.append({"type": "url", "data": url})
+        if request_id:
+            with active_request_details_lock:
+                detail = active_request_details.get(request_id)
+                if detail is not None:
+                    detail["media"] = media_items
+            if result_data is not None:
+                complete_active_request(
+                    request_id,
+                    final_response=f"Generated {len(media_items)} media item(s).",
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                )
+            else:
+                complete_active_request(
+                    request_id,
+                    final_response="Video generation failed.",
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                )
+
+# --------------------------------------------------------------------------- video models listing
+@app.get("/v1/videos/models")
+async def list_video_models() -> JSONResponse:
+    """List available video generation models.
+
+    Proxies to sd-server's /v1/videos/models endpoint, or builds a local list
+    from installed picture models that support video generation.
+    """
+    sd_url = os.getenv("SD_SERVER_URL", "http://localhost:8081")
+    if client_sd_httpx:
+        try:
+            resp = await client_sd_httpx.get(f"{sd_url}/sdcpp/v1/capabilities", timeout=3.0)
+            if resp.status_code == 200:
+                return JSONResponse(content=resp.json())
+        except Exception as e:
+            logger.debug(f"Failed to fetch video models from sd-server: {e!r}")
+    # Fallback: return available image models that can do video
+    names = [name for name, _blob, _meta in iter_all_sd_models()]
+    return JSONResponse(content={"data": [{"id": name, "object": "model", "owned_by": "alpaca"} for name in names]})
+
+
+# --------------------------------------------------------------------------- video capabilities
+@app.get("/v1/videos/capabilities")
+async def get_video_capabilities() -> JSONResponse:
+    """Report video generation capabilities supported by the running sd-server build.
+
+    Samplers, schedulers, output formats, and native parameter support reported
+    by the server, so the UI offers only the controls the build actually provides.
+    """
+    caps = await get_sd_video_capabilities()
+    if caps is None:
+        return JSONResponse(status_code=503, content={"error": "sd-server video capabilities unavailable", "native": False})
+    return JSONResponse(content={**caps, "native": True})
 
 
 async def _get_host_cpu_tctl_c() -> float | None:

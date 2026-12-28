@@ -196,6 +196,9 @@ if [ -f "$CONFIG_FILE" ]; then
     LISTEN_PORT=$(python3 -c "import json; print(json.load(open('$CONFIG_FILE')).get('port') or '8081')")
     EXTRA_ARGS=$(python3 -c "import json; print(json.load(open('$CONFIG_FILE')).get('extra_args') or '')")
     THREADS_CONF=$(python3 -c "import json; print(json.load(open('$CONFIG_FILE')).get('threads') or '')")
+    AUDIO_VAE_PATH=$(python3 -c "import json; print(json.load(open('$CONFIG_FILE')).get('audio_vae_path') or '')")
+    AUDIO_ENCODER=$(python3 -c "import json; print(json.load(open('$CONFIG_FILE')).get('audio_encoder') or '')")
+    EMBEDDINGS_CONNECTORS=$(python3 -c "import json; print(json.load(open('$CONFIG_FILE')).get('embeddings_connectors') or '')")
 
     if [ -z "$MODEL_PATH" ]; then
         # Empty model_path is written by the proxy on intentional unload (VRAM
@@ -342,6 +345,21 @@ fi
 if [ -n "$VAE_PATH" ] && [ -f "$VAE_PATH" ]; then
     echo "[sd-entrypoint] Using VAE companion file: $VAE_PATH"
     CMD+=("--vae" "$VAE_PATH")
+fi
+
+if [ -n "$AUDIO_VAE_PATH" ] && [ -f "$AUDIO_VAE_PATH" ]; then
+    echo "[sd-entrypoint] Using audio VAE companion file: $AUDIO_VAE_PATH"
+    CMD+=("--audio-vae" "$AUDIO_VAE_PATH")
+fi
+
+if [ -n "$AUDIO_ENCODER" ]; then
+    echo "[sd-entrypoint] Using audio encoder: $AUDIO_ENCODER"
+    CMD+=("--audio-encoder" "$AUDIO_ENCODER")
+fi
+
+if [ -n "$EMBEDDINGS_CONNECTORS" ]; then
+    echo "[sd-entrypoint] Using embeddings-connectors: $EMBEDDINGS_CONNECTORS"
+    CMD+=("--embeddings-connectors" "$EMBEDDINGS_CONNECTORS")
 fi
 
 if [ -n "$CLIP_L_PATH" ] && [ -f "$CLIP_L_PATH" ]; then

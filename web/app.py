@@ -3618,6 +3618,180 @@ def text_compose_api():
         return jsonify({"error": str(e)}), 500
 
 
+# --------------------------------------------------------------------------- video studio API routes
+@app.route("/api/video/models", methods=["GET"])
+def video_models_api():
+    """List available video generation models.
+
+    Proxies to the Alpaca proxy's /v1/videos/models endpoint.
+    """
+    import requests
+    try:
+        proxy_url = os.getenv("ALPACA_PROXY_URL")
+        if not proxy_url:
+            return jsonify({"error": "ALPACA_PROXY_URL environment variable is not set"}), 500
+        proxy_url = proxy_url.strip()
+        if not proxy_url:
+            return jsonify({"error": "ALPACA_PROXY_URL environment variable is empty"}), 500
+        resp = requests.get(f"{proxy_url}/v1/videos/models", timeout=5)
+        if resp.status_code == 200:
+            return jsonify(resp.json())
+        return jsonify({"error": "Failed to fetch video models"}), resp.status_code
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/video/capabilities", methods=["GET"])
+def video_capabilities_api():
+    """Report video generation capabilities.
+
+    Proxies to the Alpaca proxy's /v1/videos/capabilities endpoint.
+    """
+    import requests
+    try:
+        proxy_url = os.getenv("ALPACA_PROXY_URL")
+        if not proxy_url:
+            return jsonify({"error": "ALPACA_PROXY_URL environment variable is not set"}), 500
+        proxy_url = proxy_url.strip()
+        if not proxy_url:
+            return jsonify({"error": "ALPACA_PROXY_URL environment variable is empty"}), 500
+        resp = requests.get(f"{proxy_url}/v1/videos/capabilities", timeout=5)
+        if resp.status_code == 200:
+            return jsonify(resp.json())
+        return jsonify({"error": "Failed to fetch video capabilities"}), resp.status_code
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/video/generate", methods=["POST"])
+def video_generate_api():
+    """Generate video or GIF via the Alpaca proxy.
+
+    Supports text-to-video, reference-image motion, and AI motion stitching
+    from ordered keyframes. Output format can be video or GIF.
+    """
+
+    import requests
+
+    try:
+        payload = request.get_json(force=True) or {}
+        output_format = payload.get("output_format", "video")
+        model = payload.get("model", "")
+
+        # Extract parameters from payload
+        init_image = payload.get("init_image")
+        end_image = payload.get("end_image")
+        frames = payload.get("frames", 30)
+        fps = payload.get("fps", 8)
+        size = payload.get("size")
+        seed = payload.get("seed", "")
+        temporal_tiling = payload.get("temporal_tiling", 0)
+
+        # Build JSON payload for the proxy
+        # Forward as JSON (proxy parses via await request.json(), not multipart)
+        json_payload = {
+            "model": model,
+            "prompt": payload.get("prompt", ""),
+            "output_format": output_format,
+            "frames": frames,
+            "fps": fps,
+            "seed": seed if seed else "",
+            "temporal_tiling": temporal_tiling,
+        }
+        if size is not None:
+            json_payload["size"] = size
+        ref_images = payload.get("ref_images", [])
+        if ref_images:
+            json_payload["ref_images"] = ref_images
+        if init_image is not None:
+            json_payload["init_image"] = init_image
+        if end_image is not None:
+            json_payload["end_image"] = end_image
+        keyframes = payload.get("keyframes", [])
+        if keyframes:
+            json_payload["keyframes"] = keyframes
+        ref_audios = payload.get("ref_audios", [])
+        if ref_audios:
+            json_payload["ref_audios"] = ref_audios
+
+        proxy_url = os.getenv("ALPACA_PROXY_URL")
+        if not proxy_url:
+            return jsonify({"error": "ALPACA_PROXY_URL environment variable is not set"}), 500
+        proxy_url = proxy_url.strip()
+        if not proxy_url:
+            return jsonify({"error": "ALPACA_PROXY_URL environment variable is empty"}), 500
+        resp = requests.post(f"{proxy_url}/v1/videos/generations", json=json_payload, timeout=300)
+        return jsonify(resp.json()), resp.status_code
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+# --------------------------------------------------------------------------- saved video clips storage
+# Same directory the proxy writes finished clips into (alpaca-proxy.py
+# video_clips_dir): DATA_DIR/video_clips. Both containers mount ./data at
+# /app/data with WORKDIR /app, so the dashboard and the proxy share one
+# clips store and the saved-clips gallery can serve what the proxy saved.
+VIDEO_CLIPS_DIR = Path(os.getenv("DATA_DIR", "data")) / "video_clips"
+
+def _safe_clip_path(filename: str) -> Path | None:
+    """Validate and return a safe clip path, or None if unsafe.
+
+    The extension survives sanitising (clips are named ``stem-id.mp4``), while
+    separators, dots-only names and anything resolving outside the clips
+    directory are rejected. The base is resolved first so a relative DATA_DIR
+    still matches the absolute candidate.
+    """
+    if not filename or "\x00" in filename or "/" in filename or "\\" in filename:
+        return None
+    safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "", filename)
+    if not safe_name or safe_name.startswith(".") or ".." in safe_name:
+        return None
+    base = VIDEO_CLIPS_DIR.resolve()
+    target = (base / safe_name).resolve()
+    if target.parent != base or not target.is_file():
+        return None
+    return target
+
+@app.route("/api/video/clips", methods=["GET"])
+def video_clips_list():
+    """List all saved video clips."""
+    clips = []
+    try:
+        VIDEO_CLIPS_DIR.mkdir(parents=True, exist_ok=True)
+        for p in sorted(VIDEO_CLIPS_DIR.iterdir()):
+            if p.is_file() and p.suffix in (".mp4", ".webm", ".gif"):
+                clips.append({"filename": p.name, "url": f"/api/video/clips/{p.name}", "size": p.stat().st_size})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+    return jsonify({"clips": clips})
+
+@app.route("/api/video/clips/<filename>", methods=["GET", "DELETE"])
+def video_clip_serve_delete(filename):
+    """Serve or delete a saved video clip."""
+    target = _safe_clip_path(filename)
+    if target is None or not target.exists():
+        return jsonify({"error": "Clip not found"}), 404
+    if request.method == "DELETE":
+        try:
+            target.unlink()
+            return jsonify({"deleted": True})
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+    # Serve the clip inline by default so <video>/ can render it; use
+    # ?download=1 to force a download (Content-Disposition: attachment).
+    mime, _ = mimetypes.guess_type(str(target))
+    if mime is None:
+        mime = "application/octet-stream"
+    try:
+        with open(target, "rb") as f:
+            data = f.read()
+        download = request.args.get("download", "0") == "1"
+        headers = {}
+        if download:
+            headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        return Response(data, mimetype=mime, headers=headers)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
 # ═══════════════════════════════ IMAGE ANIMATION ═══════════════════════════════
 # Seeding does not animate. A still image model has no temporal state, so the
 # same prompt at two seeds gives two unrelated pictures - not two frames of one

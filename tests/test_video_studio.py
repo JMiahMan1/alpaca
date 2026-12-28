@@ -1,0 +1,1401 @@
+"""Hermetic tests for the Video Studio feature.
+
+Covers:
+  - sd-entrypoint.sh video+audio companion flag generation
+  - alpaca-proxy.py /v1/videos/* routes (generation, models, capabilities)
+  - web/app.py /api/video/* routes and Video Studio UI markup
+  - No live GPU or network sockets - the proxy module is loaded from disk and
+    every upstream call is mocked.
+
+The proxy lives in ``alpaca-proxy.py`` (a hyphen, so it is not importable as
+``alpaca_proxy``); it is loaded here with importlib under the alias the tests
+use. The web layer imports flask; those tests are skipped when flask is
+not installed (pytest.importorskip).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+# ---------------------------------------------------------------------------
+# Load alpaca-proxy.py as a module (hyphenated filename needs importlib)
+# ---------------------------------------------------------------------------
+
+
+def _load_proxy_module():
+    spec = importlib.util.spec_from_file_location("alpaca_proxy", REPO_ROOT / "alpaca-proxy.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["alpaca_proxy"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture(scope="module")
+def proxy():
+    return _load_proxy_module()
+
+
+@pytest.fixture()
+def proxy_client(proxy):
+    from fastapi.testclient import TestClient
+
+    return TestClient(proxy.app)
+
+
+# ---------------------------------------------------------------------------
+# 1. sd-entrypoint.sh video+audio companion flag generation
+# ---------------------------------------------------------------------------
+
+ENTRYPOINT = (REPO_ROOT / "sd-entrypoint.sh").read_text(encoding="utf-8")
+
+
+def test_sd_entrypoint_reads_video_audio_companion_fields():
+    """The entrypoint reads the video+audio companion fields from the active model config."""
+    for field in ("audio_vae_path", "audio_encoder", "embeddings_connectors"):
+        assert field in ENTRYPOINT, f"sd-entrypoint.sh never reads {field!r} from the model config"
+
+
+def test_sd_entrypoint_passes_video_audio_flags_to_the_binary():
+    """Each companion field becomes its sd-server flag on the command line."""
+    assert 'CMD+=("--audio-vae" "$AUDIO_VAE_PATH")' in ENTRYPOINT
+    assert 'CMD+=("--audio-encoder" "$AUDIO_ENCODER")' in ENTRYPOINT
+    assert 'CMD+=("--embeddings-connectors" "$EMBEDDINGS_CONNECTORS")' in ENTRYPOINT
+
+
+def test_sd_entrypoint_audio_flag_parsing_roundtrip(tmp_path):
+    """Drive the real sd-entrypoint.sh and confirm it builds the audio companion flags."""
+    import os
+    import subprocess
+
+    # Create real placeholder files so the entrypoint's existence checks pass.
+    model_file = tmp_path / "test.gguf"
+    model_file.write_bytes(b"fake")
+    audio_vae_file = tmp_path / "audio_vae.gguf"
+    audio_vae_file.write_bytes(b"fake")
+
+    profile = {
+        "model_path": str(model_file),
+        "audio_vae_path": str(audio_vae_file),
+        "audio_encoder": "musegen",
+        "embeddings_connectors": "qwen2_vl",
+    }
+    config_path = tmp_path / "sd_active_model.json"
+    config_path.write_text(json.dumps(profile), encoding="utf-8")
+
+    # Fake sd-server binary: exits 0 and reports no devices (so no extra backend flags).
+    fake_bin = tmp_path / "sd-server"
+    fake_bin.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--list-devices" ]; then exit 0; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(0o755)
+
+    # Run the real entrypoint script, but intercept only the binary resolution and
+    # the final exec so we can capture the CMD array it built. All parsing and flag
+    # construction logic comes from the real sd-entrypoint.sh.
+    real_script = (REPO_ROOT / "sd-entrypoint.sh").read_text(encoding="utf-8")
+    harness = real_script
+    # Allow test to supply CONFIG_FILE and router dir without touching host paths.
+    harness = harness.replace(
+        'CONFIG_FILE="/router-models/sd_active_model.json"',
+        'CONFIG_FILE="${CONFIG_FILE:-/router-models/sd_active_model.json}"',
+        1,
+    )
+    harness = harness.replace(
+        "mkdir -p /router-models/companions/lora /models/companions 2>/dev/null || true\n"
+        "chmod -R 777 /router-models /models 2>/dev/null || true",
+        'ROUTER_MODELS_DIR="${ROUTER_MODELS_DIR:-/router-models}"\n'
+        'MODELS_DIR="${MODELS_DIR:-/models}"\n'
+        'mkdir -p "$ROUTER_MODELS_DIR/companions/lora" "$MODELS_DIR/companions" 2>/dev/null || true\n'
+        'chmod -R 777 "$ROUTER_MODELS_DIR" "$MODELS_DIR" 2>/dev/null || true',
+        1,
+    )
+    # Allow a test-supplied binary to bypass hardware/build discovery.
+    harness = harness.replace(
+        'BINARY_PATH="$BUILD_DIR/bin/sd-server"',
+        'BINARY_PATH="$BUILD_DIR/bin/sd-server"\n'
+        'if [ -n "${SD_TEST_BINARY:-}" ] && [ -x "${SD_TEST_BINARY}" ]; then BINARY_PATH="$SD_TEST_BINARY"; SD_TEST_MODE=1; fi',
+        1,
+    )
+    harness = harness.replace(
+        'if [ -x "/sd.cpp/bin/sd-server" ]; then',
+        'if [ -n "${SD_TEST_MODE:-}" ]; then\n'
+        '    echo "[sd-entrypoint] Using test binary at $BINARY_PATH. Skipping compilation."\n'
+        'elif [ -x "/sd.cpp/bin/sd-server" ]; then',
+        1,
+    )
+    # Capture the CMD array instead of executing the server.
+    harness = harness.replace(
+        '# Run sd-server in the foreground but trap its exit so a failed model load\n'
+        '# (e.g. incompatible GGUF) drops the container into an idle loop instead of\n'
+        '# exiting and crash-looping under `restart: always`.\n'
+        'set +e\n'
+        '"${CMD[@]}" &\n'
+        'SD_PID=$!\n'
+        'wait "$SD_PID"\n'
+        'SD_RC=$?\n'
+        'set -e\n'
+        'if [ "$SD_RC" -ne 0 ]; then\n'
+        '    echo "[sd-entrypoint] sd-server exited with code $SD_RC. Entering idle loop (model may be incompatible or missing)."\n'
+        '    idle 30\n'
+        'fi',
+        'if [ -n "${SD_TEST_CMD_OUT:-}" ]; then printf \'%s\\n\' "${CMD[@]}" > "$SD_TEST_CMD_OUT"; exit 0; fi\n'
+        'set +e\n'
+        '"${CMD[@]}" &\n'
+        'SD_PID=$!\n'
+        'wait "$SD_PID"\n'
+        'SD_RC=$?\n'
+        'set -e\n'
+        'if [ "$SD_RC" -ne 0 ]; then\n'
+        '    echo "[sd-entrypoint] sd-server exited with code $SD_RC. Entering idle loop (model may be incompatible or missing)."\n'
+        '    idle 30\n'
+        'fi',
+        1,
+    )
+
+    harness_path = tmp_path / "sd-entrypoint-harness.sh"
+    harness_path.write_text(harness, encoding="utf-8")
+    harness_path.chmod(0o755)
+
+    cmd_out = tmp_path / "cmd.txt"
+    router_dir = tmp_path / "router-models"
+    models_dir = tmp_path / "models"
+    router_dir.mkdir()
+    models_dir.mkdir()
+    env = os.environ.copy()
+    env.update(
+        {
+            "CONFIG_FILE": str(config_path),
+            "ROUTER_MODELS_DIR": str(router_dir),
+            "MODELS_DIR": str(models_dir),
+            "SD_TEST_BINARY": str(fake_bin),
+            "SD_TEST_CMD_OUT": str(cmd_out),
+            # Prevent host-side side effects from the real script.
+            "SD_CPU_THREADS": "2",
+        }
+    )
+    result = subprocess.run(
+        ["bash", str(harness_path)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert result.returncode == 0, f"entrypoint failed:\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert cmd_out.exists(), f"CMD was not captured.\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+    cmd_lines = cmd_out.read_text(encoding="utf-8").splitlines()
+    # Confirm the real script parsed the config and built the audio flags.
+    assert "--audio-vae" in cmd_lines
+    assert cmd_lines[cmd_lines.index("--audio-vae") + 1] == str(audio_vae_file)
+    assert "--audio-encoder" in cmd_lines
+    assert cmd_lines[cmd_lines.index("--audio-encoder") + 1] == "musegen"
+    assert "--embeddings-connectors" in cmd_lines
+    assert cmd_lines[cmd_lines.index("--embeddings-connectors") + 1] == "qwen2_vl"
+    # The model path from config is also threaded through.
+    assert str(model_file) in cmd_lines
+
+
+def test_sd_entrypoint_keeps_multi_gpu_backend_default():
+    """Video models must not be pinned to one card: the all-devices backend stays."""
+    assert "--backend diffusion=$all,te=$all,vae=$largest" in ENTRYPOINT
+
+
+# ---------------------------------------------------------------------------
+# 2. Native video parameter handling (pure functions in alpaca-proxy.py)
+# ---------------------------------------------------------------------------
+
+
+def test_extract_sd_video_native_params_coerces_and_nests(proxy):
+    native = proxy.extract_sd_video_native_params(
+        {
+            "prompt": "a cat walking",
+            "frames": "30",
+            "fps": "8",
+            "seed": "1337",
+            "temporal_tiling": "2",
+            "steps": 25,
+            "sampler": "euler_a",
+            "negative_prompt": "blurry",
+            "output_format": "gif",
+        }
+    )
+    assert native["frames"] == 30
+    assert native["fps"] == 8
+    assert native["seed"] == 1337
+    assert native["temporal_tiling"] == 2
+    assert native["sample_params"]["sample_steps"] == 25
+    assert native["sample_params"]["sample_method"] == "euler_a"
+    assert native["negative_prompt"] == "blurry"
+    assert native["output_format"] == "gif"
+
+
+def test_extract_sd_video_native_params_skips_empty_and_bad(proxy):
+    native = proxy.extract_sd_video_native_params({"seed": "", "frames": None, "fps": "abc", "prompt": "x"})
+    assert native == {}
+
+
+def test_apply_sd_video_native_params_embeds_and_preserves(proxy):
+    prompt = proxy.apply_sd_video_native_params("a cat walking", {"sample_params": {"sample_steps": 30}})
+    assert prompt.startswith("a cat walking")
+    assert "<sd_cpp_extra_args>" in prompt
+    block = json.loads(prompt.split("<sd_cpp_extra_args>")[1].split("</sd_cpp_extra_args>")[0])
+    assert block["sample_params"]["sample_steps"] == 30
+
+    # An existing explicit block wins on conflicts and is not duplicated.
+    prompt2 = proxy.apply_sd_video_native_params("walk<sd_cpp_extra_args>{\"seed\":7}</sd_cpp_extra_args>", {"seed": 9})
+    assert prompt2.count("<sd_cpp_extra_args>") == 1
+    block2 = json.loads(prompt2.split("<sd_cpp_extra_args>")[1].split("</sd_cpp_extra_args>")[0])
+    assert block2["seed"] == 7
+
+
+# ---------------------------------------------------------------------------
+# 3. Proxy /v1/videos/* routes (hermetic: mocked client_sd_httpx, no sd-server)
+# ---------------------------------------------------------------------------
+
+
+def _mock_sd_client(proxy, monkeypatch, post_response=None, post_status=200, caps=None, job_response=None):
+    client = MagicMock()
+
+    async def _get(url, **kwargs):
+        if url.endswith("/sdcpp/v1/capabilities") and caps is not None:
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = caps
+            return resp
+        if "/sdcpp/v1/jobs/" in url:
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = job_response if job_response is not None else post_response
+            return resp
+        raise RuntimeError("no sd-server in tests")
+
+    async def _post(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = post_status
+        if post_status >= 400:
+            resp.text = "upstream failure"
+        else:
+            resp.json.return_value = post_response
+        return resp
+
+    client.get = AsyncMock(side_effect=_get)
+    client.post = AsyncMock(side_effect=_post)
+    monkeypatch.setattr(proxy, "client_sd_httpx", client)
+    return client
+
+
+@pytest.fixture()
+def stub_sd_load(proxy, monkeypatch):
+    """Skip the real model load / request bookkeeping in generation tests."""
+
+    async def _noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(proxy, "ensure_sd_model_loaded", _noop)
+    monkeypatch.setattr(proxy, "let_people_go_first", _noop)
+    monkeypatch.setattr(proxy, "register_active_request", MagicMock())
+    monkeypatch.setattr(proxy, "complete_active_request", MagicMock())
+
+
+def test_list_video_models_returns_data(proxy_client, proxy, monkeypatch):
+    client = _mock_sd_client(proxy, monkeypatch, post_response={"data": [{"id": "test-model"}]})
+
+    async def _get_models(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"data": [{"id": "ltx-2", "object": "model"}]}
+        return resp
+
+    client.get = AsyncMock(side_effect=_get_models)
+    resp = proxy_client.get("/v1/videos/models")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "data" in data
+    assert data["data"][0]["id"] == "ltx-2"
+
+
+def test_get_video_capabilities_native(proxy_client, proxy, monkeypatch):
+    _mock_sd_client(
+        proxy,
+        monkeypatch,
+        caps={"output_formats": ["video", "gif"], "max_frames": 240, "temporal_tiling": True},
+    )
+    resp = proxy_client.get("/v1/videos/capabilities")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["native"] is True
+    assert "video" in data["output_formats"]
+    assert "gif" in data["output_formats"]
+
+
+def test_get_video_capabilities_unavailable_is_503(proxy_client, proxy, monkeypatch):
+    _mock_sd_client(proxy, monkeypatch, caps=None)
+    resp = proxy_client.get("/v1/videos/capabilities")
+    assert resp.status_code == 503
+    assert resp.json()["native"] is False
+
+
+@pytest.mark.parametrize("output_format", ["video", "gif"])
+def test_generate_video_forwards_payload_and_format(proxy_client, proxy, monkeypatch, stub_sd_load, output_format):
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-123", "object": "video", "status": "completed", "data": [{"b64_json": "fake"}]},
+    )
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2",
+            "prompt": "a person walking",
+            "output_format": output_format,
+            "frames": 30,
+            "fps": 8,
+            "size": "512x512",
+            "seed": 1337,
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.json()["data"][0]["b64_json"] == "fake"
+
+    call = client.post.call_args
+    # The native sd.cpp job endpoint; sd-server has no OpenAI-shaped video route.
+    assert call.args[0].endswith("/sdcpp/v1/vid_gen")
+    forwarded = call.kwargs["json"]
+    assert forwarded["output_format"] == output_format
+    assert forwarded["model"] == "ltx-2"
+    # Quality fields travel inside the prompt's native block sd-server reads.
+    assert forwarded["prompt"].startswith("a person walking")
+    assert "<sd_cpp_extra_args>" in forwarded["prompt"]
+    block = json.loads(forwarded["prompt"].split("<sd_cpp_extra_args>")[1].split("</sd_cpp_extra_args>")[0])
+    assert block["seed"] == 1337
+    assert block["frames"] == 30
+
+
+def test_generate_video_polls_native_job(proxy_client, proxy, monkeypatch, stub_sd_load):
+    """A queued job is followed at /sdcpp/v1/jobs/{id} until it completes."""
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "job-9", "status": "queued"},
+        job_response={"id": "job-9", "status": "completed", "data": [{"b64_json": "fake"}]},
+    )
+    resp = proxy_client.post("/v1/videos/generations", json={"model": "m", "prompt": "x"})
+    assert resp.status_code == 200
+    assert resp.json()["data"][0]["b64_json"] == "fake"
+    # The submit went to vid_gen and the job was polled by id.
+    assert client.post.call_args.args[0].endswith("/sdcpp/v1/vid_gen")
+    polled = [call.args[0] for call in client.get.call_args_list if "/sdcpp/v1/jobs/" in call.args[0]]
+    assert polled and polled[0].endswith("/sdcpp/v1/jobs/job-9")
+
+
+def test_generate_video_forwards_reference_and_keyframe_inputs(proxy_client, proxy, monkeypatch, stub_sd_load):
+    """Ordered keyframes become adjacent init_image/end_image pairs; refs and audio pass through."""
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-1", "status": "completed", "data": [{"b64_json": "fake"}]},
+    )
+    keyframes = [
+        "data:image/png;base64,AAAA",
+        "data:image/png;base64,BBBB",
+        "data:image/png;base64,CCCC",
+    ]
+    payload = {
+        "model": "wan2.2-i2v",
+        "prompt": "the subject turns around",
+        "ref_images": ["data:image/png;base64,DDDD"],
+        "ref_audios": ["data:audio/wav;base64,EEEE"],
+        "keyframes": keyframes,
+        "output_format": "gif",
+    }
+    resp = proxy_client.post("/v1/videos/generations", json=payload)
+    assert resp.status_code == 200
+    # Three keyframes stitch into two adjacent-pair segments, one job each.
+    assert client.post.call_count == 2
+    first, second = (call.kwargs["json"] for call in client.post.call_args_list)
+    assert first["init_image"] == keyframes[0]
+    assert first["end_image"] == keyframes[1]
+    assert second["init_image"] == keyframes[1]
+    assert second["end_image"] == keyframes[2]
+    # Identity references and reference audio ride along on every segment.
+    for forwarded in (first, second):
+        assert forwarded["ref_images"] == payload["ref_images"]
+        assert forwarded["ref_audios"] == payload["ref_audios"]
+        # The keyframe list itself is the stitch plan, never a native field.
+        assert "keyframes" not in forwarded
+
+
+def test_generate_video_single_init_end_pair_is_one_take(proxy_client, proxy, monkeypatch, stub_sd_load):
+    """Without keyframes the init/end pair goes out as one job, untouched."""
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-1", "status": "completed", "data": [{"url": "/tmp/v.mp4"}]},
+    )
+    payload = {
+        "model": "wan2.2-flf2v",
+        "prompt": "the subject turns around",
+        "init_image": "data:image/png;base64,AAAA",
+        "end_image": "data:image/png;base64,BBBB",
+        "ref_audios": ["data:audio/wav;base64,CCCC"],
+    }
+    resp = proxy_client.post("/v1/videos/generations", json=payload)
+    assert resp.status_code == 200
+    assert client.post.call_count == 1
+    forwarded = client.post.call_args.kwargs["json"]
+    assert forwarded["init_image"] == payload["init_image"]
+    assert forwarded["end_image"] == payload["end_image"]
+    assert forwarded["ref_audios"] == payload["ref_audios"]
+
+
+def test_generate_video_upstream_error_is_502(proxy_client, proxy, monkeypatch, stub_sd_load):
+    _mock_sd_client(proxy, monkeypatch, post_status=500)
+    resp = proxy_client.post("/v1/videos/generations", json={"model": "m", "prompt": "x"})
+    assert resp.status_code == 502
+
+
+def test_generate_video_releases_gpu_slot_afterwards(proxy_client, proxy, monkeypatch, stub_sd_load):
+    """GPU arbitration: the sd execution lock and the request counter are released after a request."""
+    _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-1", "status": "completed", "data": [{"b64_json": "fake"}]},
+    )
+    resp = proxy_client.post("/v1/videos/generations", json={"model": "m", "prompt": "x"})
+    assert resp.status_code == 200
+    assert not proxy.sd_execution_lock.locked()
+    assert proxy.active_sd_requests == 0
+
+
+def test_plan_motion_stitch_pairs_adjacent_keyframes(proxy):
+    """N ordered keyframes become N-1 start->end segments, in order."""
+    segments = proxy.plan_motion_stitch(["data:image/png;base64,AAAA", "data:image/png;base64,BBBB", "data:image/png;base64,CCCC"])
+    assert len(segments) == 2
+    assert segments[0]["init_image"] == "data:image/png;base64,AAAA"
+    assert segments[0]["end_image"] == "data:image/png;base64,BBBB"
+    assert segments[1]["init_image"] == "data:image/png;base64,BBBB"
+    assert segments[1]["end_image"] == "data:image/png;base64,CCCC"
+    # One keyframe (or none) is not a stitch: the caller falls back to init/end.
+    assert proxy.plan_motion_stitch(["data:image/png;base64,AAAA"]) == []
+    assert proxy.plan_motion_stitch([]) == []
+
+
+def test_stitch_frame_lists_drops_boundary_duplicates(proxy):
+    """Each clip repeats the previous clip's last frame; the seam frame is emitted once."""
+    stitched = proxy.stitch_frame_lists([[1, 2, 3], [3, 4, 5], [5, 6]])
+    assert stitched == [1, 2, 3, 4, 5, 6]
+    # Empty and None clips contribute nothing and never break the chain.
+    assert proxy.stitch_frame_lists([[], None, [1, 2]]) == [1, 2]
+    assert proxy.stitch_frame_lists([]) == []
+
+
+# ---------------------------------------------------------------------------
+# 3b. Regression guards for review findings (fixup-round-2 points 1-6)
+# ---------------------------------------------------------------------------
+
+
+def test_leave_picture_server_defined_once_and_not_a_stub():
+    """Review finding: a second pass-body _leave_picture_server shadowed the real GPU release.
+
+    The stub must never come back: exactly one definition may exist, and it must
+    actually unload the sd model instead of being a no-op callback.
+    """
+    import ast
+
+    source = (REPO_ROOT / "alpaca-proxy.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    defs = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)) and node.name == "_leave_picture_server"
+    ]
+    assert len(defs) == 1, f"expected exactly one _leave_picture_server, found {len(defs)}"
+    body = defs[0].body
+    assert not (len(body) == 1 and isinstance(body[0], ast.Pass)), "_leave_picture_server is a pass stub again"
+    called = {
+        node.func.id
+        for node in ast.walk(defs[0])
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert "_unload_sd_now" in called, "_leave_picture_server no longer releases the sd model"
+
+
+def test_proxy_video_routes_use_native_sd_server_endpoints():
+    """Review finding: the proxy posted to /v1/videos/generations on sd-server and never polled.
+
+    Video submit and job polling must use the native /sdcpp/v1/* routes; the
+    OpenAI-shaped /v1/videos/* paths exist only as the proxy's own API surface.
+    """
+    import re
+
+    source = (REPO_ROOT / "alpaca-proxy.py").read_text(encoding="utf-8")
+    # Native submit and job polling are present.
+    assert 'f"{sd_url}/sdcpp/v1/vid_gen"' in source
+    assert 'f"{sd_url}/sdcpp/v1/jobs/{job_id}"' in source
+    # No outbound sd-server POST targets an OpenAI-shaped video route.
+    outbound = re.findall(r'client_sd_httpx\.post\(\s*(f?"[^"]*")', source)
+    assert outbound, "no client_sd_httpx.post call sites found; this guard is stale"
+    for url in outbound:
+        assert "/v1/videos" not in url, f"proxy posts to sd-server {url}; only native /sdcpp/v1/* video routes are valid"
+
+
+def test_stitch_takes_gif_output_encodes_animated_gif(proxy, monkeypatch, tmp_path):
+    """Review finding: GIF output was missing; output_format gif must encode one animated GIF.
+
+    Several takes whose blobs are PNG frames stitch into a single frame list
+    (boundary duplicates dropped) and encode into one animated GIF on disk.
+    """
+    import base64
+    import io
+
+    pytest.importorskip("PIL", reason="GIF stitching needs Pillow")
+    from PIL import Image
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+
+    def _png_b64(color):
+        buf = io.BytesIO()
+        Image.new("RGB", (16, 16), color).save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    takes = [
+        ([{"b64_json": _png_b64((255, 0, 0))}], {"id": "take-1"}),
+        ([{"b64_json": _png_b64((0, 255, 0))}], {"id": "take-2"}),
+    ]
+    result = proxy._stitch_takes(takes, "wan2.2-flf2v", "gif", 8)
+    assert result["stitched"] is True
+    assert result["segments"] == 2
+    item = result["data"][0]
+    assert item["mime"] == "image/gif"
+    raw = base64.b64decode(item["b64_json"])
+    assert raw.startswith(b"GIF8")
+    # The clip is saved in the clips directory and is a genuine two-frame GIF.
+    saved = tmp_path / "video_clips" / item["filename"]
+    assert saved.is_file()
+    with Image.open(saved) as gif:
+        assert gif.format == "GIF"
+        assert gif.n_frames == 2
+
+
+def test_stitch_takes_video_requires_ffmpeg(proxy, monkeypatch, tmp_path):
+    """Point 6: video stitch must fail clearly when ffmpeg is missing, not return a GIF."""
+    import base64
+    import io
+
+    pytest.importorskip("PIL", reason="frame blob needs Pillow")
+    from PIL import Image
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(proxy.shutil, "which", lambda name: None)
+
+    def _png_b64(color):
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), color).save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    takes = [
+        ([{"b64_json": _png_b64((10, 20, 30))}], {"id": "v1"}),
+        ([{"b64_json": _png_b64((30, 20, 10))}], {"id": "v2"}),
+    ]
+    with pytest.raises(proxy.HTTPException) as exc:
+        proxy._stitch_takes(takes, "wan2.2-flf2v", "video", 8)
+    assert exc.value.status_code == 503
+    assert "ffmpeg" in str(exc.value.detail).lower()
+
+
+def test_generate_video_keyframes_gif_stitches_end_to_end(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    """Review finding: AI motion stitching across keyframes was missing.
+
+    Ordered keyframes become one native vid_gen job per adjacent pair; with
+    output_format gif the returned frames stitch into one animated GIF.
+    """
+    import base64
+    import io
+
+    pytest.importorskip("PIL", reason="GIF stitching needs Pillow")
+    from PIL import Image
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+
+    def _png_b64(color):
+        buf = io.BytesIO()
+        Image.new("RGB", (16, 16), color).save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    # Each take answers with a distinct frame; the GIF encoder collapses
+    # identical consecutive frames, so distinct frames keep the stitch visible.
+    blobs = [_png_b64((200, 30, 30)), _png_b64((30, 200, 30))]
+    state = {"n": 0}
+
+    async def _post_distinct(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "id": "vid-1",
+            "status": "completed",
+            "data": [{"b64_json": blobs[state["n"] % len(blobs)]}],
+        }
+        state["n"] += 1
+        return resp
+
+    client = _mock_sd_client(proxy, monkeypatch)
+    client.post = AsyncMock(side_effect=_post_distinct)
+    keyframes = [
+        "data:image/png;base64,AAAA",
+        "data:image/png;base64,BBBB",
+        "data:image/png;base64,CCCC",
+    ]
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "wan2.2-flf2v",
+            "prompt": "the subject turns around",
+            "keyframes": keyframes,
+            "output_format": "gif",
+            "fps": 8,
+        },
+    )
+    assert resp.status_code == 200
+    # One native job per adjacent keyframe pair, never an OpenAI-shaped route.
+    assert client.post.call_count == 2
+    for call in client.post.call_args_list:
+        assert call.args[0].endswith("/sdcpp/v1/vid_gen")
+    data = resp.json()
+    assert data["stitched"] is True
+    assert data["segments"] == 2
+    item = data["data"][0]
+    assert item["mime"] == "image/gif"
+    raw = base64.b64decode(item["b64_json"])
+    assert raw.startswith(b"GIF8")
+    with Image.open(io.BytesIO(raw)) as gif:
+        assert gif.format == "GIF"
+        assert gif.n_frames == 2
+
+
+def test_generate_video_forwards_size_to_vid_gen_body(proxy_client, proxy, monkeypatch, stub_sd_load):
+    """Point 1: the web bridge sends 'size'; the proxy must forward it to sd-server."""
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-1", "status": "completed", "data": [{"b64_json": "AAAA"}]},
+    )
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "wan2.2-t2v", "prompt": "a cat", "size": "768x512"},
+    )
+    assert resp.status_code == 200
+    posted = client.post.call_args.kwargs["json"]
+    assert posted["size"] == "768x512"
+
+
+def test_generate_video_single_take_persists_clip(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    """Point 2: a normal single-take generation must be saved for the clips gallery."""
+    import base64
+    import io
+
+    pytest.importorskip("PIL", reason="frame blob needs Pillow for a real PNG")
+    from PIL import Image
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), (10, 20, 30)).save(buf, format="PNG")
+    png_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-1", "status": "completed", "data": [{"b64_json": png_b64}]},
+    )
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "wan2.2-t2v", "prompt": "a cat", "output_format": "video"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    item = data["data"][0]
+    assert item.get("filename")
+    assert item.get("url", "").startswith("/api/video/clips/")
+    assert item.get("mime")
+    saved = tmp_path / "video_clips" / item["filename"]
+    assert saved.is_file()
+    assert saved.read_bytes().startswith(b"\x89PNG")
+
+
+# ---------------------------------------------------------------------------
+# 4. Web app /api/video/* bridge routes + Video Studio UI markup
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def web():
+    pytest.importorskip("flask", reason="flask is required for /api/video/* bridge tests")
+    os.environ.setdefault("ALPACA_PROXY_URL", "http://127.0.0.1:11434")
+    sys.path.insert(0, str(REPO_ROOT))
+    from web.app import app
+
+    app.config["TESTING"] = True
+    return app
+
+
+class _FakeResp:
+    def __init__(self, status_code=200, payload=None):
+        self.status_code = status_code
+        self._payload = payload or {}
+
+    def json(self):
+        return self._payload
+
+
+def test_video_models_api_forwards_to_proxy(web, monkeypatch):
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        return _FakeResp(200, {"data": [{"id": "ltx-2", "object": "model"}]})
+
+    monkeypatch.setattr("requests.get", fake_get)
+    with web.test_client() as c:
+        resp = c.get("/api/video/models")
+    assert resp.status_code == 200
+    assert resp.get_json()["data"][0]["id"] == "ltx-2"
+    assert calls and calls[0].endswith("/v1/videos/models")
+
+
+def test_video_capabilities_api_forwards_to_proxy(web, monkeypatch):
+    monkeypatch.setattr(
+        "requests.get",
+        lambda url, **kwargs: _FakeResp(200, {"native": True, "output_formats": ["video", "gif"]}),
+    )
+    with web.test_client() as c:
+        resp = c.get("/api/video/capabilities")
+    assert resp.status_code == 200
+    assert resp.get_json()["native"] is True
+
+
+def test_video_generate_api_builds_json_payload(web, monkeypatch):
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append((url, kwargs))
+        return _FakeResp(200, {"id": "vid-1", "data": [{"url": "/tmp/v.mp4"}]})
+
+    monkeypatch.setattr("requests.post", fake_post)
+    with web.test_client() as c:
+        resp = c.post(
+            "/api/video/generate",
+            json={
+                "model": "wan2.2-i2v",
+                "prompt": "AI motion stitch across keyframes",
+                "output_format": "gif",
+                "frames": 30,
+                "fps": 8,
+                "size": "768x512",
+                "seed": 1337,
+                "temporal_tiling": 2,
+                "ref_images": ["data:image/png;base64,AAAA"],
+                "keyframes": ["data:image/png;base64,BBBB", "data:image/png;base64,CCCC"],
+            },
+        )
+    assert resp.status_code == 200
+    url, kwargs = calls[0]
+    assert url.endswith("/v1/videos/generations")
+    json_body = kwargs["json"]
+    assert json_body["output_format"] == "gif"
+    assert json_body["model"] == "wan2.2-i2v"
+    assert json_body["frames"] == 30
+    assert json_body["fps"] == 8
+    # Point 3/12: the bridge forwards the user-selected size as `size`
+    # (the agreed key the proxy consumes).
+    assert json_body["size"] == "768x512"
+    assert "resolution" not in json_body
+    assert json_body["temporal_tiling"] == 2
+    assert json_body["keyframes"] == ["data:image/png;base64,BBBB", "data:image/png;base64,CCCC"]
+    assert json_body["ref_images"] == ["data:image/png;base64,AAAA"]
+
+
+def test_video_generate_api_roundtrip_resolution_forwards_to_proxy(web, monkeypatch):
+    """Point 12: round-trip assertion that the forwarded body carries the
+    requested size so the user-selected size control reaches sd-server."""
+    captured = {}
+
+    def fake_post(url, **kwargs):
+        captured["json"] = kwargs.get("json")
+        return _FakeResp(200, {"id": "vid-rt", "data": [{"url": "/tmp/v.mp4"}]})
+
+    monkeypatch.setattr("requests.post", fake_post)
+    with web.test_client() as c:
+        resp = c.post(
+            "/api/video/generate",
+            json={
+                "model": "wan2.2-i2v",
+                "prompt": "round-trip resolution check",
+                "output_format": "video",
+                "frames": 24,
+                "fps": 12,
+                "size": "1024x576",
+                "seed": 42,
+                "temporal_tiling": 1,
+            },
+        )
+    assert resp.status_code == 200
+    assert captured["json"] is not None
+    assert captured["json"]["size"] == "1024x576"
+    assert captured["json"]["frames"] == 24
+    assert captured["json"]["fps"] == 12
+    assert captured["json"]["temporal_tiling"] == 1
+
+
+def test_video_generate_api_reports_errors(web, monkeypatch):
+    def boom(url, **kwargs):
+        raise RuntimeError("connection refused")
+
+    monkeypatch.setattr("requests.post", boom)
+    with web.test_client() as c:
+        resp = c.post("/api/video/generate", json={"prompt": "x"})
+    assert resp.status_code == 500
+    assert "error" in resp.get_json()
+
+
+def test_video_generate_api_forwards_json_not_multipart(web, monkeypatch):
+    """Review point 7: the bridge sends one JSON body, never multipart files.
+
+    The old multipart forward (data=form_data, files=files with 3-tuple
+    values) made the proxy answer HTTP 400. The JSON body must carry the
+    base64/data-URL strings for init_image, end_image, ref_audios and keep
+    the numeric frames/fps/temporal_tiling knobs numeric.
+    """
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append((url, kwargs))
+        return _FakeResp(200, {"id": "vid-2", "data": []})
+
+    monkeypatch.setattr("requests.post", fake_post)
+    with web.test_client() as c:
+        resp = c.post(
+            "/api/video/generate",
+            json={
+                "model": "wan2.2-flf2v",
+                "prompt": "motion",
+                "init_image": "data:image/png;base64,AAAA",
+                "end_image": "data:image/png;base64,BBBB",
+                "ref_audios": ["data:audio/wav;base64,CCCC"],
+                "frames": 24,
+                "fps": 12,
+                "temporal_tiling": 1,
+            },
+        )
+    assert resp.status_code == 200
+    url, kwargs = calls[0]
+    assert url.endswith("/v1/videos/generations")
+    # One JSON body; no multipart form/files kwargs at all.
+    assert "json" in kwargs
+    assert "files" not in kwargs
+    assert "data" not in kwargs
+    body = kwargs["json"]
+    assert body["init_image"] == "data:image/png;base64,AAAA"
+    assert body["end_image"] == "data:image/png;base64,BBBB"
+    assert body["ref_audios"] == ["data:audio/wav;base64,CCCC"]
+    # Numeric knobs stay numeric.
+    assert body["frames"] == 24
+    assert body["fps"] == 12
+    assert body["temporal_tiling"] == 1
+
+
+def test_video_routes_require_alpaca_proxy_url_env(web, monkeypatch):
+    """Review point 9: the env var is the only proxy source; no silent fallback.
+
+    Unset or blank ALPACA_PROXY_URL must fail with a clear 500 naming the
+    variable, and no network call may happen instead of a hardcoded default.
+    """
+    import re as _re
+
+    source = (REPO_ROOT / "web" / "app.py").read_text(encoding="utf-8")
+    # No os.getenv("ALPACA_PROXY_URL", <default>) anywhere in the app.
+    assert not _re.search(r'os\.getenv\(\s*"ALPACA_PROXY_URL"\s*,', source)
+
+    def no_network(*args, **kwargs):
+        raise AssertionError("network call must not happen without ALPACA_PROXY_URL")
+
+    monkeypatch.setattr("requests.get", no_network)
+    monkeypatch.setattr("requests.post", no_network)
+    with web.test_client() as c:
+        for path in ("/api/video/models", "/api/video/capabilities"):
+            monkeypatch.delenv("ALPACA_PROXY_URL", raising=False)
+            resp = c.get(path)
+            assert resp.status_code == 500
+            assert "ALPACA_PROXY_URL" in resp.get_json()["error"]
+        monkeypatch.setenv("ALPACA_PROXY_URL", "   ")
+        resp = c.get("/api/video/models")
+        assert resp.status_code == 500
+        assert "ALPACA_PROXY_URL" in resp.get_json()["error"]
+        resp = c.post("/api/video/generate", json={"prompt": "x"})
+        assert resp.status_code == 500
+        assert "ALPACA_PROXY_URL" in resp.get_json()["error"]
+
+
+def test_video_clips_list_serve_and_delete(web, tmp_path, monkeypatch):
+    """The saved-clips gallery backend: list, serve, and delete real files."""
+    import web.app as web_app
+
+    monkeypatch.setattr(web_app, "VIDEO_CLIPS_DIR", tmp_path)
+    (tmp_path / "clip-1.mp4").write_bytes(b"fakevideo")
+    with web.test_client() as c:
+        resp = c.get("/api/video/clips")
+        assert resp.status_code == 200
+        clips = resp.get_json()["clips"]
+        assert any(item["filename"] == "clip-1.mp4" for item in clips)
+
+        resp = c.get("/api/video/clips/clip-1.mp4")
+        assert resp.status_code == 200
+        assert resp.data == b"fakevideo"
+
+        resp = c.delete("/api/video/clips/clip-1.mp4")
+        assert resp.status_code == 200
+        assert resp.get_json()["deleted"] is True
+        assert not (tmp_path / "clip-1.mp4").exists()
+
+
+def test_video_clips_missing_and_unsafe_names_are_404(web, tmp_path, monkeypatch):
+    """Unknown clips and names that sanitize away never reach the filesystem."""
+    import web.app as web_app
+
+    monkeypatch.setattr(web_app, "VIDEO_CLIPS_DIR", tmp_path)
+    with web.test_client() as c:
+        assert c.get("/api/video/clips/nope.mp4").status_code == 404
+        assert c.delete("/api/video/clips/nope.mp4").status_code == 404
+        # Path separators and dots are stripped; the empty name is rejected.
+        assert c.get("/api/video/clips/..").status_code in (404, 400)
+
+
+def test_safe_clip_path_accepts_hex_names_and_rejects_separators(web, tmp_path, monkeypatch):
+    """Point 3: clip names with hex chars (0-9, a-f) must resolve; real separators must not.
+
+    The proxy saves clips as {stem}-{uuid4().hex[:10]}.mp4, so names containing
+    '0' or 'x' must be accepted. Only NUL and path separators are unsafe.
+    """
+    import web.app as web_app
+
+    monkeypatch.setattr(web_app, "VIDEO_CLIPS_DIR", tmp_path)
+    # A realistic proxy-saved name (hex contains 0 and letters).
+    good = "wan2-2-t2v-0a1b2c3d4e.mp4"
+    (tmp_path / good).write_bytes(b"ok")
+    resolved = web_app._safe_clip_path(good)
+    assert resolved is not None
+    assert resolved == (tmp_path / good).resolve()
+    # Other names that legitimately contain 'x' or '0'.
+    for name in ("clip-0.mp4", "render-2026.gif", "a-x.webm"):
+        (tmp_path / name).write_bytes(b"x")
+        assert web_app._safe_clip_path(name) == (tmp_path / name).resolve(), name
+    # Real separators / traversal still rejected.
+    for bad in ("../x.mp4", "a/b.mp4", "a\\b.mp4", ".hidden.mp4", ""):
+        assert web_app._safe_clip_path(bad) is None, bad
+
+
+def test_video_studio_tab_and_controls_in_markup():
+    """Point 10: observable DOM behavior -- view-video is a sibling tab view and
+    its controls are nested inside it (not grepped as raw strings).
+    Uses a div-ID stack so nested divs cannot prematurely close the pane.
+    """
+    import html.parser
+
+    class VideoPaneTracker(html.parser.HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.div_stack = []  # ids of open divs, in nesting order
+            self.view_video_depth = None
+            self.controls_inside = set()
+            self.target_controls = {
+                "video-ref-files",
+                "video-keyframe-files",
+                "video-output-video",
+                "video-output-gif",
+                "video-audio-toggle",
+                "video-generate-btn",
+                "video-preview",
+                "video-progress",
+            }
+
+        def handle_starttag(self, tag, attrs):
+            attrs_dict = dict(attrs)
+            vid = attrs_dict.get("id", "")
+            if tag == "div":
+                self.div_stack.append(vid)
+                if vid == "view-video" and self.view_video_depth is None:
+                    self.view_video_depth = len(self.div_stack) - 1
+            # A control inside view-video: view-video is somewhere in the div stack.
+            if "view-video" in self.div_stack and vid in self.target_controls:
+                self.controls_inside.add(vid)
+
+        def handle_endtag(self, tag):
+            if tag == "div" and self.div_stack:
+                self.div_stack.pop()
+
+    html = (REPO_ROOT / "web" / "templates" / "index.html").read_text(encoding="utf-8")
+    tracker = VideoPaneTracker()
+    tracker.feed(html)
+    assert tracker.view_video_depth is not None, "view-video div must exist in the DOM"
+    assert len(tracker.controls_inside) == len(tracker.target_controls), (
+        f"controls missing inside view-video: {tracker.target_controls - tracker.controls_inside}"
+    )
+    # The video tab button must exist as a nav control.
+    assert 'data-tab="video"' in html
+    # view-video must be a sibling tab view at the same depth as view-podcast,
+    # view-requests, view-docs, etc. -- not nested inside another view.
+    assert tracker.view_video_depth == 3, (
+        f"view-video must be a top-level tab view at stack index 3, got {tracker.view_video_depth}"
+    )
+
+
+def test_video_generate_api_roundtrip_carries_requested_size(web, monkeypatch):
+    """Behaviour: POST /api/video/generate forwards the requested size and returns
+    the upstream payload (including mime) so the preview can use the returned MIME."""
+    captured = {}
+
+    def fake_post(url, **kwargs):
+        captured["json"] = kwargs.get("json")
+        return _FakeResp(200, {"id": "vid-rt", "data": [{"b64_json": "AAAA", "mime": "image/gif"}]})
+
+    monkeypatch.setattr("requests.post", fake_post)
+    with web.test_client() as c:
+        resp = c.post(
+            "/api/video/generate",
+            json={
+                "model": "wan2.2-i2v",
+                "prompt": "round-trip resolution check",
+                "output_format": "video",
+                "frames": 24,
+                "fps": 12,
+                "size": "1024x576",
+                "seed": 42,
+                "temporal_tiling": 1,
+            },
+        )
+    assert resp.status_code == 200
+    body = resp.get_json()
+    forwarded = captured["json"]
+    assert forwarded["size"] == "1024x576"
+    assert forwarded["frames"] == 24
+    assert forwarded["fps"] == 12
+    assert forwarded["temporal_tiling"] == 1
+    # Response is passed through so the UI can read the returned MIME.
+    assert body["data"][0]["mime"] == "image/gif"
+
+
+# ---------------------------------------------------------------------------
+# 3c. Regression guards for UI review findings (fixup-round-2 points 10-13)
+# ---------------------------------------------------------------------------
+
+
+def test_dashboard_preview_uses_returned_mime():
+    """Behaviour: execute the real generateVideo() handler with a mocked DOM and
+    fetch, then assert the preview element src is built from the returned MIME."""
+    import subprocess
+
+    js = (REPO_ROOT / "web" / "static" / "js" / "dashboard.js").read_text(encoding="utf-8")
+    start = js.index("async function generateVideo()")
+    # Brace-match to extract the function.
+    depth = 0
+    end = start
+    for i in range(start, len(js)):
+        if js[i] == "{":
+            depth += 1
+        elif js[i] == "}":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+    fn = js[start:end]
+    assert "item.mime" in fn  # sanity: we extracted the right function
+
+    harness = r"""
+const elements = {};
+function makeEl(id) {
+  return elements[id] || (elements[id] = {
+    id, value: '', textContent: '', disabled: false, style: {}, innerHTML: '',
+    files: [], dataset: {},
+    firstElementChild: { style: {} },
+    appendChild(child) { this.children = this.children || []; this.children.push(child); this.lastChild = child; },
+    addEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  });
+}
+global.document = {
+  getElementById(id) { return makeEl(id); },
+  createElement(tag) { return { tagName: tag.toUpperCase(), style: {}, set src(v){ this._src=v; }, get src(){ return this._src; }, setAttribute(){}, appendChild(){} }; },
+  querySelector() { return null; },
+};
+global.showToast = () => {};
+global.videoToast = () => {};
+global.fetch = async () => ({ ok: true, status: 200, json: async () => ({ data: [{ b64_json: 'QUJD', mime: 'image/gif' }] }) });
+const videoState = { refs: [], keyframes: [], audio: null, busy: false, lastResult: null, selectedRef: -1, selectedKeyframe: -1 };
+function videoEl(id) { return document.getElementById(id); }
+function videoSetStatus() {}
+function videoSetProgress() {}
+function videoApplyMode() {}
+const _noop = () => {};
+const videoRerenderAll = _noop;
+const videoLoadClips = async () => {};
+"""
+    harness += fn + r"""
+;(async () => {
+  // seed minimal inputs
+  document.getElementById('video-prompt').value = 'a cat';
+  document.getElementById('video-frames').value = '30';
+  document.getElementById('video-fps').value = '8';
+  document.getElementById('video-resolution').value = '512x512';
+  document.getElementById('video-seed').value = '';
+  document.getElementById('video-temporal-tiling').value = '0';
+  document.getElementById('video-mode-ai').checked = true;
+  document.getElementById('video-mode-stitch').checked = false;
+  document.getElementById('video-output-gif').checked = true;
+  document.getElementById('video-output-video').checked = false;
+  await generateVideo();
+  const preview = document.getElementById('video-preview');
+  const child = preview.lastChild;
+  const src = child ? (child._src || child.src || '') : '';
+  console.log(JSON.stringify({ src, mime: (global.videoState||videoState).lastResult && (global.videoState||videoState).lastResult.mime, childTag: child && child.tagName }));
+})().catch(e => { console.error(e); process.exit(2); });
+"""
+    proc = subprocess.run(["node", "--input-type=commonjs", "-e", harness], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, f"node harness failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    # last line of stdout is the JSON result
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    result = json.loads(lines[-1])
+    assert result["mime"] == "image/gif"
+    assert result["src"] == "data:image/gif;base64,QUJD"
+    assert result["childTag"] == "IMG"
+
+
+def test_index_html_helper_text_is_plain_not_malformed_tags():
+    # Point 11: the old `<max 4 reference images supported</div>` / `<max 8 ...>`
+    # malformed helper markup is gone; plain sentences replaced it.
+    html = (REPO_ROOT / "web" / "templates" / "index.html").read_text(encoding="utf-8")
+    assert "<max " not in html, "malformed <max ...> helper tags must not reappear"
+    assert "Up to 4 reference images supported." in html
+    assert "Up to 8 keyframes supported." in html
+
+
+def test_index_html_video_panel_is_balanced_sibling():
+    # Point 12: the Video Studio block must be a sibling of the other tab views,
+    # not nested inside view-podcast, and the document div stack must balance.
+    import html.parser
+
+    class DivTracker(html.parser.HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.depth = 0
+            self.opens = 0
+            self.closes = 0
+            self.view_depths = {}
+
+        def handle_starttag(self, tag, attrs):
+            if tag != "div":
+                return
+            self.depth += 1
+            self.opens += 1
+            vid = dict(attrs).get("id", "")
+            if vid.startswith("view-") and vid not in self.view_depths:
+                self.view_depths[vid] = self.depth - 1
+
+        def handle_endtag(self, tag):
+            if tag != "div":
+                return
+            self.depth -= 1
+            self.closes += 1
+
+    tracker = DivTracker()
+    tracker.feed((REPO_ROOT / "web" / "templates" / "index.html").read_text(encoding="utf-8"))
+    assert tracker.opens == tracker.closes, (
+        f"unbalanced div stack: {tracker.opens} opens vs {tracker.closes} closes"
+    )
+    # view-video must sit at the same nesting depth as its sibling tab views,
+    # proving it is not swallowed by view-podcast.
+    depths = {vid: tracker.view_depths.get(vid) for vid in ("view-podcast", "view-video", "view-requests", "view-docs")}
+    assert all(d is not None for d in depths.values()), f"missing tab views: {depths}"
+    assert len(set(depths.values())) == 1, f"tab views are not siblings: {depths}"
+
+
+def test_index_html_video_status_chip_has_no_ellipsis():
+    """Point 13: the video status chip must not use an ellipsis (brief char rules)."""
+    html = (REPO_ROOT / "web" / "templates" / "index.html").read_text(encoding="utf-8")
+    assert "loading video services..." not in html
+    assert "loading video services\u2026" not in html
+    # The chip keeps plain text; dashboard.js replaces it once capabilities load.
+    assert "loading video services" in html
+
+
+def test_podcast_target_words_input_restored():
+    """Point 5: the Target words input must exist so the draft handler does not throw."""
+    html = (REPO_ROOT / "web" / "templates" / "index.html").read_text(encoding="utf-8")
+    assert 'id="podcast-words"' in html
+    js = (REPO_ROOT / "web" / "static" / "js" / "dashboard.js").read_text(encoding="utf-8")
+    assert "podcast-words" in js
+
+
+def test_video_keyframe_pane_click_browse_wired():
+    """Behaviour: the keyframe pane has a file input and dropzone inside #view-video,
+    and clicking the dropzone invokes the real wired handler which calls click() on
+    the keyframe file input."""
+    import html.parser
+    import subprocess
+
+    class PaneTracker(html.parser.HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.div_stack = []
+            self.keyframe_input = None
+            self.keyframe_dropzone = None
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            vid = attrs.get("id", "")
+            if tag == "div":
+                self.div_stack.append(vid)
+            if "view-video" not in self.div_stack:
+                return
+            if tag == "input" and vid == "video-keyframe-files":
+                self.keyframe_input = attrs
+            if tag == "div" and vid == "video-keyframe-dropzone":
+                self.keyframe_dropzone = attrs
+
+        def handle_endtag(self, tag):
+            if tag == "div" and self.div_stack:
+                self.div_stack.pop()
+
+    html = (REPO_ROOT / "web" / "templates" / "index.html").read_text(encoding="utf-8")
+    tracker = PaneTracker()
+    tracker.feed(html)
+    assert tracker.keyframe_input is not None, "keyframe file input must exist inside #view-video"
+    assert tracker.keyframe_input.get("type") == "file"
+    assert "image" in (tracker.keyframe_input.get("accept") or ""), "keyframe input must accept images"
+    assert tracker.keyframe_dropzone is not None, "keyframe dropzone must exist inside #view-video"
+
+    js = (REPO_ROOT / "web" / "static" / "js" / "dashboard.js").read_text(encoding="utf-8")
+    start = js.index("function wireVideoStudio()")
+    depth = 0
+    end = start
+    for i in range(start, len(js)):
+        if js[i] == "{":
+            depth += 1
+        elif js[i] == "}":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+    fn = js[start:end]
+    assert "keyInput" in fn
+
+    harness = r"""
+const elements = {};
+function makeEl(id) {
+  return elements[id] || (elements[id] = {
+    id, value: '', textContent: '', disabled: false, style: {}, innerHTML: '',
+    files: [], dataset: {}, checked: false,
+    children: [],
+    firstElementChild: { style: {} },
+    appendChild(child) { this.children.push(child); this.lastChild = child; },
+    listeners: {},
+    addEventListener(name, fn) { (this.listeners[name] = this.listeners[name] || []).push(fn); },
+    dispatch(name, ev={}) { (this.listeners[name] || []).forEach(fn => fn({ target: this, preventDefault(){}, stopPropagation(){}, dataTransfer:{ files: [] }, ...ev })); },
+    click() { this.clicked = (this.clicked || 0) + 1; },
+    closest() { return null; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  });
+}
+global.document = {
+  getElementById(id) { return makeEl(id); },
+  createElement(tag) { return makeEl('created-' + tag + '-' + Math.random()); },
+  querySelector() { return null; },
+};
+global.showToast = () => {};
+global.videoToast = () => {};
+global.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) });
+global.loadVoiceClones = async () => {};
+const videoState = { refs: [], keyframes: [], audio: null, busy: false, lastResult: null, selectedRef: -1, selectedKeyframe: -1 };
+function videoEl(id) { return document.getElementById(id); }
+function videoSetStatus() {}
+function videoSetProgress() {}
+function videoApplyMode() {}
+function videoRerenderAll() {}
+async function videoLoadClips() {}
+async function videoFileToDataURL() { return 'data:image/png;base64,AAAA'; }
+function videoMoveSelected() {}
+function generateVideo() {}
+function downloadVideoResult() {}
+function videoClearAllClips() {}
+"""
+    harness += fn + r"""
+;(() => {
+  wireVideoStudio();
+  const zone = document.getElementById('video-keyframe-dropzone');
+  const input = document.getElementById('video-keyframe-files');
+  zone.dispatch('click', { target: zone });
+  console.log(JSON.stringify({ clicked: input.clicked || 0 }));
+})();
+"""
+    proc = subprocess.run(["node", "--input-type=commonjs", "-e", harness], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, f"node harness failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    result = json.loads(lines[-1])
+    assert result["clicked"] == 1
+
+
+def test_video_helpers_toast_through_shared_handle():
+    """Behaviour: execute the real videoDeleteClip() failure path in Node and
+    assert the error surfaces through the module-scope videoToast handle.
+    The top-level video helpers cannot see the closure-scoped showToast, so the
+    closure bridges it onto videoToast; a bare showToast call here would throw
+    a ReferenceError inside the catch block and reject the handler's promise."""
+    import subprocess
+
+    js = (REPO_ROOT / "web" / "static" / "js" / "dashboard.js").read_text(encoding="utf-8")
+    start = js.index("async function videoDeleteClip(")
+    depth = 0
+    end = start
+    for i in range(start, len(js)):
+        if js[i] == "{":
+            depth += 1
+        elif js[i] == "}":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+    fn = js[start:end]
+    assert "videoToast" in fn  # sanity: the helper routes through the shared handle
+
+    harness = r"""
+let calls = [];
+global.videoToast = null;          // unset first: the handler must not throw
+global.showToast = undefined;      // a bare showToast call would TypeError here
+global.fetch = async () => ({ ok: false, status: 404, json: async () => ({ error: 'no such clip' }) });
+async function videoLoadClips() {}
+"""
+    harness += fn + r"""
+;(async () => {
+  await videoDeleteClip('gone.mp4');          // must not throw with handle unset
+  global.videoToast = (msg, type) => calls.push([msg, type]);
+  await videoDeleteClip('gone.mp4');          // must toast through the handle
+  console.log(JSON.stringify({ calls }));
+})().catch(e => { console.error(e); process.exit(2); });
+"""
+    proc = subprocess.run(["node", "--input-type=commonjs", "-e", harness], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, f"node harness failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    result = json.loads(lines[-1])
+    assert result["calls"] == [["no such clip", "error"]]
