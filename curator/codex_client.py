@@ -454,8 +454,9 @@ class CodexClient:
         for item in items:
             payload = item.get("payload")
             payload = payload if isinstance(payload, dict) else {}
-            ev_type = item.get("type") or payload.get("type")
-            if ev_type != "token_count":
+            # A token_count row is either stream-json top-level type=token_count
+            # or a real rollout event_msg with payload.type == token_count.
+            if item.get("type") != "token_count" and payload.get("type") != "token_count":
                 continue
             found = _tokens_from_event(item)
             if found:

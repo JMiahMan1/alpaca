@@ -499,6 +499,28 @@ def test_codex_all_messages_reads_recorded_format(monkeypatch, tmp_path):
     assert "done" in texts
 
 
+def test_codex_session_tokens_uses_last_cumulative_total(monkeypatch, tmp_path):
+    """session_tokens returns the last cumulative token_count total, not the sum of all rows."""
+    sessions_dir = tmp_path / "codex-sessions"
+    sessions_dir.mkdir(parents=True)
+    monkeypatch.setenv("CODEX_SESSIONS_DIR", str(sessions_dir))
+    rows = [
+        {"type": "session_meta", "payload": {"id": "codex-tok-1", "timestamp": "2026-12-23T09:00:00Z", "cwd": str(tmp_path), "model_provider": "openai"}},
+        {"type": "turn_context", "payload": {"model": "gpt-5-codex"}},
+        {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 100, "output_tokens": 50}}}},
+        {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 300, "output_tokens": 500}}}},
+    ]
+    root = sessions_dir / "2026" / "12" / "26"
+    root.mkdir(parents=True)
+    (root / "rollout-codex-tok-1.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in rows), encoding="utf-8"
+    )
+    client = CodexClient()
+    total = client.session_tokens("codex-tok-1", cwd=str(tmp_path))
+    # Last cumulative total = 800 (300+500), not the sum 950 (150+800).
+    assert total == 800
+
+
 def test_delete_session_removes_file(monkeypatch, tmp_path):
     _setup_fake(monkeypatch, tmp_path, "good")
     client = CodexClient()
