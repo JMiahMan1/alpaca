@@ -381,7 +381,7 @@ def route_row(native_id: str, **overrides: Any) -> dict[str, Any]:
         "native_id": native_id,
         "display_name": native_id,
         "access_type": "api",
-        "free": not native_id.startswith(("cline-pass/", "openrouter/deepseek/deepseek-v4.1-flash-1017")),
+        "free": not native_id.startswith("openrouter/deepseek/deepseek-v4.1-flash-1017"),
         "price_in_microusd": None,
         "price_out_microusd": None,
         "price_observed_at": None,

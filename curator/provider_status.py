@@ -66,7 +66,6 @@ PROVIDER_SPECS: dict[str, dict[str, Any]] = {
     "cohere": {"adapter": "cohere_api", "quota_api": None, "free_group": "cohere-trial-monthly"},
     "cloudflare": {"adapter": "cloudflare_api", "quota_api": None, "free_group": "cloudflare-plan"},
     "groq": {"adapter": "groq_api", "quota_api": None, "free_group": "groq-account"},
-    "cline_pass": {"adapter": "cline_pass_api", "quota_api": None, "free_group": "cline-pass-paid"},
     "huggingface": {"adapter": "huggingface_api", "quota_api": None, "free_group": "huggingface-credits"},
     "local_proxy": {"adapter": "local_proxy", "quota_api": None, "free_group": "local:single-gpu"},
 }

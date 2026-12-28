@@ -25,15 +25,9 @@ def test_native_id_prefix_maps_to_adapter_and_provider():
         "openrouter",
         "recursive/flint-v1.0:free",
     )
-    assert parse_native_id("cline-pass/cline-pass/deepseek-v4.1-flash-1017") == (
-        "cline_pass_api",
-        "cline_pass",
-        "cline-pass/deepseek-v4.1-flash-1017",
-    )
 
 
 def test_paid_test_matches_the_reference_runner():
-    assert is_paid("cline-pass/cline-pass/deepseek-v4.1-flash-1017")
     assert is_paid("openrouter/deepseek/deepseek-v4.1-flash-1017")
     assert not is_paid("openrouter/recursive/flint-v1.0:free")
     assert not is_paid("opencode/deepseek-v4.1-flash-free")

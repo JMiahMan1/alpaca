@@ -1,6 +1,6 @@
 """Harness registry: the single source of truth for all supported harnesses.
 
-Entries: opencode, pi, claude_code, codex, cline, antigravity (CLI name 'agy').
+Entries: opencode, pi, claude_code, codex, antigravity (CLI name 'agy').
 Each provides display name, binary name/path and version check, sign-in status
 (never exposing secrets), capability flags, and payment tier.
 """
@@ -132,18 +132,6 @@ HARNESS_REGISTRY: dict[str, HarnessInfo] = {
         can_take_message_while_running=False,
         can_choose_model=True,
         pricing="subscription",
-    ),
-    "cline": HarnessInfo(
-        id="cline",
-        display_name="Cline",
-        cli_name="cline",
-        can_run_job=True,
-        can_continue_session=True,
-        can_compact=False,
-        can_read_history=True,
-        can_take_message_while_running=False,
-        can_choose_model=True,
-        pricing="free",
     ),
     "antigravity": HarnessInfo(
         id="antigravity",

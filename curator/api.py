@@ -141,7 +141,6 @@ PROVIDER_LABELS = {
     "cohere": "Cohere",
     "cloudflare": "Cloudflare",
     "groq": "Groq",
-    "cline_pass": "Cline Pass",
     "huggingface": "Hugging Face",
     "local_proxy": "Local",
 }
