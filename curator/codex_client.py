@@ -595,7 +595,7 @@ class CodexClient:
         all_sessions = self.list_sessions(cwd=(cwd or "") or "")
         return [
             s for s in all_sessions
-            if canonical(str(s.get("directory") or "")) == wanted
+            if s.get("directory") and canonical(str(s["directory"])) == wanted
         ]
 
 

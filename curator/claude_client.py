@@ -82,8 +82,6 @@ def claude_command(
     *,
     model: str = "",
     session_id: str = "",
-    cwd: str = "",
-    timeout_s: int | None = None,
 ) -> list[str]:
     """Build the argv for one Claude Code headless run.
 
@@ -492,7 +490,7 @@ class ClaudeCodeClient:
         available, message = claude_availability()
         if not available:
             return CommandResult([], 1, "", message)
-        argv = claude_command(model=model, session_id=session_id, cwd=cwd)
+        argv = claude_command(model=model, session_id=session_id)
         return subprocess_runner(
             argv,
             cwd=cwd,
@@ -521,7 +519,7 @@ class ClaudeCodeClient:
             raise RuntimeError(message)
         lhs = Path(log_path) if log_path else None
         lhs.parent.mkdir(parents=True, exist_ok=True) if lhs else None
-        argv = claude_command(model=model, session_id=session_id, cwd=cwd)
+        argv = claude_command(model=model, session_id=session_id)
         lhs_open = None
         try:
             lhs_open = lhs.open("ab") if lhs else None
@@ -555,11 +553,11 @@ class ClaudeCodeClient:
 
     def sessions_in_worktree(self, worktree: str, *, cwd: str | None = None) -> list[dict[str, Any]]:
         """List sessions whose canonical directory matches *worktree*."""
-        wanted = os.path.normpath(worktree)
+        wanted = canonical(worktree)
         all_sessions = self.list_sessions(cwd=(cwd or "") or "")
         return [
             s for s in all_sessions
-            if os.path.normpath(str(s.get("directory") or "")) == wanted
+            if canonical(str(s.get("directory") or "")) == wanted
         ]
 
 

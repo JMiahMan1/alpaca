@@ -499,6 +499,24 @@ def test_claude_all_messages_reads_recorded_format(monkeypatch, tmp_path):
     assert recent[0]["parts"][0]["text"] == "done"
 
 
+def test_sessions_in_worktree_matches_symlinked_worktree_path(monkeypatch, tmp_path):
+    real_worktree = tmp_path / "real-worktree"
+    real_worktree.mkdir()
+    link_worktree = tmp_path / "link-worktree"
+    link_worktree.symlink_to(real_worktree, target_is_directory=True)
+
+    _setup_fake(monkeypatch, tmp_path, "good")
+    monkeypatch.setenv("CLAUDE_TEST_CWD", str(real_worktree))
+    client = ClaudeCodeClient()
+    handle = client.run("claude-sonnet-4-6", "hello", cwd=str(real_worktree))
+    handle.proc.wait(timeout=5)
+    assert handle.proc.returncode == 0
+
+    matches = client.sessions_in_worktree(str(link_worktree), cwd=str(real_worktree))
+    ids = {m["id"] for m in matches}
+    assert "sess_test_1" in ids
+
+
 def test_delete_session_removes_file(monkeypatch, tmp_path):
     _setup_fake(monkeypatch, tmp_path, "good")
     client = ClaudeCodeClient()
