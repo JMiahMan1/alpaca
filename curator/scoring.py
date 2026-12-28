@@ -142,6 +142,8 @@ class TrackRecord:
     #: Results this model handed in that Curator's reviewer judged, and approved.
     judged: int = 0
     passed: int = 0
+    #: Attempts stopped because the model kept repeating the same tool call.
+    loops: int = 0
 
     def expected_minutes(self, reference: float) -> float:
         """Minutes per finished job, smoothed toward ``reference`` like one more finish.
@@ -158,6 +160,7 @@ class TrackRecord:
             "jobs": self.jobs,
             "finished": self.finished,
             "fallthroughs": self.fallthroughs,
+            "loops": self.loops,
             "reviews_judged": self.judged,
             "reviews_passed": self.passed,
             "expected_minutes_per_finished_job": round(self.expected_minutes(reference), 1),
@@ -203,6 +206,8 @@ def job_track_record(store: Store, *, now_epoch: float | None = None,
         jobs.setdefault(key, set()).add(row["job_id"])
         if row["error_class"] == "ok":
             finished.setdefault(key, set()).add(row["job_id"])
+        elif row["error_class"] == "looping":
+            record.loops += 1
     for key, record in records.items():
         record.jobs = len(jobs.get(key, ()))
         record.finished = len(finished.get(key, ()))
@@ -403,6 +408,110 @@ def no_work_record(store: Store, *, now_epoch: float | None = None,
             record.no_work += 1
         record.last_ok = error_class == "ok"  # the newest try decides, not one good try days ago
     return records
+
+
+# Models that keep repeating the same tool call (Dec 2026: free routes looped
+# dozens of times over days while finishing almost nothing).
+#: How far back the loop tally looks for routing demotion: recent behavior only.
+LOOP_WINDOW_DAYS = 7
+#: Fewer determinate tries (ok or looping) than this say "unknown", never 0.
+LOOP_MIN_TRIES = 3
+#: A route that ends looping at least this often, with enough tries, goes to
+#: the end of the line behind clean routes.
+LOOP_MOSTLY_RATE = 0.5
+#: Consecutive clean finishes needed to clear a chronic-looper demotion so one
+#: lucky tiny job does not immediately erase a streak of loops.
+LOOP_RECOVERY_OK = 2
+#: Continuous utility penalty cap and prior smoothing for partial loopers.
+LOOP_MAX_PENALTY = 35.0
+LOOP_PRIOR_COUNT = 2
+
+
+@dataclass
+class LoopRecord:
+    """Determinate ok-vs-looping tries for one route over recent real work."""
+
+    route_id: str
+    tries: int = 0
+    loops: int = 0
+    #: Consecutive clean finishes at the newest end of the window.
+    recent_ok_streak: int = 0
+
+    @property
+    def rate(self) -> float | str:
+        """Share of determinate tries that ended looping; "unknown" with too few tries."""
+        if self.tries < LOOP_MIN_TRIES:
+            return "unknown"
+        return round(self.loops / self.tries, 4)
+
+    @property
+    def demoted(self) -> bool:
+        """True when recent evidence marks this route as a chronic looper."""
+        return (
+            isinstance(self.rate, float)
+            and self.rate >= LOOP_MOSTLY_RATE
+            and self.recent_ok_streak < LOOP_RECOVERY_OK
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "route_id": self.route_id,
+            "tries": self.tries,
+            "loops": self.loops,
+            "recent_ok_streak": self.recent_ok_streak,
+            "rate": self.rate,
+            "demoted": self.demoted,
+        }
+
+
+def loop_record(
+    store: Store,
+    *,
+    now_epoch: float | None = None,
+    window_days: int = LOOP_WINDOW_DAYS,
+) -> dict[str, LoopRecord]:
+    """Per route: how often recent real work attempts ended in a tool-call loop.
+
+    Only determinate ok-vs-looping attempts on real public kinds count.
+    Provider faults, limits, cancelled/interrupted runs, and non-work kinds
+    never count, and verification failures never dilute a route's loop rate.
+    """
+    now = now_epoch if now_epoch is not None else time.time()
+    since = datetime.fromtimestamp(now - window_days * 86400, UTC).isoformat()
+    rows = store.fetchall(
+        "SELECT a.route_id, a.ended_at, a.error_class, j.kind"
+        " FROM attempts a JOIN jobs j ON j.id = a.job_id"
+        " WHERE a.started_at >= ? AND a.ended_at IS NOT NULL"
+        " AND a.error_class IN ('ok', 'looping')"
+        " ORDER BY a.ended_at ASC",
+        (since,),
+    )
+    kinds = set(KINDS)
+    records: dict[str, LoopRecord] = {}
+    for row in rows:
+        if str(row["kind"] or "") not in kinds:
+            continue
+        route_id = str(row["route_id"] or "")
+        if not route_id:
+            continue
+        record = records.get(route_id)
+        if record is None:
+            record = records.setdefault(route_id, LoopRecord(route_id=route_id))
+        record.tries += 1
+        if str(row["error_class"]) == "looping":
+            record.loops += 1
+            record.recent_ok_streak = 0
+        else:
+            record.recent_ok_streak += 1
+    return records
+
+
+def loop_points(record: LoopRecord | None) -> float:
+    """Continuous utility penalty for routes that loop on real work."""
+    if record is None or record.tries < LOOP_MIN_TRIES or record.loops <= 0:
+        return 0.0
+    smoothed = record.loops / (record.tries + LOOP_PRIOR_COUNT)
+    return -round(LOOP_MAX_PENALTY * smoothed, 3)
 
 
 def minutes_to_approval(record: TrackRecord | None, reference: float, pass_rate: float) -> float:
@@ -756,6 +865,7 @@ def rank_candidates(
     scoring_version: int = SCORING_VERSION,
     proven: frozenset[str] | set[str] = frozenset(),
     track: dict[str, TrackRecord] | None = None,
+    loops: dict[str, LoopRecord] | None = None,
     local_last: bool = True,
     needs_vision: bool = False,
 ) -> list[Candidate]:
@@ -777,6 +887,7 @@ def rank_candidates(
     """
     latencies = probe_latencies or {}
     track = track or {}
+    loops = loops or {}
     reference = track_reference(track)
     pass_rate = review_reference(track)
     candidates: list[Candidate] = []
@@ -793,7 +904,9 @@ def rank_candidates(
             rank = min(rank, PROVEN_NEW_FAMILY_RANK)
         utility = utility_for(kind, route, score_value, confidence, small_fix=small_fix, rank=rank)
         record = track.get(track_key(str(route.get("native_id") or "")))
-        utility += track_points(record, reference) + review_points(record, pass_rate)
+        lrec = loops.get(str(route.get("id") or ""))
+        lpts = loop_points(lrec)
+        utility += track_points(record, reference) + review_points(record, pass_rate) + lpts
         free = is_free_route(route)
         if not free and not paid_allowed:
             continue
@@ -817,6 +930,11 @@ def rank_candidates(
                     f"our reviews: {record.passed} of {record.judged} passed"
                     f" (average {pass_rate:.0%}), {review_points(record, pass_rate):+.1f} points"
                 )
+        if lrec is not None and lrec.loops > 0 and isinstance(lrec.rate, float):
+            reasons.append(
+                f"loops: {lrec.loops} of {lrec.tries} tries"
+                f" ({lrec.rate:.0%}), {lpts:+.1f} points"
+            )
         candidates.append(
             Candidate(
                 route=route,

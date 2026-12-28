@@ -78,7 +78,7 @@ from .router import (
     rotate_after_throttle,
 )
 from .scheduler import JobView, LaneScheduler, LeaseManager, urgency
-from .scoring import job_track_record, local_is_faster
+from .scoring import job_track_record, local_is_faster, loop_record
 from .self_recovery import restart_sequence
 from .session_notes import NOTES_DIR, notes_reminder, write_session_notes
 from .sessions import interrupt_active_in_worktree, list_sessions, verify_no_writer
@@ -165,6 +165,9 @@ SLOW_MEMORY_S = 3600
 #: A model whose last jobs all failed the finish check this many times in a row,
 #: and that finishes fewer than half of what it starts, is tried last.
 UNFINISHED_STREAK = 3
+#: Consecutive looping fallthroughs within SILENT_MEMORY_S that trigger
+#: immediate runtime demotion behind clean routes.
+LOOP_DEMOTE_STREAK = 2
 #: How often a running attempt's tool calls are checked for a loop.
 LOOP_CHECK_S = 60
 #: How many times one route is told it is looping before the job moves on.
@@ -2619,7 +2622,10 @@ class Supervisor:
         requested = getattr(getattr(selection, "constraints", None), "requested_native_id", None)
         self._requested_native_id_by_job[job_id] = requested
         demoted_remote_ids = (
-            self._recently_slow() | self._rarely_finishing() | self._recently_silent()
+            self._recently_slow()
+            | self._rarely_finishing()
+            | self._recently_looping()
+            | self._recently_silent()
         ) - {requested}
         remaining = self._demote_silent_routes(job_id, self.router.build_plan(selection), keep=requested)
         fallthroughs: list[dict[str, Any]] = []
@@ -3482,6 +3488,48 @@ class Supervisor:
             and sum(ends) * 2 < len(ends)
         }
 
+    def _recently_looping(self) -> set[str]:
+        """Models that keep ending jobs in a tool-call loop.
+
+        Combines live 24h looping fallthrough streaks (for immediate mid-wave
+        protection) with the 7-day scoring ``loop_record`` demotion set so
+        balanced local fallback also treats chronic loopers as demoted tail
+        routes.
+        """
+        demoted: set[str] = set()
+        rows = self.store.fetchall(
+            "SELECT type, payload_json FROM job_events WHERE type IN ('ROUTE_FALLTHROUGH', 'DONE') "
+            "AND created_at>=? ORDER BY created_at, rowid",
+            (epoch_to_iso(time.time() - SILENT_MEMORY_S),),
+        )
+        history: dict[str, list[bool]] = {}
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            finished = row["type"] == "DONE"
+            if payload.get("native_id") and (finished or payload.get("classification") == "looping"):
+                history.setdefault(str(payload["native_id"]), []).append(finished)
+        for native_id, ends in history.items():
+            if (
+                len(ends) >= LOOP_DEMOTE_STREAK
+                and not any(ends[-LOOP_DEMOTE_STREAK:])
+                and sum(ends) * 2 <= len(ends)
+            ):
+                demoted.add(native_id)
+        records = loop_record(self.store)
+        demoted_route_ids = {rid for rid, rec in records.items() if rec.demoted}
+        if demoted_route_ids:
+            marks = ",".join("?" for _ in demoted_route_ids)
+            for row in self.store.fetchall(
+                f"SELECT native_id FROM routes WHERE id IN ({marks})",
+                tuple(sorted(demoted_route_ids)),
+            ):
+                if row["native_id"]:
+                    demoted.add(str(row["native_id"]))
+        return demoted
+
     def _demote_silent_routes(self, job_id: str, plan: list[PlanEntry], keep: str | None = None) -> list[PlanEntry]:
         """The plan with recently silent routes moved last, order otherwise kept.
 
@@ -3493,6 +3541,7 @@ class Supervisor:
         for reason, models in (
             ("slow at its steps lately", self._recently_slow() - {keep}),
             ("rarely finishes a job", self._rarely_finishing() - {keep}),
+            ("keeps looping on recent jobs", self._recently_looping() - {keep}),
             ("silent on a recent job", self._recently_silent() - {keep}),
         ):
             late = [entry for entry in plan if entry.native_id in models]
