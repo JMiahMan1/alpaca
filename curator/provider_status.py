@@ -175,10 +175,11 @@ def parse_retry_after(headers: dict[str, str], now_epoch: float | None = None) -
 
 # Provider-specific 429 patterns for reset time parsing
 FREEPI_DAILY_CAP = re.compile(r"daily[_-]?cap.*resets? at utc midnight", re.IGNORECASE)
+OPENROUTER_FREE_DAILY = re.compile(r"free-models-per-day|openrouter_free_tier_daily", re.IGNORECASE)
 DUCKAI_COOLDOWN = re.compile(r"cooling down or daily cap reached", re.IGNORECASE)
 GOOGLE_HIGH_DEMAND = re.compile(r"high demand", re.IGNORECASE)
 GROQ_REQUEST_LIMIT = re.compile(r"limit (\d+), requested (\d+)", re.IGNORECASE)
-MODEL_NO_LONGER_AVAILABLE = re.compile(r"no longer available", re.IGNORECASE)
+MODEL_NO_LONGER_AVAILABLE = re.compile(r"no longer available|unavailable for free|no provider serves this model|does not have access to model", re.IGNORECASE)
 BILLING_REQUIRED = re.compile(r"billing (?:is )?required|plan does not include|requires (?:a )?paid", re.IGNORECASE)
 
 #: The provider lets this model be used for nothing without paying. Google says so as a used-up quota "limit: 0",
@@ -205,6 +206,26 @@ def _parse_google_retry(body: str, now_epoch: float | None = None) -> float | No
     return parse_reset(body, now_epoch)
 
 
+def _parse_ratelimit_reset_epoch(body: str, headers: dict[str, str] | None = None) -> float | None:
+    """Parse X-RateLimit-Reset (epoch ms or seconds) from headers or JSON body."""
+    raw = None
+    if headers:
+        for k, v in headers.items():
+            if k.lower() == "x-ratelimit-reset" and v:
+                raw = str(v).strip()
+                break
+    if not raw and body:
+        m = re.search(r'"X-RateLimit-Reset"\s*:\s*"?(\d{10,16})"?', body, re.IGNORECASE)
+        if m:
+            raw = m.group(1)
+    if not raw or not raw.isdigit():
+        return None
+    val = int(raw)
+    if val > 10**12:
+        return val / 1000.0
+    return float(val)
+
+
 def classify_http_status(status: int, body: str = "", headers: dict[str, str] | None = None, *, provider: str = "") -> tuple[str, str, dict[str, Any]]:
     """Classify an HTTP response into (state, code, extra) for the health taxonomy.
 
@@ -227,6 +248,14 @@ def classify_http_status(status: int, body: str = "", headers: dict[str, str] | 
         if "capacity" in lowered or "retry shortly" in lowered:
             return "capacity_limited", "capacity", extra
         # Provider-specific 429 handling (check these BEFORE generic patterns)
+        if OPENROUTER_FREE_DAILY.search(text):
+            reset_epoch = _parse_ratelimit_reset_epoch(text, headers)
+            extra["reset_at"] = (
+                epoch_to_iso(reset_epoch)
+                if reset_epoch and reset_epoch > time.time()
+                else _next_utc_midnight(now_epoch=time.time())
+            )
+            return "quota_exhausted", "openrouter_free_daily_cap", extra
         if provider == "freepi" and FREEPI_DAILY_CAP.search(text):
             # Freepi daily cap resets at UTC midnight
             reset_at = _next_utc_midnight(now_epoch=time.time())
