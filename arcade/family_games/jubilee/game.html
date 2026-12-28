@@ -217,7 +217,46 @@
   </div>
   <div id="jb-main">
     <div id="jb-board-wrap">
-      <svg id="jb-board" viewBox="0 0 960 960" role="img" aria-label="Jubilee board"></svg>
+      <svg id="jb-board" viewBox="0 0 960 960" role="img" aria-label="Jubilee board">
+        <defs>
+          <!-- Emerald house gradients -->
+          <linearGradient id="houseRoofGradient" x1="0%" y1="0%" x2="0%" y2="100%">
+            <stop offset="0%" stop-color="#16a34a"/>
+            <stop offset="100%" stop-color="#0f172a"/>
+          </linearGradient>
+          <linearGradient id="houseWallGradient" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#3b82f6"/>
+            <stop offset="100%" stop-color="#1e40af"/>
+          </linearGradient>
+          <linearGradient id="houseHighlightGradient" x1="0%" y1="0%" x2="0%" y2="100%">
+            <stop offset="0%" stop-color="#fbbf24"/>
+            <stop offset="100%" stop-color="#b45309"/>
+          </linearGradient>
+          <!-- Crimson hotel gradients -->
+          <linearGradient id="hotelRoofGradient" x1="0%" y1="0%" x2="0%" y2="100%">
+            <stop offset="0%" stop-color="#b4530c"/>
+            <stop offset="100%" stop-color="#450a0a"/>
+          </linearGradient>
+          <linearGradient id="hotelWallGradient" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#ef4444"/>
+            <stop offset="100%" stop-color="#450a0a"/>
+          </linearGradient>
+          <linearGradient id="hotelHighlightGradient" x1="0%" y1="0%" x2="0%" y2="100%">
+            <stop offset="0%" stop-color="#fcd34d"/>
+            <stop offset="100%" stop-color="#b45309"/>
+          </linearGradient>
+          <!-- Warm window glow -->
+          <radialGradient id="windowGlow" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#fff8e7"/>
+            <stop offset="100%" stop-color="#fbbf24"/>
+          </radialGradient>
+          <!-- Ground shadow -->
+          <linearGradient id="groundShadow" x1="0%" y1="0%" x2="0%" y="100%">
+            <stop offset="0%" stop-color="rgba(0,0,0,0.3)"/>
+            <stop offset="100%" stop-color="rgba(0,0,0,0.1)"/>
+          </linearGradient>
+        </defs>
+      </svg>
       <div id="jb-dice" aria-hidden="true"></div>
     </div>
     <div id="jb-side">
