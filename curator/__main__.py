@@ -31,7 +31,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from . import __version__
-from .api import HARNESS_NAMES, HARNESS_REGISTRY, CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher
+from .api import HARNESS_NAMES, HARNESS_REGISTRY, CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher, subscription_harness_allowed
 from .claude_client import ClaudeCodeClient
 from .codex_client import CodexClient
 from .events import event_line, event_payload
@@ -169,20 +169,18 @@ def build_api(
     store = store or Store(args.db)
     harness, pi = OpenCodeClient(), PiClient()
     # A job runs in PI where its model allows that and in OpenCode otherwise.
-    # OpenCode stays the default harness; Claude Code and Codex are also
-    # registered for jobs that ask for them. Claude Code and Codex are
-    # subscription harnesses: they stay off unless named in
-    # CURATOR_SUBSCRIPTION_HARNESSES. Building a client starts nothing: it only
-    # resolves paths.
+    # OpenCode stays the default harness; Claude Code and Codex are registered
+    # only when subscription use is allowed (CURATOR_SUBSCRIPTION_HARNESSES).
+    # Building a client starts nothing: it only resolves paths.
+    harnesses: dict[str, Any] = {"opencode": PiFirst(harness, pi, store), "pi": pi}
+    if subscription_harness_allowed("claude_code"):
+        harnesses["claude_code"] = ClaudeCodeClient()
+    if subscription_harness_allowed("codex"):
+        harnesses["codex"] = CodexClient()
     return CuratorAPI(
         store,
         harness=harness,
-        harnesses={
-            "opencode": PiFirst(harness, pi, store),
-            "pi": pi,
-            "claude_code": ClaudeCodeClient(),
-            "codex": CodexClient(),
-        },
+        harnesses=harnesses,
         printer=printer,
         on_event=on_event,
     )

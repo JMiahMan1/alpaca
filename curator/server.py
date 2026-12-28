@@ -1014,15 +1014,15 @@ def create_app(
         # not fall back to shelling out to the CLI. A job runs in PI where its
         # model allows that and in OpenCode otherwise (pi_first.py).
         harness, pi, store = OpenCodeClient(), PiClient(), store or Store()
+        harnesses: dict[str, Any] = {"opencode": PiFirst(harness, pi, store), "pi": pi}
+        if subscription_harness_allowed("claude_code"):
+            harnesses["claude_code"] = ClaudeCodeClient()
+        if subscription_harness_allowed("codex"):
+            harnesses["codex"] = CodexClient()
         curator = CuratorAPI(
             store,
             harness=harness,
-            harnesses={
-                "opencode": PiFirst(harness, pi, store),
-                "pi": pi,
-                "claude_code": ClaudeCodeClient(),
-                "codex": CodexClient(),
-            },
+            harnesses=harnesses,
             probe_executor=default_probe_executor(harness),
             opencode_config_dir=os.environ.get("CURATOR_OPENCODE_CONFIG_DIR")
             or (Path.home() / ".config" / "opencode"),
