@@ -13658,11 +13658,14 @@ async function applyAnalysisRec(modelAlias, recommendations) {
 }
 
 // ═══════════════════════════ AUDIO STUDIO ═══════════════════════════
-// TTS (Kokoro-82M) + Music (MusicGen-small) via the audio-server service.
-// Models load on demand server-side and unload when idle, so VRAM stays
-// available for llama-server.
+// Speech and music, each with a lifelike engine and a fast fallback: Breeze
+// TTS 2 (through the proxy) or Kokoro-82M for speech, ACE-Step 1.5 (through
+// the proxy) or MusicGen-small for music. Models load on demand server-side
+// and unload when idle, so VRAM stays available for llama-server.
 
 let _audioStatusTimer = null;
+let _audioStatus = null;   // the last /api/audio/status body, for the engine pickers
+let _lastSongB64 = '';     // base64 of the song in the player, for stem extraction
 
 function initAudioStudio() {
     if (!document.getElementById('btn-tts-run').dataset.wired) {
@@ -13702,6 +13705,88 @@ async function makeMusic(body) {
     return job;
 }
 
+// The engine pickers offer both voices at all times; the lifelike one is
+// disabled (and the fast fallback becomes the default) when the stack cannot
+// serve it, so the panel never presents an engine that would fail on click.
+// This mirrors fillPodcastEngineSelect() in the Podcast Studio below.
+function fillEngineSelect(sel, options, prefer) {
+    if (!sel) return;
+    const previous = sel.value;
+    sel.innerHTML = '';
+    for (const opt of options) {
+        const el = document.createElement('option');
+        el.value = opt.value;
+        el.textContent = opt.label;
+        el.disabled = opt.disabled;
+        sel.appendChild(el);
+    }
+    if (previous && options.some(o => o.value === previous && !o.disabled)) sel.value = previous;
+    else sel.value = prefer;
+}
+
+function fillTtsEngineSelect() {
+    const breezeOnline = !!(_audioStatus && _audioStatus.breeze && _audioStatus.breeze.online);
+    fillEngineSelect(document.getElementById('tts-engine'), [
+        { value: 'breeze', label: breezeOnline ? 'Breeze TTS 2 (lifelike)' : 'Breeze TTS 2 (unavailable)', disabled: !breezeOnline },
+        { value: 'kokoro', label: 'Kokoro (fast fallback)', disabled: false },
+    ], breezeOnline ? 'breeze' : 'kokoro');
+    applyTtsEngine();
+}
+
+function ttsEngine() {
+    const sel = document.getElementById('tts-engine');
+    return sel && sel.value === 'breeze' ? 'breeze' : 'kokoro';
+}
+
+function applyTtsEngine() {
+    const engine = ttsEngine();
+    const breeze = document.getElementById('tts-breeze-controls');
+    const kokoro = document.getElementById('tts-kokoro-controls');
+    const note = document.getElementById('tts-engine-note');
+    if (breeze) breeze.hidden = engine !== 'breeze';
+    if (kokoro) kokoro.hidden = engine !== 'kokoro';
+    if (note) note.textContent = engine === 'breeze' ? 'Breeze TTS 2 · lifelike' : 'Kokoro-82M · 24 kHz';
+}
+
+function fillMusicEngineSelect() {
+    fillEngineSelect(document.getElementById('music-engine-select'), [
+        { value: 'ace-step', label: songEngine ? 'ACE-Step 1.5 (full song)' : 'ACE-Step 1.5 (unavailable)', disabled: !songEngine },
+        { value: 'musicgen', label: 'MusicGen (quick clip)', disabled: false },
+    ], songEngine ? 'ace-step' : 'musicgen');
+    applyMusicEngine();
+}
+
+function musicEngine() {
+    const sel = document.getElementById('music-engine-select');
+    return sel && sel.value === 'ace-step' ? 'ace-step' : 'musicgen';
+}
+
+function applyMusicEngine() {
+    const ace = musicEngine() === 'ace-step';
+    const aceControls = document.getElementById('music-acestep-controls');
+    const voice = document.getElementById('music-voice');
+    const duration = document.getElementById('music-duration');
+    if (aceControls) aceControls.hidden = !ace;
+    // Singing is an ACE-Step feature; MusicGen cannot sing.
+    if (voice) {
+        voice.disabled = !ace;
+        voice.title = ace ? '' : 'Singing needs the song engine, which is not set up here.';
+    }
+    // MusicGen is a 30-second-window model: cap the duration options.
+    if (duration) {
+        for (const opt of duration.options) opt.disabled = !ace && parseInt(opt.value, 10) > 30;
+        if (!ace && parseInt(duration.value, 10) > 30) duration.value = '30';
+    }
+    applyStemVisibility();
+}
+
+// The stem row lives with the player, so it only shows once there is a song;
+// separation is engine-agnostic (demucs), so it is offered for any song.
+function applyStemVisibility() {
+    const row = document.getElementById('music-stem-row');
+    if (row) row.hidden = !_lastSongB64;
+}
+
 function wireAudioStudio() {
     const ttsBtn = document.getElementById('btn-tts-run');
     const musicBtn = document.getElementById('btn-music-run');
@@ -13717,18 +13802,43 @@ function wireAudioStudio() {
         const text = document.getElementById('tts-text').value.trim();
         const meta = document.getElementById('tts-meta');
         if (!text) { meta.textContent = 'Enter some text first.'; return; }
+        const refId = document.getElementById('tts-ref').value;
+        const how = document.getElementById('tts-how').value.trim();
+        if (ttsEngine() === 'breeze' && !refId && !how) {
+            meta.textContent = 'Describe the voice, or pick a saved voice, first.';
+            return;
+        }
         ttsBtn.disabled = true; ttsBtn.textContent = '⏳ Synthesizing…';
         meta.textContent = '';
         try {
-            const resp = await fetch('/api/audio/tts', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ text, voice: document.getElementById('tts-voice').value, speed: parseFloat(speed.value), clone: document.getElementById('tts-clone').value || undefined }),
-            });
-            const data = await resp.json();
-            if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
-            showAudio(data.audio_b64, `alpaca-tts-${data.meta.voice}.wav`);
-            meta.textContent = `✅ ${data.meta.duration_s}s · RTF ${data.meta.rtf} · ${data.meta.chunks} chunk(s) · ${data.meta.elapsed_s}s elapsed${data.meta.clone ? ' · voice: ' + data.meta.clone.name : ''}`;
+            let data;
+            if (ttsEngine() === 'breeze') {
+                // Breeze TTS 2 goes through the proxy, which clears both GPU
+                // cards first. A saved voice reference wins over the description.
+                const body = { text };
+                if (refId) body.profile_id = refId;
+                else body.how = how;
+                const resp = await fetch('/api/audio/talk', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body),
+                });
+                data = await resp.json();
+                if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
+                showAudio(data.audio_b64, 'alpaca-tts-breeze.wav');
+                const took = data.meta && data.meta.took_s != null ? ` · ${data.meta.took_s}s to speak` : '';
+                meta.textContent = `✅ Breeze TTS 2 · ${(data.meta && data.meta.speaker) || 'Narrator'}${took}`;
+            } else {
+                const resp = await fetch('/api/audio/tts', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ text, voice: document.getElementById('tts-voice').value, speed: parseFloat(speed.value), clone: document.getElementById('tts-clone').value || undefined }),
+                });
+                data = await resp.json();
+                if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
+                showAudio(data.audio_b64, `alpaca-tts-${data.meta.voice}.wav`);
+                meta.textContent = `✅ ${data.meta.duration_s}s · RTF ${data.meta.rtf} · ${data.meta.chunks} chunk(s) · ${data.meta.elapsed_s}s elapsed${data.meta.clone ? ' · voice: ' + data.meta.clone.name : ''}`;
+            }
             refreshAudioStatus();
         } catch (err) {
             meta.textContent = '❌ ' + err.message;
@@ -13742,15 +13852,10 @@ function wireAudioStudio() {
         const meta = document.getElementById('music-meta');
         if (!prompt) { meta.textContent = 'Describe the music you want first.'; return; }
         const seedRaw = document.getElementById('music-seed').value;
-        const body = {
-            prompt,
-            duration_s: parseInt(document.getElementById('music-duration').value, 10),
-        };
-        if (seedRaw) body.seed = parseInt(seedRaw, 10);
         const voice = document.getElementById('music-voice').value;
         const ownWords = document.getElementById('music-lyrics').value.trim();
         if (voice === 'own' && !ownWords) { meta.textContent = 'Write the words to sing first.'; return; }
-        if (voice) body.lyrics = voice === 'own' ? ownWords : 'auto';
+        const durationS = parseInt(document.getElementById('music-duration').value, 10);
         const words = document.getElementById('music-words');
         words.hidden = true;
         musicBtn.disabled = true; musicBtn.textContent = '⏳ Composing…';
@@ -13758,26 +13863,91 @@ function wireAudioStudio() {
         const started = Date.now();
         const clock = setInterval(() => { meta.textContent = `Making your music: ${Math.round((Date.now() - started) / 1000)} s`; }, 1000);
         try {
-            const data = await makeMusic(body);
-            clearInterval(clock);
-            showAudio(data.audio_b64, 'alpaca-music.wav');
-            const about = [`✅ ${Math.round(data.meta.duration_s)} s of music`, `made in ${Math.round(data.meta.elapsed_s)} s`];
-            if (data.meta.bpm) about.push(`${Math.round(data.meta.bpm)} BPM`);
-            if (data.meta.key) about.push(data.meta.key);
-            if (data.meta.engine === 'musicgen' && songEngine) about.push('made with the simple engine, the song engine was not there');
-            meta.textContent = about.join(' · ');
-            if (voice && data.meta.lyrics) {
-                words.querySelector('pre').textContent = data.meta.lyrics;
-                words.hidden = false;
+            let data;
+            if (musicEngine() === 'ace-step') {
+                // ACE-Step writes a whole song in one synchronous answer through
+                // the proxy, which clears both GPU cards first.
+                const body = { prompt, duration_s: durationS };
+                if (voice) body.lyrics = voice === 'own' ? ownWords : 'auto';
+                const bpmRaw = document.getElementById('music-bpm').value;
+                if (bpmRaw) body.bpm = parseInt(bpmRaw, 10);
+                const keyRaw = document.getElementById('music-key').value.trim();
+                if (keyRaw) body.key = keyRaw;
+                if (seedRaw) body.seed = parseInt(seedRaw, 10);
+                const resp = await fetch('/api/audio/song', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body),
+                });
+                data = await resp.json();
+                if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
+                _lastSongB64 = data.audio_b64;
+                showAudio(data.audio_b64, 'alpaca-song.wav');
+                applyStemVisibility();
+                const about = [`✅ ${Math.round((data.meta && data.meta.duration) || durationS)} s song`];
+                if (data.meta && data.meta.bpm) about.push(`${Math.round(data.meta.bpm)} BPM`);
+                if (data.meta && data.meta.keyscale) about.push(data.meta.keyscale);
+                if (data.meta && data.meta.seed != null) about.push(`seed ${data.meta.seed}`);
+                meta.textContent = about.join(' · ');
+                if (voice && data.meta && data.meta.lyrics) {
+                    words.querySelector('pre').textContent = data.meta.lyrics;
+                    words.hidden = false;
+                }
+            } else {
+                const body = { prompt, duration_s: durationS };
+                if (seedRaw) body.seed = parseInt(seedRaw, 10);
+                if (voice) body.lyrics = voice === 'own' ? ownWords : 'auto';
+                data = await makeMusic(body);
+                _lastSongB64 = data.audio_b64;
+                showAudio(data.audio_b64, 'alpaca-music.wav');
+                applyStemVisibility();
+                const about = [`✅ ${Math.round(data.meta.duration_s)} s of music`, `made in ${Math.round(data.meta.elapsed_s)} s`];
+                if (data.meta.bpm) about.push(`${Math.round(data.meta.bpm)} BPM`);
+                if (data.meta.key) about.push(data.meta.key);
+                if (data.meta.engine === 'musicgen' && songEngine) about.push('made with the simple engine, the song engine was not there');
+                meta.textContent = about.join(' · ');
+                if (voice && data.meta.lyrics) {
+                    words.querySelector('pre').textContent = data.meta.lyrics;
+                    words.hidden = false;
+                }
             }
             refreshAudioStatus();
         } catch (err) {
             clearInterval(clock);
             meta.textContent = '❌ ' + err.message;
         } finally {
+            clearInterval(clock);
             musicBtn.disabled = false; musicBtn.textContent = '🎶 Generate Music';
         }
     });
+
+    // Stem extraction: take one part out of the song now in the player. The
+    // separation runs on the audio-server through the proxy, like a song.
+    const stemBtn = document.getElementById('btn-stem-run');
+    if (stemBtn) {
+        stemBtn.addEventListener('click', async () => {
+            const meta = document.getElementById('music-stem-meta');
+            const track = document.getElementById('music-stem-track').value;
+            if (!_lastSongB64) { meta.textContent = 'Generate a song first, then take a stem out of it.'; return; }
+            stemBtn.disabled = true; stemBtn.textContent = '⏳ Taking it apart…';
+            meta.textContent = '';
+            try {
+                const resp = await fetch('/api/audio/song', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ task_type: 'separate', source_b64: _lastSongB64, track }),
+                });
+                const data = await resp.json();
+                if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
+                showAudio(data.audio_b64, `alpaca-stem-${track}.wav`);
+                meta.textContent = `✅ The ${track === 'instruments' ? 'instruments' : track} of the song, on its own.`;
+            } catch (err) {
+                meta.textContent = '❌ ' + err.message;
+            } finally {
+                stemBtn.disabled = false; stemBtn.textContent = '✂️ Extract stem';
+            }
+        });
+    }
 
     unloadBtn.addEventListener('click', async () => {
         unloadBtn.disabled = true;
@@ -13793,13 +13963,19 @@ function wireAudioStudio() {
         document.getElementById('music-lyrics').hidden = event.target.value !== 'own';
     });
 
-    // Preset chips for music prompts
+    const ttsEngineSel = document.getElementById('tts-engine');
+    if (ttsEngineSel) ttsEngineSel.addEventListener('change', applyTtsEngine);
+    const musicEngineSel = document.getElementById('music-engine-select');
+    if (musicEngineSel) musicEngineSel.addEventListener('change', applyMusicEngine);
+
+    // Preset chips for music prompts, and the first read of which engines the
+    // stack can serve right now.
     fetch('/api/audio/status').then(r => r.json()).then(st => {
+        _audioStatus = st;
         songEngine = !!(st.music && st.music.sings);
         document.getElementById('music-engine').textContent = songEngine ? 'ACE-Step 1.5 · 48 kHz stereo' : 'MusicGen · 32 kHz';
-        const voice = document.getElementById('music-voice');
-        voice.disabled = !songEngine;
-        voice.title = songEngine ? '' : 'Singing needs the song engine, which is not set up here.';
+        fillMusicEngineSelect();
+        fillTtsEngineSelect();
         const presets = (st.music && st.music.presets) || [];
         const box = document.getElementById('music-presets');
         box.innerHTML = '';
@@ -13827,13 +14003,21 @@ async function refreshAudioStatus() {
     try {
         const st = await (await fetch('/api/audio/status')).json();
         if (st.status === 'offline') {
+            _audioStatus = null;
             chip.innerHTML = '<span style="color:#ef4444;">● audio-server offline</span>';
             return;
         }
+        _audioStatus = st;
+        songEngine = !!(st.music && st.music.sings);
         const free = st.vram_free_mb != null ? `${(st.vram_free_mb / 1024).toFixed(1)} GB free` : 'VRAM n/a';
+        const breezeOn = !!(st.breeze && st.breeze.online);
+        // The two lifelike engines report availability (they load on demand and
+        // leave the cards again); the two fast ones report what is loaded now.
         const parts = [
-            `<span style="color:${st.tts.loaded ? '#34d399' : '#64748b'};">${st.tts.loaded ? '●' : '○'} Kokoro</span>`,
-            `<span style="color:${st.music.loaded ? '#34d399' : '#64748b'};">${st.music.loaded ? '●' : '○'} MusicGen</span>`,
+            `<span style="color:${breezeOn ? '#34d399' : '#64748b'};" title="Breeze TTS 2 lifelike speech">${breezeOn ? '●' : '○'} Breeze</span>`,
+            `<span style="color:${st.tts.loaded ? '#34d399' : '#64748b'};" title="Kokoro-82M fast narration">${st.tts.loaded ? '●' : '○'} Kokoro</span>`,
+            `<span style="color:${songEngine ? '#34d399' : '#64748b'};" title="ACE-Step 1.5 full songs">${songEngine ? '●' : '○'} ACE-Step</span>`,
+            `<span style="color:${st.music.loaded ? '#34d399' : '#64748b'};" title="MusicGen quick clips">${st.music.loaded ? '●' : '○'} MusicGen</span>`,
             `<span style="color:#64748b;">${free}</span>`,
         ];
         chip.innerHTML = parts.join(' &nbsp; ');
@@ -13844,6 +14028,8 @@ async function refreshAudioStatus() {
                 voiceSel.appendChild(opt);
             });
         }
+        fillTtsEngineSelect();
+        fillMusicEngineSelect();
     } catch (err) {
         chip.innerHTML = '<span style="color:#ef4444;">● audio-server unreachable</span>';
     }
@@ -14084,6 +14270,16 @@ async function vcRefreshList(selectId) {
     sel.innerHTML = '<option value="">None (Kokoro only)</option>' +
         voices.map(v => `<option value="${vcEsc(v.id)}">${vcEsc(v.name)}</option>`).join('');
     if (voices.some(v => v.id === current)) sel.value = current;
+    // The Breeze TTS 2 reference picker: only a saved voice that carries
+    // reference audio can be imitated, so the others are not offered.
+    const refSel = document.getElementById('tts-ref');
+    if (refSel) {
+        const refCurrent = refSel.value;
+        const withRef = voices.filter(v => v.ref_b64 || v.ref);
+        refSel.innerHTML = '<option value="">Describe the voice above</option>' +
+            withRef.map(v => `<option value="${vcEsc(v.id)}">${vcEsc(v.name)}</option>`).join('');
+        if (withRef.some(v => v.id === refCurrent)) refSel.value = refCurrent;
+    }
     if (!voices.length) { list.textContent = 'No custom voices yet.'; return; }
     list.innerHTML = '';
     voices.forEach(v => {
