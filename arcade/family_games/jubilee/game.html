@@ -2132,8 +2132,21 @@ $('jb-exit').innerHTML = ui('close');
   }
   function houseDots(n) {
     var out = '';
-    for (var k = 1; k <= 4; k++) out += '<i class="' + (n === 5 || n >= k ? 'on' : '') + '"></i>';
-    return out + '<i class="hotel' + (n === 5 ? ' on' : '') + '"></i>';
+    for (var k = 1; k <= 4; k++) {
+      var built = n >= k;
+      out += '<svg class="house-icon" viewBox="0 0 24 24" width="12" height="12" fill="' + (built ? '#16a34a' : '#9ca3af') + '">' +
+        '<polygon points="12 2 2 7 12 12 22 7 "/>' +
+        '<rect x="5" y="6" width="4" height="5" fill="' + (built ? '#fef08a' : '#e5e7eb') + '"/>' +
+        '</svg>';
+    }
+    out += '<svg class="house-icon hotel-icon" viewBox="0 0 24 24" width="12" height="12" fill="' + (n === 5 ? '#b4530c' : '#9ca3af') + '">' +
+      '<polygon points="12 2 2 7 12 12 22 7 "/>' +
+      '<polygon points="12 22 18 17 6 17" fill="' + (n === 5 ? '#fcd34d' : '#e5e7eb') + '"/>' +
+      '<rect x="8" y="6" width="4" height="4" fill="' + (n === 5 ? '#fcd34d' : '#e5e7eb') + '"/>' +
+      '<rect x="8" y="12" width="4" height="4" fill="' + (n === 5 ? '#fcd34d' : '#e5e7eb') + '"/>' +
+      '<path d="M6 10 Q8 12 10 10" stroke="#6b7280" stroke-width="1" fill="none"/>' +
+      '</svg>';
+    return out;
   }
   function manageRow(sp) {
     var room = state.room, you = (room && room.you) || {};
