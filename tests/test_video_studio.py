@@ -1140,6 +1140,7 @@ global.document = {
   querySelector() { return null; },
 };
 global.showToast = () => {};
+global.videoToast = () => {};
 global.fetch = async () => ({ ok: true, status: 200, json: async () => ({ data: [{ b64_json: 'QUJD', mime: 'image/gif' }] }) });
 const videoState = { refs: [], keyframes: [], audio: null, busy: false, lastResult: null, selectedRef: -1, selectedKeyframe: -1 };
 function videoEl(id) { return document.getElementById(id); }
@@ -1323,6 +1324,7 @@ global.document = {
   querySelector() { return null; },
 };
 global.showToast = () => {};
+global.videoToast = () => {};
 global.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) });
 global.loadVoiceClones = async () => {};
 const videoState = { refs: [], keyframes: [], audio: null, busy: false, lastResult: null, selectedRef: -1, selectedKeyframe: -1 };
@@ -1352,3 +1354,48 @@ function videoClearAllClips() {}
     lines = [line for line in proc.stdout.splitlines() if line.strip()]
     result = json.loads(lines[-1])
     assert result["clicked"] == 1
+
+
+def test_video_helpers_toast_through_shared_handle():
+    """Behaviour: execute the real videoDeleteClip() failure path in Node and
+    assert the error surfaces through the module-scope videoToast handle.
+    The top-level video helpers cannot see the closure-scoped showToast, so the
+    closure bridges it onto videoToast; a bare showToast call here would throw
+    a ReferenceError inside the catch block and reject the handler's promise."""
+    import subprocess
+
+    js = (REPO_ROOT / "web" / "static" / "js" / "dashboard.js").read_text(encoding="utf-8")
+    start = js.index("async function videoDeleteClip(")
+    depth = 0
+    end = start
+    for i in range(start, len(js)):
+        if js[i] == "{":
+            depth += 1
+        elif js[i] == "}":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+    fn = js[start:end]
+    assert "videoToast" in fn  # sanity: the helper routes through the shared handle
+
+    harness = r"""
+let calls = [];
+global.videoToast = null;          // unset first: the handler must not throw
+global.showToast = undefined;      // a bare showToast call would TypeError here
+global.fetch = async () => ({ ok: false, status: 404, json: async () => ({ error: 'no such clip' }) });
+async function videoLoadClips() {}
+"""
+    harness += fn + r"""
+;(async () => {
+  await videoDeleteClip('gone.mp4');          // must not throw with handle unset
+  global.videoToast = (msg, type) => calls.push([msg, type]);
+  await videoDeleteClip('gone.mp4');          // must toast through the handle
+  console.log(JSON.stringify({ calls }));
+})().catch(e => { console.error(e); process.exit(2); });
+"""
+    proc = subprocess.run(["node", "--input-type=commonjs", "-e", harness], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, f"node harness failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    result = json.loads(lines[-1])
+    assert result["calls"] == [["no such clip", "error"]]

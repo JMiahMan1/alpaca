@@ -3520,6 +3520,10 @@ document.addEventListener('DOMContentLoaded', () => {
         setTimeout(dismissToast, opts.duration || 3200);
     }
 
+    // Bridge the closure-scoped toast to module-scope helpers: the Video
+    // Studio block declares videoToast at module scope and reads it there.
+    videoToast = showToast;
+
 
     function requestsFetchOptions(controller) {
         return controller ? { signal: controller.signal } : undefined;
@@ -14838,6 +14842,13 @@ async function animRender() {
 // /v1/videos/* routes. One init guard, one generate handler: opening the tab
 // twice must never double-wire the buttons.
 
+// Module-scope handle on the closure-scoped toast, the same pattern as
+// sdModeSwitch above: the helpers below are top-level and cannot see
+// showToast inside the DOMContentLoaded closure, so the closure hands it over
+// here and they call videoToast?.(...). An unassigned handle toasts nothing
+// instead of throwing a ReferenceError mid-handler.
+let videoToast = null;
+
 function initVideoStudio() {
     const btn = document.getElementById('video-generate-btn');
     if (!btn) return;
@@ -15026,7 +15037,7 @@ async function videoDeleteClip(filename) {
         if (!resp.ok) throw new Error(data.error || 'Could not delete clip');
         await videoLoadClips();
     } catch (err) {
-        showToast(err.message || 'Could not delete clip', 'error');
+        videoToast?.(err.message || 'Could not delete clip', 'error');
     }
 }
 
@@ -15042,7 +15053,7 @@ async function videoClearAllClips() {
         }
         await videoLoadClips();
     } catch (err) {
-        showToast(err.message || 'Could not clear clips', 'error');
+        videoToast?.(err.message || 'Could not clear clips', 'error');
     }
 }
 
@@ -15061,7 +15072,7 @@ function wireVideoStudio() {
         refInput.addEventListener('change', async () => {
             const room = 4 - videoState.refs.length;
             for (const file of Array.from(refInput.files || []).slice(0, room)) {
-                try { videoState.refs.push(await videoFileToDataURL(file)); } catch (err) { showToast(`Could not read ${file.name}`, 'error'); }
+                try { videoState.refs.push(await videoFileToDataURL(file)); } catch (err) { videoToast?.(`Could not read ${file.name}`, 'error'); }
             }
             if (videoState.refs.length > 4) videoState.refs.length = 4;
             if (videoState.refs.length > 0 && videoState.selectedRef < 0) videoState.selectedRef = videoState.refs.length - 1;
@@ -15076,7 +15087,7 @@ function wireVideoStudio() {
             const room = 4 - videoState.refs.length;
             for (const file of Array.from(e.dataTransfer.files || []).slice(0, room)) {
                 if (!file.type.startsWith('image/')) continue;
-                try { videoState.refs.push(await videoFileToDataURL(file)); } catch (err) { showToast(`Could not read ${file.name}`, 'error'); }
+                try { videoState.refs.push(await videoFileToDataURL(file)); } catch (err) { videoToast?.(`Could not read ${file.name}`, 'error'); }
             }
             if (videoState.refs.length > 4) videoState.refs.length = 4;
             if (videoState.refs.length > 0 && videoState.selectedRef < 0) videoState.selectedRef = videoState.refs.length - 1;
@@ -15089,7 +15100,7 @@ function wireVideoStudio() {
         keyInput.addEventListener('change', async () => {
             const room = 8 - videoState.keyframes.length;
             for (const file of Array.from(keyInput.files || []).slice(0, room)) {
-                try { videoState.keyframes.push(await videoFileToDataURL(file)); } catch (err) { showToast(`Could not read ${file.name}`, 'error'); }
+                try { videoState.keyframes.push(await videoFileToDataURL(file)); } catch (err) { videoToast?.(`Could not read ${file.name}`, 'error'); }
             }
             if (videoState.keyframes.length > 8) videoState.keyframes.length = 8;
             if (videoState.keyframes.length > 0 && videoState.selectedKeyframe < 0) videoState.selectedKeyframe = videoState.keyframes.length - 1;
@@ -15104,7 +15115,7 @@ function wireVideoStudio() {
             const room = 8 - videoState.keyframes.length;
             for (const file of Array.from(e.dataTransfer.files || []).slice(0, room)) {
                 if (!file.type.startsWith('image/')) continue;
-                try { videoState.keyframes.push(await videoFileToDataURL(file)); } catch (err) { showToast(`Could not read ${file.name}`, 'error'); }
+                try { videoState.keyframes.push(await videoFileToDataURL(file)); } catch (err) { videoToast?.(`Could not read ${file.name}`, 'error'); }
             }
             if (videoState.keyframes.length > 8) videoState.keyframes.length = 8;
             if (videoState.keyframes.length > 0 && videoState.selectedKeyframe < 0) videoState.selectedKeyframe = videoState.keyframes.length - 1;
@@ -15139,18 +15150,18 @@ function wireVideoStudio() {
 
     function videoReuseFromImageStudio(target) {
         const src = videoGetLastImageStudioResult();
-        if (!src) { showToast('No Image Studio result to reuse yet. Generate an image first.', 'info'); return; }
+        if (!src) { videoToast?.('No Image Studio result to reuse yet. Generate an image first.', 'info'); return; }
         if (target === 'ref') {
-            if (videoState.refs.length >= 4) { showToast('Reference image limit reached (4).', 'info'); return; }
+            if (videoState.refs.length >= 4) { videoToast?.('Reference image limit reached (4).', 'info'); return; }
             videoState.refs.push(src);
             videoState.selectedRef = videoState.refs.length - 1;
         } else {
-            if (videoState.keyframes.length >= 8) { showToast('Keyframe limit reached (8).', 'info'); return; }
+            if (videoState.keyframes.length >= 8) { videoToast?.('Keyframe limit reached (8).', 'info'); return; }
             videoState.keyframes.push(src);
             videoState.selectedKeyframe = videoState.keyframes.length - 1;
         }
         videoRerenderAll();
-        showToast('Image added from Image Studio.', 'success');
+        videoToast?.('Image added from Image Studio.', 'success');
     }
     videoEl('video-reuse-image-studio')?.addEventListener('click', (e) => { e.stopPropagation(); videoReuseFromImageStudio('ref'); });
     videoEl('video-keyframe-reuse-image-studio')?.addEventListener('click', (e) => { e.stopPropagation(); videoReuseFromImageStudio('keyframe'); });
@@ -15170,7 +15181,7 @@ function wireVideoStudio() {
         audioInput.addEventListener('change', async () => {
             const file = (audioInput.files || [])[0];
             if (!file) return;
-            try { videoState.audio = await videoFileToDataURL(file); } catch (err) { showToast('Could not read the audio file', 'error'); }
+            try { videoState.audio = await videoFileToDataURL(file); } catch (err) { videoToast?.('Could not read the audio file', 'error'); }
             audioInput.value = '';
         });
     }
@@ -15195,16 +15206,16 @@ async function generateVideo() {
     const stitchMode = !!videoEl('video-mode-stitch')?.checked;
     if (stitchMode) {
         if (videoState.keyframes.length < 2) {
-            showToast('AI motion stitching needs at least 2 keyframes.', 'info');
+            videoToast?.('AI motion stitching needs at least 2 keyframes.', 'info');
             return;
         }
     } else {
         if (!prompt && videoState.refs.length === 0) {
-            showToast('Describe the motion or add reference images first.', 'info');
+            videoToast?.('Describe the motion or add reference images first.', 'info');
             return;
         }
         if (videoState.keyframes.length === 1) {
-            showToast('AI motion stitching needs at least 2 keyframes. Add one more or use Reference Images instead.', 'info');
+            videoToast?.('AI motion stitching needs at least 2 keyframes. Add one more or use Reference Images instead.', 'info');
             return;
         }
     }
