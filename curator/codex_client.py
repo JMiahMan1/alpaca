@@ -425,29 +425,9 @@ class CodexClient:
         """Return the last assistant message in the harness message shape."""
         items = _read_session_file(session_id)
         for item in reversed(items):
-            if item.get("type") == "message.delta":
-                delta = item.get("delta")
-                if isinstance(delta, dict):
-                    t = delta.get("text") or delta.get("message") or ""
-                    if isinstance(t, str) and t.strip():
-                        return {"id": item.get("id"), "role": "assistant", "parts": [{"type": "text", "text": t.strip()}]}
-                continue
-            if item.get("type") not in ("message", "system_message") or item.get("role") != "assistant":
-                continue
-            content = item.get("content")
-            text = ""
-            if isinstance(content, str):
-                text = content.strip()
-            elif isinstance(content, list):
-                chunks = []
-                for chunk in content:
-                    if isinstance(chunk, dict):
-                        t = chunk.get("text") or chunk.get("content")
-                        if isinstance(t, str) and t.strip():
-                            chunks.append(t.strip())
-                text = "\n".join(chunks).strip()
-            if text:
-                return {"id": item.get("id"), "role": "assistant", "parts": [{"type": "text", "text": text}]}
+            extracted = _message_to_parts(item)
+            if extracted and extracted["role"] == "assistant":
+                return {"id": item.get("id"), "role": "assistant", "parts": extracted["parts"]}
         return None
 
     def recent_messages(self, session_id: str, *, cwd: str = "", limit: int = 40) -> list[dict[str, Any]]:
@@ -455,11 +435,11 @@ class CodexClient:
         if not items:
             return []
         start = max(0, len(items) - limit)
-        return [_message_to_parts(item) for item in items[start:]]
+        return [m for m in (_message_to_parts(item) for item in items[start:]) if m is not None]
 
     def all_messages(self, session_id: str, *, cwd: str = "") -> list[dict[str, Any]]:
         _ = cwd
-        return [_message_to_parts(item) for item in _read_session_file(session_id)]
+        return [m for m in (_message_to_parts(item) for item in _read_session_file(session_id)) if m is not None]
 
     def session_tokens(self, session_id: str, *, cwd: str = "") -> int | None:
         _ = cwd
@@ -609,9 +589,45 @@ class CodexClient:
         ]
 
 
-def _message_to_parts(item: dict[str, Any]) -> dict[str, Any]:
-    role = str(item.get("role") or "assistant")
-    content = item.get("content")
+def _message_to_parts(item: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract one message's role+text parts from a stream-json or rollout row.
+
+    Real rollout rows are ``response_item`` with ``payload.type == "message"``
+    and role/content inside ``payload``. Stream-json rows carry role/content at
+    top level. Non-message rows (session_meta, turn_context, tool calls, ...) are
+    skipped (return None).
+    """
+    kind = item.get("type")
+    payload = item.get("payload")
+    payload = payload if isinstance(payload, dict) else {}
+
+    role = ""
+    content = None
+    if kind == "message.delta":
+        # Streaming assistant delta (stream-json / fake CLI format).
+        delta = item.get("delta")
+        if isinstance(delta, dict):
+            text = delta.get("text") or delta.get("message") or ""
+            if isinstance(text, str) and text.strip():
+                role = "assistant"
+                content = text
+            else:
+                return None
+        else:
+            return None
+    elif kind == "response_item":
+        if payload.get("type") != "message":
+            return None
+        role = str(payload.get("role") or "")
+        if role not in ("user", "assistant"):
+            return None
+        content = payload.get("content")
+    elif kind in ("message", "system_message"):
+        role = str(item.get("role") or "assistant")
+        content = item.get("content")
+    else:
+        return None
+
     parts: list[dict[str, Any]] = []
     if isinstance(content, str):
         if content.strip():
@@ -622,9 +638,13 @@ def _message_to_parts(item: dict[str, Any]) -> dict[str, Any]:
                 text = chunk.get("text") or chunk.get("content")
                 if isinstance(text, str) and text.strip():
                     parts.append({"type": "text", "text": text.strip()})
+    if not parts:
+        return None
     message: dict[str, Any] = {"id": item.get("id"), "role": role, "parts": parts}
     for key in ("timestamp", "ts", "time", "created_at"):
         raw = item.get(key)
+        if raw is None:
+            raw = payload.get(key)
         if isinstance(raw, (int, float)):
             message["time"] = {"created": int(raw)}
             break

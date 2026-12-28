@@ -449,6 +449,56 @@ def test_codex_session_summary_reads_real_format(monkeypatch, tmp_path):
     assert detail.get("tokens") == {"input": 300, "output": 500}
 
 
+def test_codex_last_message_reads_recorded_format(monkeypatch, tmp_path):
+    """last_message returns the last assistant text from a recorded rollout file."""
+    sessions_dir = tmp_path / "codex-sessions"
+    sessions_dir.mkdir(parents=True)
+    monkeypatch.setenv("CODEX_SESSIONS_DIR", str(sessions_dir))
+    rows = [
+        {"type": "session_meta", "payload": {"id": "codex-last-1", "timestamp": "2026-12-23T09:00:00Z", "cwd": str(tmp_path), "model_provider": "openai"}},
+        {"type": "turn_context", "payload": {"model": "gpt-5-codex"}},
+        {"type": "response_item", "timestamp": "2026-12-23T09:01:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "do thing"}]}},
+        {"type": "response_item", "timestamp": "2026-12-23T09:02:00Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}},
+    ]
+    root = sessions_dir / "2026" / "12" / "26"
+    root.mkdir(parents=True)
+    (root / "rollout-codex-last-1.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in rows), encoding="utf-8"
+    )
+    client = CodexClient()
+    msg = client.last_message("codex-last-1", cwd=str(tmp_path))
+    assert msg is not None
+    assert msg["role"] == "assistant"
+    assert msg["parts"][0]["text"] == "done"
+
+
+def test_codex_all_messages_reads_recorded_format(monkeypatch, tmp_path):
+    """all_messages surfaces real question/answer rows with correct roles from a recorded rollout file."""
+    sessions_dir = tmp_path / "codex-sessions"
+    sessions_dir.mkdir(parents=True)
+    monkeypatch.setenv("CODEX_SESSIONS_DIR", str(sessions_dir))
+    rows = [
+        {"type": "session_meta", "payload": {"id": "codex-all-1", "timestamp": "2026-12-23T09:00:00Z", "cwd": str(tmp_path), "model_provider": "openai"}},
+        {"type": "turn_context", "payload": {"model": "gpt-5-codex"}},
+        {"type": "response_item", "timestamp": "2026-12-23T09:01:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "do thing"}]}},
+        {"type": "response_item", "timestamp": "2026-12-23T09:02:00Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}},
+        # Non-message rows must be skipped.
+        {"type": "response_item", "timestamp": "2026-12-23T09:02:30Z", "payload": {"type": "function_call", "name": "ls", "arguments": "{}"}},
+    ]
+    root = sessions_dir / "2026" / "12" / "26"
+    root.mkdir(parents=True)
+    (root / "rollout-codex-all-1.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in rows), encoding="utf-8"
+    )
+    client = CodexClient()
+    messages = client.all_messages("codex-all-1", cwd=str(tmp_path))
+    roles = [m["role"] for m in messages]
+    assert roles == ["user", "assistant"]
+    texts = [p.get("text", "") for m in messages for p in m["parts"]]
+    assert "do thing" in texts
+    assert "done" in texts
+
+
 def test_delete_session_removes_file(monkeypatch, tmp_path):
     _setup_fake(monkeypatch, tmp_path, "good")
     client = CodexClient()
