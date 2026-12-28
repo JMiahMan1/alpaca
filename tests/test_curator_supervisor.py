@@ -1027,7 +1027,7 @@ def test_an_unavailable_harness_hands_the_job_to_another_harness(store, worktree
     # The refused route's lease was released back to the lease manager.
     assert released, "self.router.release(entry) was never called for the refused route"
     assert any(
-        str(getattr(l, "resource_id", l)).startswith("slot:account:opencode:") for l in released
+        str(getattr(rls, "resource_id", rls)).startswith("slot:account:opencode:") for rls in released
     ), "the released lease is not the refused opencode route's slot"
     # The job did not end as an error because one harness was unavailable.
     assert result["status"] != "failed"
