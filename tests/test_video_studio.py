@@ -394,7 +394,7 @@ def test_stitch_frame_lists_drops_boundary_duplicates(proxy):
 
 
 # ---------------------------------------------------------------------------
-# 3b. Regression guards for review findings (fixup-round-2 points 1-3)
+# 3b. Regression guards for review findings (fixup-round-2 points 1-6)
 # ---------------------------------------------------------------------------
 
 
@@ -441,6 +441,113 @@ def test_proxy_video_routes_use_native_sd_server_endpoints():
     assert outbound, "no client_sd_httpx.post call sites found; this guard is stale"
     for url in outbound:
         assert "/v1/videos" not in url, f"proxy posts to sd-server {url}; only native /sdcpp/v1/* video routes are valid"
+
+
+def test_stitch_takes_gif_output_encodes_animated_gif(proxy, monkeypatch, tmp_path):
+    """Review finding: GIF output was missing; output_format gif must encode one animated GIF.
+
+    Several takes whose blobs are PNG frames stitch into a single frame list
+    (boundary duplicates dropped) and encode into one animated GIF on disk.
+    """
+    import base64
+    import io
+
+    pytest.importorskip("PIL", reason="GIF stitching needs Pillow")
+    from PIL import Image
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+
+    def _png_b64(color):
+        buf = io.BytesIO()
+        Image.new("RGB", (16, 16), color).save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    takes = [
+        ([{"b64_json": _png_b64((255, 0, 0))}], {"id": "take-1"}),
+        ([{"b64_json": _png_b64((0, 255, 0))}], {"id": "take-2"}),
+    ]
+    result = proxy._stitch_takes(takes, "wan2.2-flf2v", "gif", 8)
+    assert result["stitched"] is True
+    assert result["segments"] == 2
+    item = result["data"][0]
+    assert item["mime"] == "image/gif"
+    raw = base64.b64decode(item["b64_json"])
+    assert raw.startswith(b"GIF8")
+    # The clip is saved in the clips directory and is a genuine two-frame GIF.
+    saved = tmp_path / "video_clips" / item["filename"]
+    assert saved.is_file()
+    with Image.open(saved) as gif:
+        assert gif.format == "GIF"
+        assert gif.n_frames == 2
+
+
+def test_generate_video_keyframes_gif_stitches_end_to_end(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    """Review finding: AI motion stitching across keyframes was missing.
+
+    Ordered keyframes become one native vid_gen job per adjacent pair; with
+    output_format gif the returned frames stitch into one animated GIF.
+    """
+    import base64
+    import io
+
+    pytest.importorskip("PIL", reason="GIF stitching needs Pillow")
+    from PIL import Image
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+
+    def _png_b64(color):
+        buf = io.BytesIO()
+        Image.new("RGB", (16, 16), color).save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    # Each take answers with a distinct frame; the GIF encoder collapses
+    # identical consecutive frames, so distinct frames keep the stitch visible.
+    blobs = [_png_b64((200, 30, 30)), _png_b64((30, 200, 30))]
+    state = {"n": 0}
+
+    async def _post_distinct(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "id": "vid-1",
+            "status": "completed",
+            "data": [{"b64_json": blobs[state["n"] % len(blobs)]}],
+        }
+        state["n"] += 1
+        return resp
+
+    client = _mock_sd_client(proxy, monkeypatch)
+    client.post = AsyncMock(side_effect=_post_distinct)
+    keyframes = [
+        "data:image/png;base64,AAAA",
+        "data:image/png;base64,BBBB",
+        "data:image/png;base64,CCCC",
+    ]
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "wan2.2-flf2v",
+            "prompt": "the subject turns around",
+            "keyframes": keyframes,
+            "output_format": "gif",
+            "fps": 8,
+        },
+    )
+    assert resp.status_code == 200
+    # One native job per adjacent keyframe pair, never an OpenAI-shaped route.
+    assert client.post.call_count == 2
+    for call in client.post.call_args_list:
+        assert call.args[0].endswith("/sdcpp/v1/vid_gen")
+    data = resp.json()
+    assert data["stitched"] is True
+    assert data["segments"] == 2
+    item = data["data"][0]
+    assert item["mime"] == "image/gif"
+    raw = base64.b64decode(item["b64_json"])
+    assert raw.startswith(b"GIF8")
+    with Image.open(io.BytesIO(raw)) as gif:
+        assert gif.format == "GIF"
+        assert gif.n_frames == 2
 
 
 # ---------------------------------------------------------------------------
