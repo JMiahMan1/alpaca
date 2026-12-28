@@ -394,6 +394,56 @@ def test_stitch_frame_lists_drops_boundary_duplicates(proxy):
 
 
 # ---------------------------------------------------------------------------
+# 3b. Regression guards for review findings (fixup-round-2 points 1-3)
+# ---------------------------------------------------------------------------
+
+
+def test_leave_picture_server_defined_once_and_not_a_stub():
+    """Review finding: a second pass-body _leave_picture_server shadowed the real GPU release.
+
+    The stub must never come back: exactly one definition may exist, and it must
+    actually unload the sd model instead of being a no-op callback.
+    """
+    import ast
+
+    source = (REPO_ROOT / "alpaca-proxy.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    defs = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)) and node.name == "_leave_picture_server"
+    ]
+    assert len(defs) == 1, f"expected exactly one _leave_picture_server, found {len(defs)}"
+    body = defs[0].body
+    assert not (len(body) == 1 and isinstance(body[0], ast.Pass)), "_leave_picture_server is a pass stub again"
+    called = {
+        node.func.id
+        for node in ast.walk(defs[0])
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert "_unload_sd_now" in called, "_leave_picture_server no longer releases the sd model"
+
+
+def test_proxy_video_routes_use_native_sd_server_endpoints():
+    """Review finding: the proxy posted to /v1/videos/generations on sd-server and never polled.
+
+    Video submit and job polling must use the native /sdcpp/v1/* routes; the
+    OpenAI-shaped /v1/videos/* paths exist only as the proxy's own API surface.
+    """
+    import re
+
+    source = (REPO_ROOT / "alpaca-proxy.py").read_text(encoding="utf-8")
+    # Native submit and job polling are present.
+    assert 'f"{sd_url}/sdcpp/v1/vid_gen"' in source
+    assert 'f"{sd_url}/sdcpp/v1/jobs/{job_id}"' in source
+    # No outbound sd-server POST targets an OpenAI-shaped video route.
+    outbound = re.findall(r'client_sd_httpx\.post\(\s*(f?"[^"]*")', source)
+    assert outbound, "no client_sd_httpx.post call sites found; this guard is stale"
+    for url in outbound:
+        assert "/v1/videos" not in url, f"proxy posts to sd-server {url}; only native /sdcpp/v1/* video routes are valid"
+
+
+# ---------------------------------------------------------------------------
 # 4. Web app /api/video/* bridge routes + Video Studio UI markup
 # ---------------------------------------------------------------------------
 
