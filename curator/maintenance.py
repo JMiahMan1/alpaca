@@ -112,7 +112,8 @@ def drain_status(store: Store) -> dict[str, Any]:
     for job in running_rows:
         job_id = str(job["id"])
         attempt = store.fetchone(
-            "SELECT process_group, session_id FROM attempts WHERE job_id=? AND ended_at IS NULL ORDER BY attempt_number DESC LIMIT 1",
+            "SELECT process_group, session_id FROM attempts WHERE job_id=? AND ended_at IS NULL"
+            " ORDER BY started_at DESC, rowid DESC LIMIT 1",
             (job_id,),
         )
         pgid = str(attempt["process_group"]) if attempt and attempt.get("process_group") else None

@@ -2319,7 +2319,8 @@ class Supervisor:
         # instead of committing a WIP or resurrecting it back to queued.
         if state == "cancelling":
             attempt = self.store.fetchone(
-                "SELECT id, process_group, session_id FROM attempts WHERE job_id=? AND ended_at IS NULL ORDER BY attempt_number DESC LIMIT 1",
+                "SELECT id, process_group, session_id FROM attempts WHERE job_id=? AND ended_at IS NULL"
+                " ORDER BY started_at DESC, rowid DESC LIMIT 1",
                 (job_id,),
             )
             session_id = str(attempt["session_id"]) if attempt and attempt.get("session_id") else None
@@ -2345,7 +2346,8 @@ class Supervisor:
 
         # (a) Mark the running attempt with its own maintenance flag.
         attempt = self.store.fetchone(
-            "SELECT id, process_group, session_id FROM attempts WHERE job_id=? AND ended_at IS NULL ORDER BY attempt_number DESC LIMIT 1",
+            "SELECT id, process_group, session_id FROM attempts WHERE job_id=? AND ended_at IS NULL"
+            " ORDER BY started_at DESC, rowid DESC LIMIT 1",
             (job_id,),
         )
         session_id = str(attempt["session_id"]) if attempt and attempt.get("session_id") else None
