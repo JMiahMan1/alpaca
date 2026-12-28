@@ -15245,11 +15245,7 @@ async function generateVideo() {
         const item = (data.data || [])[0] || {};
         let src = item.url || '';
         let mime = item.mime;
-        if (item.b64_json) {
-            if (!mime && src) {
-                const ext = src.split('.').pop().toLowerCase();
-                mime = ext === 'gif' ? 'image/gif' : ext === 'webm' ? 'video/webm' : 'video/mp4';
-            }
+        if (!src && item.b64_json) {
             if (!mime) throw new Error('The server returned no MIME type for the video.');
             src = `data:${mime};base64,${item.b64_json}`;
         }
@@ -15272,7 +15268,7 @@ async function generateVideo() {
                 preview.appendChild(vid);
             }
         }
-        videoState.lastResult = { src, mime, outputFormat };
+        videoState.lastResult = { src, mime, outputFormat, filename: item.filename || '' };
         if (result) result.style.display = '';
         videoSetStatus('Done - preview below', 'ok');
         void videoLoadClips();
@@ -15299,14 +15295,18 @@ function downloadVideoResult() {
     if (!last || !last.src) return;
     const a = document.createElement('a');
     a.href = last.src;
-    let ext = 'bin';
-    if (last.mime) {
-        ext = last.mime === 'image/gif' ? 'gif' : last.mime === 'video/webm' ? 'webm' : 'mp4';
+    if (last.filename) {
+        a.download = last.filename;
     } else {
-        const urlExt = last.src.split('.').pop().toLowerCase();
-        if (urlExt === 'gif' || urlExt === 'mp4' || urlExt === 'webm') ext = urlExt;
+        let ext = 'bin';
+        if (last.mime) {
+            ext = last.mime === 'image/gif' ? 'gif' : last.mime === 'video/webm' ? 'webm' : 'mp4';
+        } else {
+            const urlExt = last.src.split('.').pop().toLowerCase();
+            if (urlExt === 'gif' || urlExt === 'mp4' || urlExt === 'webm') ext = urlExt;
+        }
+        a.download = `alpaca-video.${ext}`;
     }
-    a.download = `alpaca-video.${ext}`;
     document.body.appendChild(a);
     a.click();
     a.remove();

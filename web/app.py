@@ -3731,7 +3731,6 @@ def video_generate_api():
 # /app/data with WORKDIR /app, so the dashboard and the proxy share one
 # clips store and the saved-clips gallery can serve what the proxy saved.
 VIDEO_CLIPS_DIR = Path(os.getenv("DATA_DIR", "data")) / "video_clips"
-VIDEO_CLIPS_DIR.mkdir(parents=True, exist_ok=True)
 
 def _safe_clip_path(filename: str) -> Path | None:
     """Validate and return a safe clip path, or None if unsafe.
@@ -3757,6 +3756,7 @@ def video_clips_list():
     """List all saved video clips."""
     clips = []
     try:
+        VIDEO_CLIPS_DIR.mkdir(parents=True, exist_ok=True)
         for p in sorted(VIDEO_CLIPS_DIR.iterdir()):
             if p.is_file() and p.suffix in (".mp4", ".webm", ".gif"):
                 clips.append({"filename": p.name, "url": f"/api/video/clips/{p.name}", "size": p.stat().st_size})

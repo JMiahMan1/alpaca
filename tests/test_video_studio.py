@@ -9,7 +9,8 @@ Covers:
 
 The proxy lives in ``alpaca-proxy.py`` (a hyphen, so it is not importable as
 ``alpaca_proxy``); it is loaded here with importlib under the alias the tests
-use. The web layer needs flask, which lives in the job worktree's ``.venv``.
+use. The web layer imports flask; those tests are skipped when flask is
+not installed (pytest.importorskip).
 """
 
 from __future__ import annotations
