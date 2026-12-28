@@ -732,20 +732,19 @@ services:
     # Neither takes effect until the container is recreated -- `docker compose
     # restart` reuses the existing config. Verify with
     # `docker inspect -f '{{.HostConfig.Memory}}' sd-server`.
-    # 24g, and NOT the 16g this line first carried. A cgroup limit counts page
-    # cache as well as anonymous memory, and sd-server's page cache is the GGUF
-    # model file itself: measured idle anon 4.6 GB with 13.5 GB of reclaimable
-    # cache on top, and a cgroup *peak* of 20.7 GB during a 640x768 reference
-    # edit. A 16g limit therefore does not "waste" headroom, it kills the model
-    # mid-render. 24g is a real bound on a 30 GB box and still leaves ~6 GB for
-    # everything else. Verify with:
+    # 36g on the 64 GB host (previously 24g on the 30 GB host). A cgroup limit
+    # counts page cache as well as anonymous memory, and LTX-2.5 video generation
+    # holds 13.6 GB diffusion weights + 15.4 GB Gemma-4 text encoder + 1.5 GB VAE
+    # in page cache (~30.5 GB total), which caused exit 137 OOM kills on back-to-back
+    # and multi-keyframe video jobs at 24g while 46 GB host RAM sat free. 36g leaves
+    # ~28 GB headroom for the OS and other containers on the 64 GB host. Verify with:
     #   docker exec sd-server cat /sys/fs/cgroup/memory.stat | grep -E '^(anon|file) '
     #   docker exec sd-server cat /sys/fs/cgroup/memory.peak
-    mem_limit: 24g
+    mem_limit: 36g
     deploy:
       resources:
         limits:
-          memory: 24G
+          memory: 36G
         reservations:
           devices:
             - driver: cdi
