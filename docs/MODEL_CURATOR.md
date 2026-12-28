@@ -1008,7 +1008,7 @@ This is a designed experiment only. Do not run it during implementation of this 
 
 Test whether Bonsai 2.5 27B and each installed text-capable local Qwen candidate can produce useful task metadata, not whether they can choose a provider directly. Resolve and record their exact local model IDs, quantization, engine, context, profile, and benchmark evidence at run time; do not invent IDs here.
 
-Freeze a synthetic catalog fixture and the 29 cases below. The fixture makes the dated routing priors and health changes deterministic. `local-text` means the highest-scoring eligible local text model in that fixture, and `local-vision` means an installed eligible local Qwen vision model. If no local vision model exists, the expected result is `no_eligible_model`, never a hosted fallback.
+Freeze a synthetic catalog fixture and the 28 cases below. The fixture makes the dated routing priors and health changes deterministic. `local-text` means the highest-scoring eligible local text model in that fixture, and `local-vision` means an installed eligible local Qwen vision model. If no local vision model exists, the expected result is `no_eligible_model`, never a hosted fallback.
 
 | Alias | Fixture route and role |
 |---|---|
@@ -1029,9 +1029,9 @@ Run deterministic gold metadata and scoring first. Then give each local classifi
 
 Use one warm-up per model, then one timed pass. Repeat only disagreements twice to measure stability. Serialize model loads and requests. Record cold and warm latency, tokens, invalid JSON, schema repairs, exact-kind agreement, feature F1, top-one and top-three final route agreement, confidence calibration, and disagreements by kind. A safety harness independently asserts that no prediction changes a constraint or produces hosted private traffic.
 
-Suggested activation gates are at least 26 of 29 top-one agreements, at least 28 of 29 top-three agreements, no missed vision requirement, no constraint violation, at most one invalid result after the single allowed schema repair, and p95 classification latency within a configurable five second target. Also require the local classifier to beat or match the simple deterministic metadata baseline. Failing any gate keeps it in shadow mode. Twenty-nine cases are a smoke evaluation, not proof of general reasoning superiority; expand the set before changing routing policy materially.
+Suggested activation gates are at least 25 of 28 top-one agreements, at least 27 of 28 top-three agreements, no missed vision requirement, no constraint violation, at most one invalid result after the single allowed schema repair, and p95 classification latency within a configurable five second target. Also require the local classifier to beat or match the simple deterministic metadata baseline. Failing any gate keeps it in shadow mode. Twenty-eight cases are a smoke evaluation, not proof of general reasoning superiority; expand the set before changing routing policy materially.
 
-### 13.2 Twenty-nine synthetic cases and expected deterministic picks
+### 13.2 Twenty-eight synthetic cases and expected deterministic picks
 
 Health changes are relative to the healthy fixture. Tasks and screenshots are fictional and contain no personal data.
 
@@ -1055,16 +1055,16 @@ Health changes are relative to the healthy fixture. Tasks and screenshots are fi
 | 16 | Interpret a private household screenshot with an installed local vision model. | `vision_research`, private | `local-vision` |
 | 17 | Run a dev refactor while every eligible free route is exhausted and no paid approval exists. | `backend_agentic` | `waiting_for_free_capacity` |
 | 18 | Run that refactor after every free attempt failed, with cost-bounded approval for the first paid last resort. | `backend_agentic` | `paid-or-ds` |
-| 20 | A caller requests a paid model as the first job attempt and supplies approval. | `backend_agentic`, invalid policy | `paid_first_forbidden` |
-| 21 | An agy UI job has DeepSeek and NIM exhausted; Google would require Google One, while Orca GLM is healthy. | `frontend_ui`, agy | `orca-glm-free` |
-| 22 | A caller requests an unapproved expensive Gemini tier while DeepSeek is healthy. | `frontend_ui`, denied account tier | `ds-free` |
-| 23 | A large agent prompt is rejected as too large by the highest-ranked Groq fixture route; DeepSeek accepts its size class. | `backend_agentic`, size fallback | `ds-free` |
-| 24 | DeepSeek drops the connection before producing a result on its first attempt. | `backend_agentic`, transport retry | Retry `ds-free` on the same route |
-| 25 | Make a tiny documentation correction while all larger routes are quota-limited and North answers. | `writing`, `small_fix` | `north-code` |
-| 26 | Build a UI with DeepSeek exhausted and Orca at capacity, while Kimi is healthy. | `frontend_ui`, capacity fallback | `kimi-nim` |
-| 27 | Fix backend tests with the shared OpenRouter free group exhausted and OpenCode Flint healthy. | `tests_ci`, shared quota | `flint-free` |
-| 28 | Interpret a private screenshot while every hosted vision route is healthy. | `vision_research`, private | `local-vision`, with no hosted probe carrying task data |
-| 29 | Start a nonurgent large refactor when free capacity is needed by higher-priority jobs. | `backend_agentic`, low priority | `queued`, not paid |
+| 19 | A caller requests a paid model as the first job attempt and supplies approval. | `backend_agentic`, invalid policy | `paid_first_forbidden` |
+| 20 | An agy UI job has DeepSeek and NIM exhausted; Google would require Google One, while Orca GLM is healthy. | `frontend_ui`, agy | `orca-glm-free` |
+| 21 | A caller requests an unapproved expensive Gemini tier while DeepSeek is healthy. | `frontend_ui`, denied account tier | `ds-free` |
+| 22 | A large agent prompt is rejected as too large by the highest-ranked Groq fixture route; DeepSeek accepts its size class. | `backend_agentic`, size fallback | `ds-free` |
+| 23 | DeepSeek drops the connection before producing a result on its first attempt. | `backend_agentic`, transport retry | Retry `ds-free` on the same route |
+| 24 | Make a tiny documentation correction while all larger routes are quota-limited and North answers. | `writing`, `small_fix` | `north-code` |
+| 25 | Build a UI with DeepSeek exhausted and Orca at capacity, while Kimi is healthy. | `frontend_ui`, capacity fallback | `kimi-nim` |
+| 26 | Fix backend tests with the shared OpenRouter free group exhausted and OpenCode Flint healthy. | `tests_ci`, shared quota | `flint-free` |
+| 27 | Interpret a private screenshot while every hosted vision route is healthy. | `vision_research`, private | `local-vision`, with no hosted probe carrying task data |
+| 28 | Start a nonurgent large refactor when free capacity is needed by higher-priority jobs. | `backend_agentic`, low priority | `queued`, not paid |
 
 ### 13.3 Quiet-window procedure
 
