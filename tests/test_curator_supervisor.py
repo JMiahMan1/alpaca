@@ -1009,13 +1009,17 @@ def test_an_unavailable_harness_hands_the_job_to_another_harness(store, worktree
         rows = held_slots()
         assert len(rows) == 1, f"refused route still holds a lease: {rows}"
         assert entry.lease is not None and rows[0]["resource_id"] == entry.lease.resource_id
-        # The refused route's lease is gone (not the same lease row/token); the
-        # held slot belongs to this fallback attempt, not the refused one.
+        # The refused route's lease row is absent from held_slots(): the held
+        # slot belongs to this fallback attempt, not the refused one (same
+        # resource_id may be reused at capacity 1, so check the lease identity).
         assert refused_lease
-        held_tokens = {row["fencing_token"] for row in rows}
-        assert refused_lease[0].fencing_token not in held_tokens, (
-            f"refused route lease still held: {rows}"
+        refused = refused_lease[0]
+        refused_row_present = any(
+            row["resource_id"] == refused.resource_id and row["fencing_token"] == refused.fencing_token
+            for row in rows
         )
+        assert not refused_row_present, f"refused route lease still held: {rows}"
+        assert rows[0]["fencing_token"] != refused.fencing_token
         return behaviors[0](entry, prompt, resume, state)
 
     # Capacity one on the shared opencode account group: the refused route and
