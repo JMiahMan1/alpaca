@@ -24,6 +24,8 @@ import json
 import logging
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -82,8 +84,51 @@ def repositories() -> dict[str, str]:
     return found
 
 
+def _read_github_via_gh(cmd: list[str], path: str) -> Any | None:
+    """Read a GitHub API path using an authenticated gh CLI command (local or over SSH)."""
+    if not cmd or not path.startswith("/"):
+        return None
+    arg = shlex.quote(path) if Path(cmd[0]).name == "ssh" else path
+    try:
+        done = subprocess.run(
+            [*cmd, "api", arg],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0 or not done.stdout.strip():
+        return None
+    try:
+        return json.loads(done.stdout)
+    except ValueError:
+        return None
+
+
 def read_github(path: str) -> Any:
-    request = urllib.request.Request("https://api.github.com" + path, headers={"Accept": "application/vnd.github+json"})
+    """Read GitHub's REST API, preferring an authenticated gh CLI (5000 req/hr) before unauthenticated HTTPS (60 req/hr)."""
+    gh_cmd_raw = os.environ.get("CURATOR_GH_CMD", "").strip()
+    if gh_cmd_raw:
+        via_cmd = _read_github_via_gh(shlex.split(gh_cmd_raw), path)
+        if via_cmd is not None:
+            return via_cmd
+    gh_bin = shutil.which("gh")
+    if gh_bin:
+        via_local = _read_github_via_gh([gh_bin], path)
+        if via_local is not None:
+            return via_local
+    headers = {"Accept": "application/vnd.github+json"}
+    token = (
+        os.environ.get("CURATOR_GITHUB_TOKEN", "").strip()
+        or os.environ.get("GITHUB_TOKEN", "").strip()
+        or os.environ.get("GH_TOKEN", "").strip()
+    )
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request("https://api.github.com" + path, headers=headers)
     with urllib.request.urlopen(request, timeout=30) as answer:
         return json.load(answer)
 
