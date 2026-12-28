@@ -1362,7 +1362,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         attempts = self.store.fetchall(
             "SELECT id, job_id, route_id, attempt_number, session_id, started_at, ended_at, cost_microusd, tokens_in, tokens_out, tokens_reasoning,"
             " tokens_cache_read, tokens_cache_write, estimated_cost_microusd, estimated_cost_source, estimated_rate_kind"
-            f" FROM attempts WHERE job_id IN ({marks}) ORDER BY job_id, attempt_number",
+            f" FROM attempts WHERE job_id IN ({marks}) ORDER BY job_id, started_at, rowid",
             job_ids,
         )
         by_job: dict[str, list[dict[str, Any]]] = {}
@@ -2439,7 +2439,8 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         so the read can never be steered off the job's own files.
         """
         attempts = self.store.fetchall(
-            "SELECT id FROM attempts WHERE job_id=? ORDER BY attempt_number DESC, started_at DESC",
+            "SELECT id FROM attempts WHERE job_id=?"
+            " ORDER BY (ended_at IS NULL) DESC, started_at DESC, rowid DESC",
             (job_id,),
         )
         attempts_dir = job_artifact_dir(job_id, create=False) / "attempts"
@@ -2682,7 +2683,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         marks = ", ".join("?" for _ in job_ids)
 
         attempts = self.store.fetchall(
-            "SELECT job_id, route_id, attempt_number, started_at, ended_at, session_id"
+            "SELECT rowid, job_id, route_id, attempt_number, started_at, ended_at, session_id"
             f" FROM attempts WHERE job_id IN ({marks})",
             job_ids,
         )
@@ -2733,7 +2734,11 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             job_attempts = attempts_by_job.get(job_id, [])
             latest = max(
                 job_attempts,
-                key=lambda attempt: (attempt["attempt_number"], attempt["started_at"]),
+                key=lambda attempt: (
+                    attempt["ended_at"] is None,
+                    attempt["started_at"] or "",
+                    attempt.get("rowid", 0),
+                ),
                 default=None,
             )
             started_at = min((attempt["started_at"] for attempt in job_attempts), default=None)
