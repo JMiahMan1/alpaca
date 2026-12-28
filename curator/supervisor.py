@@ -21,7 +21,7 @@ import statistics
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -307,6 +307,13 @@ STEADY_STEPS = 6
 NUDGE_STREAMING_GRACE_S = 20 * 60
 #: Output within this many seconds counts as streaming now.
 STREAMING_RECENT_S = 90
+#: Maximum seconds a single uninterrupted reasoning-only assistant turn (with
+#: zero text or tool calls) may stream before the watchdog treats it as a
+#: reasoning loop and hands off to the next model. Configurable via
+#: CURATOR_MAX_REASONING_ONLY_S.
+MAX_REASONING_ONLY_S = 10 * 60
+#: How often leases are renewed while _terminal_result() runs verification checks.
+VERIFY_LEASE_HEARTBEAT_S = 60.0
 #: For high-priority jobs (lane 0-1 or priority 1-2), wait up to this many
 #: minutes for a strong route before starting on a weaker one. Default 5 minutes.
 #: Configurable via CURATOR_STRONG_ROUTE_WAIT_S.
@@ -766,6 +773,38 @@ def message_is_complete(message: dict[str, Any] | None) -> bool:
     return isinstance(finish, str) and bool(finish.strip())
 
 
+def reasoning_only_secs(message: dict[str, Any] | None, now: float) -> float | None:
+    """Seconds an incomplete assistant turn has streamed only reasoning parts.
+
+    Returns ``None`` when the message is complete, has any non-reasoning part
+    (text or tool call), or lacks a numeric start timestamp (keeping synthetic
+    timestamp-less test stubs untouched).
+    """
+    if not isinstance(message, dict) or message_is_complete(message):
+        return None
+    parts = message_parts(message)
+    if not parts:
+        return None
+    if any(str(part.get("type") or "") != "reasoning" for part in parts):
+        return None
+    newest_time = parts[-1].get("time")
+    if isinstance(newest_time, dict):
+        completed = newest_time.get("completed")
+        if isinstance(completed, (int, float)) and completed > 0:
+            return None
+    start_ms = None
+    first_part_time = parts[0].get("time")
+    if isinstance(first_part_time, dict):
+        start_ms = first_part_time.get("created")
+    if not isinstance(start_ms, (int, float)) or start_ms <= 0:
+        msg_time = message.get("time")
+        if isinstance(msg_time, dict):
+            start_ms = msg_time.get("firstToken") or msg_time.get("created")
+    if not isinstance(start_ms, (int, float)) or start_ms <= 0:
+        return None
+    return max(0.0, now - float(start_ms) / 1000.0)
+
+
 def first_word_wait_s(message: dict[str, Any] | None, now: float) -> float:
     """Calculate the wait time for a model's first word.
 
@@ -848,11 +887,13 @@ class StallWatchdog:
         *,
         stall_secs: int = STALL_SECS,
         tool_max_secs: int = TOOL_MAX_SECS,
+        reasoning_max_secs: int = MAX_REASONING_ONLY_S,
     ) -> None:
         self.client = client
         self.clock = clock
         self.stall_secs = stall_secs
         self.tool_max_secs = tool_max_secs
+        self.reasoning_max_secs = reasoning_max_secs
         self.last_fingerprint = ""
         self.last_change = clock()
         self.checked = False
@@ -866,6 +907,9 @@ class StallWatchdog:
         #: Set when a model produced a first token but then went silent with no
         #: tool running. The supervisor treats this as a slow/frozen route.
         self.frozen_after_first_token = False
+        #: Set when a single reasoning-only turn exceeds ``reasoning_max_secs``
+        #: without emitting any text or tool call (endless thinking spiral).
+        self.reasoning_loop = False
 
     def reset(self) -> None:
         self.last_fingerprint = ""
@@ -873,6 +917,7 @@ class StallWatchdog:
         self.checked = False
         self.saw_output = False
         self.frozen_after_first_token = False
+        self.reasoning_loop = False
 
     def read_message(self, session_id: str, cwd: str) -> dict[str, Any] | None:
         return self.client.last_message(session_id, cwd=cwd)
@@ -902,6 +947,29 @@ class StallWatchdog:
             self.last_change = now
             self.checked = False
             return WatchDecision.PROGRESS
+        reasoning_secs = reasoning_only_secs(message, now)
+        if (
+            self.reasoning_max_secs > 0
+            and self.saw_output
+            and fingerprint != self.baseline
+            and reasoning_secs is not None
+            and reasoning_secs >= self.reasoning_max_secs
+        ):
+            diagnosis = message_diagnosis(message, now)
+            diagnosis["quiet_s"] = now - self.last_change
+            diagnosis["running_shell_tool_secs"] = None
+            diagnosis["reasoning_only_secs"] = round(reasoning_secs, 1)
+            self.reasoning_loop = True
+            self.frozen_after_first_token = False
+            self._last_diagnosis = Diagnosis(
+                session_id=session_id,
+                fingerprint=fingerprint,
+                quiet_s=now - self.last_change,
+                running_shell_tool_secs=None,
+                running_task_age=diagnosis.get("running_task_age"),
+                evidence=diagnosis,
+            )
+            return WatchDecision.STALL
         live = self._live_activity(session_id)
         if live is not None and live > self.last_change:
             # Streaming output the stored message does not show yet (a long
@@ -1414,6 +1482,8 @@ class SupervisorConfig:
     #: Threshold for detecting slow first word on a queued route (default 90 seconds).
     slow_first_word_s: int = SLOW_FIRST_WORD_S
     steady_first_word_s: int = STEADY_FIRST_WORD_S
+    #: Ceiling on a single reasoning-only turn with zero text or tool calls.
+    max_reasoning_only_s: int = MAX_REASONING_ONLY_S
 
 
 def _env_int(name: str, default: int) -> int:
@@ -1453,6 +1523,7 @@ def supervisor_config_from_env() -> SupervisorConfig:
         subsequent_gap_s=_env_int("CURATOR_SUBSEQUENT_GAP_S", SUBSEQUENT_GAP_S),
         slow_first_word_s=_env_int("CURATOR_SLOW_FIRST_WORD_S", SLOW_FIRST_WORD_S),
         steady_first_word_s=_env_int("CURATOR_STEADY_FIRST_WORD_S", STEADY_FIRST_WORD_S),
+        max_reasoning_only_s=_env_int("CURATOR_MAX_REASONING_ONLY_S", MAX_REASONING_ONLY_S),
     )
 
 
@@ -1493,6 +1564,8 @@ class AttemptState:
     limit_text: str = ""
     #: Set when the attempt ends due to slow first word on a queued route.
     slow_route: bool = False
+    #: Set when the attempt ended due to an endless reasoning-only turn.
+    reasoning_loop: bool = False
     #: The route is currently queued waiting for first words (suppress nudge).
     queued_first_word: bool = False
     #: The submitter-named model for this job (None means any free route).
@@ -3669,6 +3742,7 @@ class Supervisor:
             self.clock,
             stall_secs=self.config.stall_secs,
             tool_max_secs=self.config.tool_max_secs,
+            reasoning_max_secs=self.config.max_reasoning_only_s,
         )
         verify_fixups = 0
         clarify_fixups = 0
@@ -3756,10 +3830,13 @@ class Supervisor:
                 self._last_session_by_job[(str(job["id"]), entry.route_id)] = (state.session_id, job["worktree"])
                 self._last_session[entry.route_id] = (state.session_id, job["worktree"])
             exit_code = self._exit_code(handle)
-            outcome = self._terminal_result(job, state, exit_code, report_path)
+            with self._keep_leases_alive(job["id"], entry.lease):
+                outcome = self._terminal_result(job, state, exit_code, report_path)
             error_class = outcome.terminal.error_class or ("ok" if outcome.terminal.ok else "unknown")
             if stall_exhausted and state.slow_route:
                 error_class = "slow_first_word"
+            elif stall_exhausted and state.reasoning_loop:
+                error_class = "reasoning_loop"
             elif restart and state.loop_note:
                 error_class = "looping"
             elif state.hit_runtime_cap:
@@ -4183,6 +4260,22 @@ class Supervisor:
                     # killing the client alone leaves the server session alive.
                     if not self._halt_attempt(job, state, handle):
                         raise WriterSurvived(job_id)
+                    if watchdog.reasoning_loop:
+                        # A single uninterrupted reasoning-only turn exceeded its
+                        # ceiling without emitting text or a tool call. Move on
+                        # to the next model instead of burning restarts on the loop.
+                        state.reasoning_loop = True
+                        ev = diagnosis.evidence if diagnosis else {}
+                        self.emit(
+                            job_id,
+                            "REASONING_LOOP",
+                            {
+                                "native_id": state.entry.native_id,
+                                "session_id": state.session_id,
+                                "reasoning_only_secs": ev.get("reasoning_only_secs", self.config.max_reasoning_only_s),
+                            },
+                        )
+                        return False, True
                     if watchdog.frozen_after_first_token:
                         # The model started answering but then went silent with no
                         # tool running. Count it as slow for this model and move on
@@ -4340,17 +4433,38 @@ class Supervisor:
             # file change AND no commit, terminate the attempt and fall through to a
             # stronger route. The work on disk is preserved for the next attempt.
             # Skip for exempt job kinds.
+            last_change_at = max(
+                (t for t in (last_commit_at, last_worktree_edit_at) if t is not None),
+                default=None,
+            )
+            still_streaming_grace = (
+                self._streaming(state, now)
+                and now - started < self.config.first_edit_grace_s + NUDGE_STREAMING_GRACE_S
+            )
+            stalled_after_change = (
+                last_change_at is not None
+                and now - last_change_at >= self.config.no_progress_terminate_s
+            )
+            stalled_without_change = (
+                last_change_at is None
+                and not still_streaming_grace
+                and (
+                    now - started >= self.config.first_edit_grace_s + self.config.no_progress_terminate_s
+                    or (
+                        state.entry.nudges >= MAX_NUDGES
+                        and now - last_progress >= self.config.no_progress_terminate_s
+                    )
+                )
+            )
             if (
                 not is_exempt_kind
                 and state.session_id
                 and not state.queued_first_word
-                and last_commit_at is not None
-                and last_worktree_edit_at is not None
-                and now - last_commit_at >= self.config.no_progress_terminate_s
-                and now - last_worktree_edit_at >= self.config.no_progress_terminate_s
+                and (stalled_after_change or stalled_without_change)
                 and not self._busy_with_tool(job_id, state, now)
             ):
-                minutes = int((now - max(last_commit_at, last_worktree_edit_at)) // 60)
+                ref_at = last_change_at if last_change_at is not None else started
+                minutes = int((now - ref_at) // 60)
                 self.emit(
                     job_id,
                     "NO_PROGRESS_TERMINATE",
@@ -4358,8 +4472,10 @@ class Supervisor:
                         "native_id": state.entry.native_id,
                         "session_id": state.session_id,
                         "minutes": minutes,
-                        "last_commit_at": epoch_to_iso(last_commit_at),
-                        "last_worktree_edit_at": epoch_to_iso(last_worktree_edit_at),
+                        "last_commit_at": epoch_to_iso(last_commit_at) if last_commit_at is not None else None,
+                        "last_worktree_edit_at": (
+                            epoch_to_iso(last_worktree_edit_at) if last_worktree_edit_at is not None else None
+                        ),
                         "job_kind": job_kind,
                     },
                 )
@@ -4410,6 +4526,49 @@ class Supervisor:
                 )
                 last_heartbeat = now
             self._until_next_look(handle)
+
+    @contextlib.contextmanager
+    def _keep_leases_alive(
+        self,
+        job_id: str,
+        route_lease: Any,
+        *,
+        interval_s: float = VERIFY_LEASE_HEARTBEAT_S,
+    ) -> Iterator[None]:
+        """Keep worktree and route leases renewed while verification checks run.
+
+        Long Playwright / build verification checks can run for 10+ minutes
+        after the worker process exits; without periodic heartbeats the leases
+        would silently expire mid-check.
+        """
+        if self.leases is None:
+            yield
+            return
+        active = [lease for lease in (self._worktree_leases.get(job_id), route_lease) if lease is not None]
+        if not active:
+            yield
+            return
+
+        def _beat() -> None:
+            for lease in active:
+                with contextlib.suppress(Exception):
+                    self.leases.heartbeat(lease)
+
+        _beat()
+        stop = threading.Event()
+        wait_s = max(0.05, float(interval_s))
+
+        def _loop() -> None:
+            while not stop.wait(wait_s):
+                _beat()
+
+        thread = threading.Thread(target=_loop, name="verify-lease-heartbeat", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join(timeout=2.0)
 
     def _until_next_look(self, handle: Any) -> None:
         """Wait for the next look at a run, but no longer than it lasts: the next model starts at once."""
