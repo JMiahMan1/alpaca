@@ -588,6 +588,13 @@ def test_a_report_that_only_ran_tests_claims_success():
     report = WorkerReport(test_counts={"pytest": 42}, checklist=[], files_changed=[])
     findings = detect_weak_model_artifacts("", report)
     assert "empty_report_claims_success_after_running_tests" in findings
+    assert "no_files_changed_claims_complete" in findings
+
+    # When the branch already has real committed changes vs base_sha, a follow-up
+    # verification report with files_changed=[] must not be falsely rejected.
+    clean_diff = "\n".join(["+++ b/app.py", "+def fixed():", "+    return 1"])
+    assert detect_weak_model_artifacts(clean_diff, report) == []
+    assert detect_weak_model_artifacts("", report, files={"app.py": ("x = 1\n", "x = 2\n")}) == []
 
 
 def test_a_diff_with_line_numbers_blocks_completion(store, worktree, harness, tmp_path, monkeypatch):
