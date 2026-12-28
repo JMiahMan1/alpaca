@@ -388,6 +388,22 @@
   .jb-standrow .nm { flex: 1; text-align: left; overflow:hidden; text-overflow: ellipsis; white-space: nowrap; }
   .jb-standrow .nw { font-variant-numeric: tabular-nums; color: var(--gold2); }
 
+  /* exit confirmation: one question before leaving a room, a match or Jubilee itself */
+  #jb-exit-confirm { position: fixed; inset: 0; z-index: 40; display: none; align-items: center; justify-content: center;
+    background: rgba(6,3,20,.7); backdrop-filter: blur(3px);
+    padding: calc(16px + var(--fk-safe-top)) calc(16px + var(--fk-safe-right)) calc(16px + var(--fk-safe-bottom)) calc(16px + var(--fk-safe-left)); }
+  #jb-exit-confirm.show { display: flex; animation: jb-fadein .18s ease-out; }
+  .jb-exit-card { width: min(420px, 100%); max-height: 86vh; overflow-y: auto; text-align: center;
+    background: radial-gradient(130% 90% at 50% -10%, #3b1d7a 0%, var(--deep) 62%);
+    border: 2px solid var(--gold); border-radius: 22px; box-shadow: 0 18px 50px rgba(0,0,0,.55), 0 0 26px rgba(255,200,61,.2);
+    padding: 22px 20px 20px; animation: jb-sheetup .3s cubic-bezier(.2,1.25,.35,1); }
+  .jb-exit-card h2 { margin: 0 0 8px; font-size: 22px; font-weight: 900; color: var(--gold); text-shadow: 0 2px 0 #4a2c00; line-height: 1.15; }
+  .jb-exit-card p { margin: 0 0 18px; font-size: 14px; font-weight: 700; color: #d9cffc; line-height: 1.45; }
+  .jb-exit-btns { display: flex; flex-direction: column; gap: 10px; }
+  .jb-exit-btns .jb-btn { width: 100%; min-height: 44px; text-transform: none; letter-spacing: 0; font-size: 15px; }
+  .jb-exit-btns .jb-btn.ghost { font-size: 14px; padding: 10px 14px; }
+  #jb-exit-confirm .jb-btn:focus-visible { outline: 3px solid var(--gold2); outline-offset: 2px; }
+
   /* jail + shake vignettes */
   #jb-flash { position: fixed; inset: 0; z-index: 15; pointer-events: none; opacity: 0; background: radial-gradient(120% 100% at 50% 50%, transparent 62%, rgba(255,40,40,.45)); transition: opacity .18s; }
   #jb-flash.on { opacity: 1; }
@@ -653,6 +669,18 @@
 
 <!-- match end -->
 <div id="jb-end"><div class="crown">👑</div><h1 id="jb-end-title">Match complete</h1><div class="jb-end-sub" id="jb-end-sub"></div><div class="standings" id="jb-end-standings"></div><div class="jb-awards" id="jb-end-awards"></div><button class="jb-btn big" id="jb-end-again">Rematch</button><button class="jb-btn ghost" id="jb-end-leave">Back to the lobby</button></div>
+
+<!-- exit confirmation: Back, a leave tap and a browser close all ask first -->
+<div id="jb-exit-confirm" role="alertdialog" aria-modal="true" aria-labelledby="jb-exit-title" aria-describedby="jb-exit-msg">
+  <div class="jb-exit-card">
+    <h2 id="jb-exit-title">Exit Jubilee?</h2>
+    <p id="jb-exit-msg">Are you sure you want to exit Jubilee?</p>
+    <div class="jb-exit-btns">
+      <button class="jb-btn" id="jb-exit-stay">Keep playing</button>
+      <button class="jb-btn ghost" id="jb-exit-go">Exit game</button>
+    </div>
+  </div>
+</div>
 
 <!-- the Herald: big moments, one banner at a time -->
 <div id="jb-herald" aria-live="polite"></div>
@@ -3308,11 +3336,6 @@ $('jb-exit').innerHTML = ui('close');
     if (msg) $('jb-lobby-err').textContent = msg;
   }
 
-  tap($('jb-leave'), function () {
-    var code = state.code, pid = state.pid;
-    leaveToLobby();
-    if (code && pid) post('/api/jubilee/rooms/' + encodeURIComponent(code) + '/leave', { player_id: pid }).catch(function () {});
-  });
   tap($('jb-code'), function () { invite($('jb-code-v'), function () { return state.code || ''; }); });
   tap($('jb-cardreveal'), hideCard);
   $('jb-tabbody').addEventListener('click', function (e) {
@@ -3338,6 +3361,121 @@ $('jb-exit').innerHTML = ui('close');
     });
   });
   tap($('jb-end-leave'), function () {
+    var code = state.code, pid = state.pid;
+    leaveToLobby();
+    if (code && pid) post('/api/jubilee/rooms/' + encodeURIComponent(code) + '/leave', { player_id: pid }).catch(function () {});
+  });
+
+  /* ---------- Back button and leave protection ---------- */
+  // One question stands between a player and losing their game: the browser
+  // Back button, the Leave tap, or a reload. The dialog decides what "exit"
+  // means for where the player stands: leaving a room frees the seat, leaving
+  // from the lobby leaves Jubilee itself.
+  var exitAsk = { open: false, mode: 'lobby', lastFocus: null };
+
+  function inActiveRoom() { return !!(state.code && state.pid); }
+
+  function exitAskRender(mode) {
+    var room = mode === 'room';
+    $('jb-exit-title').textContent = room ? 'Leave this Jubilee game?' : 'Exit Jubilee?';
+    $('jb-exit-msg').textContent = room ? 'Are you sure you want to leave the current game?'
+                                        : 'Are you sure you want to exit Jubilee?';
+    $('jb-exit-go').textContent = room ? 'Leave game' : 'Exit game';
+  }
+
+  function exitAskKey(e) {
+    if (!exitAsk.open) return;
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); exitAskClose(); return; }
+    if (e.key !== 'Tab') return;
+    // Focus stays inside the dialog: the two buttons are the whole choice.
+    var btns = [$('jb-exit-stay'), $('jb-exit-go')];
+    var i = btns.indexOf(document.activeElement);
+    if (i === -1 || (e.shiftKey && i === 0) || (!e.shiftKey && i === btns.length - 1)) {
+      e.preventDefault();
+      btns[e.shiftKey ? btns.length - 1 : 0].focus();
+    }
+  }
+
+  function exitAskOpen() {
+    if (exitAsk.open) return;
+    exitAsk.mode = inActiveRoom() ? 'room' : 'lobby';
+    exitAskRender(exitAsk.mode);
+    exitAsk.open = true;
+    exitAsk.lastFocus = document.activeElement;
+    $('jb-exit-confirm').classList.add('show');
+    document.addEventListener('keydown', exitAskKey, true);
+    $('jb-exit-stay').focus();
+  }
+
+  function exitAskClose() {
+    if (!exitAsk.open) return;
+    exitAsk.open = false;
+    $('jb-exit-confirm').classList.remove('show');
+    document.removeEventListener('keydown', exitAskKey, true);
+    var back = exitAsk.lastFocus;
+    exitAsk.lastFocus = null;
+    if (back && back.focus && document.contains(back)) { try { back.focus(); } catch (e) {} }
+  }
+
+  function exitAskConfirm() {
+    var mode = exitAsk.mode;
+    exitAskClose();
+    if (mode === 'room') {
+      var code = state.code, pid = state.pid;
+      leaveToLobby();
+      if (code && pid) post('/api/jubilee/rooms/' + encodeURIComponent(code) + '/leave', { player_id: pid }).catch(function () {});
+      return;
+    }
+    exitJubilee();
+  }
+
+  // Standalone (browser, PWA, home-screen shortcut): a guard entry makes Back
+  // a question instead of a goodbye. Embedded (inside the Jarvis GamePlayer)
+  // the host owns Back, so no history entries are pushed here and the iframe
+  // never fights the host's history; the Leave tap still asks.
+  var standalone = window.self === window.top;
+  var exitBypass = false;   // set while a confirmed exit is stepping off the guard
+
+  function exitJubilee() {
+    if (kit.exit) { kit.exit(); return; }
+    // Bypass the guard: step off the guard entry, and the popstate handler
+    // steps off again for real instead of asking a second time.
+    exitBypass = true;
+    history.back();
+  }
+
+  tap($('jb-exit-stay'), exitAskClose);
+  tap($('jb-exit-go'), exitAskConfirm);
+  tap($('jb-exit-confirm'), function (e) { if (e.target === $('jb-exit-confirm')) exitAskClose(); });
+
+  if (standalone) {
+    try { history.pushState({ jubileeGuard: true }, ''); } catch (e) {}
+    window.addEventListener('popstate', function () {
+      if (exitBypass) {
+        // The confirmed exit stepped off the guard entry: leave for real, no question.
+        exitBypass = false;
+        history.back();
+        return;
+      }
+      // Back was pressed: keep a guard entry on top, then ask. If the question
+      // is already up (Back pressed twice), it simply stays up.
+      try { history.pushState({ jubileeGuard: true }, ''); } catch (e) {}
+      exitAskOpen();
+    });
+    // A reload or a closed tab mid-match asks before it throws the game away.
+    window.addEventListener('beforeunload', function (e) {
+      if (!inActiveRoom()) return;
+      var room = state.room;
+      if (room && room.status === 'finished') return;
+      e.preventDefault();
+      e.returnValue = '';
+    });
+  }
+
+  // The Leave tap asks first, in every mode. The finished-match screen's
+  // "Back to the lobby" stays immediate: the match has already ended.
+  tap($('jb-leave'), function () {
+    if (inActiveRoom()) { exitAskOpen(); return; }
     var code = state.code, pid = state.pid;
     leaveToLobby();
     if (code && pid) post('/api/jubilee/rooms/' + encodeURIComponent(code) + '/leave', { player_id: pid }).catch(function () {});
