@@ -569,6 +569,25 @@ def test_sessions_in_worktree_filters_by_directory(monkeypatch, tmp_path):
     assert all(os.path.normpath(m.get("directory") or "") == os.path.normpath(str(tmp_path)) for m in matches)
 
 
+def test_sessions_in_worktree_matches_symlinked_worktree_path(monkeypatch, tmp_path):
+    real_worktree = tmp_path / "real-worktree"
+    real_worktree.mkdir()
+    link_worktree = tmp_path / "link-worktree"
+    link_worktree.symlink_to(real_worktree, target_is_directory=True)
+
+    _setup_fake(monkeypatch, tmp_path, "good")
+    client = CodexClient()
+    # Run the fake in the real worktree so the session records the real path.
+    handle = client.run("gpt-5", "hello", cwd=str(real_worktree))
+    handle.proc.wait(timeout=5)
+    assert handle.proc.returncode == 0
+
+    # Query via the symlinked path; canonicalization must resolve it.
+    matches = client.sessions_in_worktree(str(link_worktree), cwd=str(real_worktree))
+    ids = {m["id"] for m in matches}
+    assert "sess_test_1" in ids
+
+
 def test_auth_file_constant_points_at_codex_auth_json():
     assert str(DEFAULT_AUTH_FILE).endswith("/.codex/auth.json")
     assert str(DEFAULT_SESSIONS_DIR).endswith("/.codex/sessions")

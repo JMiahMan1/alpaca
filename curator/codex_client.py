@@ -591,11 +591,11 @@ class CodexClient:
 
     def sessions_in_worktree(self, worktree: str, *, cwd: str | None = None) -> list[dict[str, Any]]:
         """List sessions whose canonical directory matches *worktree*."""
-        wanted = os.path.normpath(worktree)
+        wanted = canonical(worktree)
         all_sessions = self.list_sessions(cwd=(cwd or "") or "")
         return [
             s for s in all_sessions
-            if os.path.normpath(str(s.get("directory") or "")) == wanted
+            if canonical(str(s.get("directory") or "")) == wanted
         ]
 
 
