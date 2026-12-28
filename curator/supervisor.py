@@ -2965,6 +2965,7 @@ class Supervisor:
                                     "STEP_ADVANCED",
                                     {
                                         "job_id": job_id,
+                                        "native_id": entry.native_id,
                                         "new_step": persisted_step,
                                         "old_step": current_step,
                                         "total_steps": total_steps,
@@ -3414,20 +3415,22 @@ class Supervisor:
 
     def _recently_silent(self) -> set[str]:
         """Models that went silent on a job within ``SILENT_MEMORY_S`` and have
-        not finished one since.
+        not finished a job or step since.
 
-        A later finished job (``DONE``) clears the mark: the silence was a bad
-        hour, not the model. Without this a model that finished three jobs in
-        a row was still tried last all day (Dec 2026).
+        A later finished job (``DONE``), completed step (``STEP_ADVANCED``), or
+        verified ``ok`` attempt clears the mark: the silence was a bad hour,
+        not the model. Without this a model that finished three jobs or several
+        multi-step commits in a row was still tried last all day (Dec 2026).
         """
         # Event stamps are wall-clock (Store.append_event), so the window is too.
         since = epoch_to_iso(time.time() - SILENT_MEMORY_S)
         rows = self.store.fetchall(
-            "SELECT type, payload_json FROM job_events WHERE type IN ('SILENT_ROUTE', 'DONE') "
+            "SELECT type, created_at, payload_json FROM job_events "
+            "WHERE type IN ('SILENT_ROUTE', 'DONE', 'STEP_ADVANCED') "
             "AND created_at>=? ORDER BY created_at, rowid",
             (since,),
         )
-        silent: set[str] = set()
+        silent_at: dict[str, str] = {}
         for row in rows:
             try:
                 native_id = json.loads(row["payload_json"] or "{}").get("native_id")
@@ -3435,11 +3438,27 @@ class Supervisor:
                 continue
             if not native_id:
                 continue
+            key = str(native_id)
             if row["type"] == "SILENT_ROUTE":
-                silent.add(str(native_id))
+                silent_at[key] = str(row["created_at"] or "")
             else:
-                silent.discard(str(native_id))
-        return silent
+                silent_at.pop(key, None)
+        if silent_at:
+            marks = ",".join("?" for _ in silent_at)
+            ok_rows = self.store.fetchall(
+                "SELECT r.native_id, MAX(a.ended_at) AS last_ok "
+                "FROM attempts a JOIN routes r ON r.id = a.route_id "
+                f"WHERE a.error_class='ok' AND a.ended_at IS NOT NULL "
+                f"AND a.ended_at>=? AND r.native_id IN ({marks}) "
+                "GROUP BY r.native_id",
+                (since, *sorted(silent_at)),
+            )
+            for row in ok_rows:
+                key = str(row["native_id"] or "")
+                last_ok = str(row["last_ok"] or "")
+                if key in silent_at and last_ok and iso_to_epoch(last_ok) > iso_to_epoch(silent_at[key]):
+                    silent_at.pop(key, None)
+        return set(silent_at)
 
     def _recently_slow(self) -> set[str]:
         """Models that made a job wait: twice within a day, or once within ``SLOW_MEMORY_S``.
