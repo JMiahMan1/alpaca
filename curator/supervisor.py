@@ -1447,10 +1447,11 @@ def detect_weak_model_artifacts(diff_text: str, report: WorkerReport | None = No
         if _bracket_balance(code_added) != _bracket_balance(removed):
             findings.append("half_copied_block_unbalanced_brackets")
     if report is not None:
-        only_tests = bool(report.test_counts) and not report.files_changed
+        has_real_diff = bool((diff_text or "").strip()) or bool(files)
+        only_tests = bool(report.test_counts) and not report.files_changed and not has_real_diff
         if only_tests and not report.checklist_accounted():
             findings.append("empty_report_claims_success_after_running_tests")
-        if not report.files_changed and report.ended_because == "complete":
+        if not report.files_changed and not has_real_diff and report.ended_because == "complete":
             findings.append("no_files_changed_claims_complete")
     return findings
 
