@@ -3629,7 +3629,7 @@ def _safe_clip_path(filename: str) -> Path | None:
     directory are rejected. The base is resolved first so a relative DATA_DIR
     still matches the absolute candidate.
     """
-    if not filename or any(ch in filename for ch in "/\\x00"):
+    if not filename or "\x00" in filename or "/" in filename or "\\" in filename:
         return None
     safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "", filename)
     if not safe_name or safe_name.startswith(".") or ".." in safe_name:

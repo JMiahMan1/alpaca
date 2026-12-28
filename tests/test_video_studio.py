@@ -550,6 +550,55 @@ def test_generate_video_keyframes_gif_stitches_end_to_end(proxy_client, proxy, m
         assert gif.n_frames == 2
 
 
+def test_generate_video_forwards_size_to_vid_gen_body(proxy_client, proxy, monkeypatch, stub_sd_load):
+    """Point 1: the web bridge sends 'size'; the proxy must forward it to sd-server."""
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-1", "status": "completed", "data": [{"b64_json": "AAAA"}]},
+    )
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "wan2.2-t2v", "prompt": "a cat", "size": "768x512"},
+    )
+    assert resp.status_code == 200
+    posted = client.post.call_args.kwargs["json"]
+    assert posted["size"] == "768x512"
+
+
+def test_generate_video_single_take_persists_clip(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    """Point 2: a normal single-take generation must be saved for the clips gallery."""
+    import base64
+    import io
+
+    pytest.importorskip("PIL", reason="frame blob needs Pillow for a real PNG")
+    from PIL import Image
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), (10, 20, 30)).save(buf, format="PNG")
+    png_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-1", "status": "completed", "data": [{"b64_json": png_b64}]},
+    )
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "wan2.2-t2v", "prompt": "a cat", "output_format": "video"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    item = data["data"][0]
+    assert item.get("filename")
+    assert item.get("url", "").startswith("/api/video/clips/")
+    assert item.get("mime")
+    saved = tmp_path / "video_clips" / item["filename"]
+    assert saved.is_file()
+    assert saved.read_bytes().startswith(b"\x89PNG")
+
+
 # ---------------------------------------------------------------------------
 # 4. Web app /api/video/* bridge routes + Video Studio UI markup
 # ---------------------------------------------------------------------------
@@ -775,6 +824,30 @@ def test_video_clips_missing_and_unsafe_names_are_404(web, tmp_path, monkeypatch
         assert c.delete("/api/video/clips/nope.mp4").status_code == 404
         # Path separators and dots are stripped; the empty name is rejected.
         assert c.get("/api/video/clips/..").status_code in (404, 400)
+
+
+def test_safe_clip_path_accepts_hex_names_and_rejects_separators(web, tmp_path, monkeypatch):
+    """Point 3: clip names with hex chars (0-9, a-f) must resolve; real separators must not.
+
+    The proxy saves clips as {stem}-{uuid4().hex[:10]}.mp4, so names containing
+    '0' or 'x' must be accepted. Only NUL and path separators are unsafe.
+    """
+    import web.app as web_app
+
+    monkeypatch.setattr(web_app, "VIDEO_CLIPS_DIR", tmp_path)
+    # A realistic proxy-saved name (hex contains 0 and letters).
+    good = "wan2-2-t2v-0a1b2c3d4e.mp4"
+    (tmp_path / good).write_bytes(b"ok")
+    resolved = web_app._safe_clip_path(good)
+    assert resolved is not None
+    assert resolved == (tmp_path / good).resolve()
+    # Other names that legitimately contain 'x' or '0'.
+    for name in ("clip-0.mp4", "render-2026.gif", "a-x.webm"):
+        (tmp_path / name).write_bytes(b"x")
+        assert web_app._safe_clip_path(name) == (tmp_path / name).resolve(), name
+    # Real separators / traversal still rejected.
+    for bad in ("../x.mp4", "a/b.mp4", "a\\b.mp4", ".hidden.mp4", ""):
+        assert web_app._safe_clip_path(bad) is None, bad
 
 
 def test_video_studio_tab_and_controls_in_markup():

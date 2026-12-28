@@ -8968,6 +8968,7 @@ def _stitch_takes(takes: list, model: str, output_format: str, fps: int) -> dict
         if saved is None:
             # Nothing could be joined: hand back the first take rather than an error.
             items, answer = takes[0]
+            items = _persist_take_items(items, model, output_format)
             return {**answer, "data": items, "stitched": False}
 
         return {
@@ -9071,6 +9072,29 @@ def _save_clip_bytes(raw: bytes, model: str, output_format: str) -> dict[str, An
     return {"filename": name, "url": f"/api/video/clips/{name}", "mime": mime, "bytes": len(raw)}
 
 
+def _persist_take_items(items: list[dict], model: str, output_format: str) -> list[dict]:
+    """Save a finished take's first decodable media blob and attach clip metadata.
+
+    Every finished generation (single take, stitched result, or stitch fallback)
+    is persisted so the saved-clips gallery can list and serve it.
+    """
+    enriched: list[dict] = []
+    saved = None
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        current = dict(item)
+        blob = _b64_to_bytes(current.get("b64_json") or "")
+        if blob and saved is None:
+            saved = _save_clip_bytes(blob, model, output_format)
+        if saved:
+            current.setdefault("url", saved["url"])
+            current.setdefault("filename", saved["filename"])
+            current.setdefault("mime", saved["mime"])
+        enriched.append(current)
+    return enriched or list(items)
+
+
 @app.post("/v1/videos/generations")
 async def generate_videos(request: Request) -> JSONResponse:
     """OpenAI-compatible video generations endpoint.
@@ -9160,7 +9184,7 @@ async def generate_videos(request: Request) -> JSONResponse:
             "output_format": output_format,
             "frames": payload.get("frames", 30),
             "fps": payload.get("fps", 8),
-            "size": payload.get("resolution", "512x512"),
+            "size": payload.get("size") or payload.get("resolution") or "512x512",
             "seed": payload.get("seed", 0) or 0,
             "temporal_tiling": payload.get("temporal_tiling", 0),
             "negative_prompt": payload.get("negative_prompt", ""),
@@ -9240,6 +9264,7 @@ async def generate_videos(request: Request) -> JSONResponse:
         # GIF, join the frame lists and encode once.
         if len(takes) == 1:
             items, answer = takes[0]
+            items = _persist_take_items(items, requested_model, output_format)
             result_data = {**answer, "data": items}
         else:
             result_data = _stitch_takes(takes, requested_model, output_format, int(native_payload.get("fps") or 8))
