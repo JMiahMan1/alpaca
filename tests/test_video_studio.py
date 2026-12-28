@@ -72,31 +72,139 @@ def test_sd_entrypoint_passes_video_audio_flags_to_the_binary():
 
 
 def test_sd_entrypoint_audio_flag_parsing_roundtrip(tmp_path):
-    """The config parsing the entrypoint does yields exactly the companion values."""
+    """Drive the real sd-entrypoint.sh and confirm it builds the audio companion flags."""
+    import os
+    import subprocess
+
+    # Create real placeholder files so the entrypoint's existence checks pass.
+    model_file = tmp_path / "test.gguf"
+    model_file.write_bytes(b"fake")
+    audio_vae_file = tmp_path / "audio_vae.gguf"
+    audio_vae_file.write_bytes(b"fake")
+
     profile = {
-        "model_path": "/models/test.gguf",
-        "audio_vae_path": "/models/audio_vae.gguf",
+        "model_path": str(model_file),
+        "audio_vae_path": str(audio_vae_file),
         "audio_encoder": "musegen",
         "embeddings_connectors": "qwen2_vl",
     }
     config_path = tmp_path / "sd_active_model.json"
     config_path.write_text(json.dumps(profile), encoding="utf-8")
 
-    # The same python3 one-liners sd-entrypoint.sh runs against $CONFIG_FILE.
-    for key, expected in (
-        ("audio_vae_path", profile["audio_vae_path"]),
-        ("audio_encoder", profile["audio_encoder"]),
-        ("embeddings_connectors", profile["embeddings_connectors"]),
-    ):
-        import subprocess
+    # Fake sd-server binary: exits 0 and reports no devices (so no extra backend flags).
+    fake_bin = tmp_path / "sd-server"
+    fake_bin.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--list-devices" ]; then exit 0; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(0o755)
 
-        result = subprocess.run(
-            ["python3", "-c", f"import json; print(json.load(open({str(config_path)!r})).get({key!r}) or '')"],
-            capture_output=True,
-            text=True,
-        )
-        assert result.returncode == 0, result.stderr
-        assert result.stdout.strip() == expected
+    # Run the real entrypoint script, but intercept only the binary resolution and
+    # the final exec so we can capture the CMD array it built. All parsing and flag
+    # construction logic comes from the real sd-entrypoint.sh.
+    real_script = (REPO_ROOT / "sd-entrypoint.sh").read_text(encoding="utf-8")
+    harness = real_script
+    # Allow test to supply CONFIG_FILE and router dir without touching host paths.
+    harness = harness.replace(
+        'CONFIG_FILE="/router-models/sd_active_model.json"',
+        'CONFIG_FILE="${CONFIG_FILE:-/router-models/sd_active_model.json}"',
+        1,
+    )
+    harness = harness.replace(
+        "mkdir -p /router-models/companions/lora /models/companions 2>/dev/null || true\n"
+        "chmod -R 777 /router-models /models 2>/dev/null || true",
+        'ROUTER_MODELS_DIR="${ROUTER_MODELS_DIR:-/router-models}"\n'
+        'MODELS_DIR="${MODELS_DIR:-/models}"\n'
+        'mkdir -p "$ROUTER_MODELS_DIR/companions/lora" "$MODELS_DIR/companions" 2>/dev/null || true\n'
+        'chmod -R 777 "$ROUTER_MODELS_DIR" "$MODELS_DIR" 2>/dev/null || true',
+        1,
+    )
+    # Allow a test-supplied binary to bypass hardware/build discovery.
+    harness = harness.replace(
+        'BINARY_PATH="$BUILD_DIR/bin/sd-server"',
+        'BINARY_PATH="$BUILD_DIR/bin/sd-server"\n'
+        'if [ -n "${SD_TEST_BINARY:-}" ] && [ -x "${SD_TEST_BINARY}" ]; then BINARY_PATH="$SD_TEST_BINARY"; SD_TEST_MODE=1; fi',
+        1,
+    )
+    harness = harness.replace(
+        'if [ -x "/sd.cpp/bin/sd-server" ]; then',
+        'if [ -n "${SD_TEST_MODE:-}" ]; then\n'
+        '    echo "[sd-entrypoint] Using test binary at $BINARY_PATH. Skipping compilation."\n'
+        'elif [ -x "/sd.cpp/bin/sd-server" ]; then',
+        1,
+    )
+    # Capture the CMD array instead of executing the server.
+    harness = harness.replace(
+        '# Run sd-server in the foreground but trap its exit so a failed model load\n'
+        '# (e.g. incompatible GGUF) drops the container into an idle loop instead of\n'
+        '# exiting and crash-looping under `restart: always`.\n'
+        'set +e\n'
+        '"${CMD[@]}" &\n'
+        'SD_PID=$!\n'
+        'wait "$SD_PID"\n'
+        'SD_RC=$?\n'
+        'set -e\n'
+        'if [ "$SD_RC" -ne 0 ]; then\n'
+        '    echo "[sd-entrypoint] sd-server exited with code $SD_RC. Entering idle loop (model may be incompatible or missing)."\n'
+        '    idle 30\n'
+        'fi',
+        'if [ -n "${SD_TEST_CMD_OUT:-}" ]; then printf \'%s\\n\' "${CMD[@]}" > "$SD_TEST_CMD_OUT"; exit 0; fi\n'
+        'set +e\n'
+        '"${CMD[@]}" &\n'
+        'SD_PID=$!\n'
+        'wait "$SD_PID"\n'
+        'SD_RC=$?\n'
+        'set -e\n'
+        'if [ "$SD_RC" -ne 0 ]; then\n'
+        '    echo "[sd-entrypoint] sd-server exited with code $SD_RC. Entering idle loop (model may be incompatible or missing)."\n'
+        '    idle 30\n'
+        'fi',
+        1,
+    )
+
+    harness_path = tmp_path / "sd-entrypoint-harness.sh"
+    harness_path.write_text(harness, encoding="utf-8")
+    harness_path.chmod(0o755)
+
+    cmd_out = tmp_path / "cmd.txt"
+    router_dir = tmp_path / "router-models"
+    models_dir = tmp_path / "models"
+    router_dir.mkdir()
+    models_dir.mkdir()
+    env = os.environ.copy()
+    env.update(
+        {
+            "CONFIG_FILE": str(config_path),
+            "ROUTER_MODELS_DIR": str(router_dir),
+            "MODELS_DIR": str(models_dir),
+            "SD_TEST_BINARY": str(fake_bin),
+            "SD_TEST_CMD_OUT": str(cmd_out),
+            # Prevent host-side side effects from the real script.
+            "SD_CPU_THREADS": "2",
+        }
+    )
+    result = subprocess.run(
+        ["bash", str(harness_path)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert result.returncode == 0, f"entrypoint failed:\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert cmd_out.exists(), f"CMD was not captured.\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+    cmd_lines = cmd_out.read_text(encoding="utf-8").splitlines()
+    # Confirm the real script parsed the config and built the audio flags.
+    assert "--audio-vae" in cmd_lines
+    assert cmd_lines[cmd_lines.index("--audio-vae") + 1] == str(audio_vae_file)
+    assert "--audio-encoder" in cmd_lines
+    assert cmd_lines[cmd_lines.index("--audio-encoder") + 1] == "musegen"
+    assert "--embeddings-connectors" in cmd_lines
+    assert cmd_lines[cmd_lines.index("--embeddings-connectors") + 1] == "qwen2_vl"
+    # The model path from config is also threaded through.
+    assert str(model_file) in cmd_lines
 
 
 def test_sd_entrypoint_keeps_multi_gpu_backend_default():

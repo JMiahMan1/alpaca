@@ -55,7 +55,7 @@ Generates video or GIF. Request body (OpenAI-shaped):
 
 **Motion stitching flow** (keyframes provided):
 
-1. For each adjacent pair `(keyframes[i], keyframes[i+1])`, generate a motion clip using `init_image→end_image` (or the keyframe pair themselves), with optional `ref_images` for identity consistency.
+1. For each adjacent pair `(keyframes[i], keyframes[i+1])`, generate a motion clip using `init_image -> end_image` (or the keyframe pair themselves), with optional `ref_images` for identity consistency.
 2. Concatenate all clips into one continuous video, dropping duplicate boundary frames so there are no slideshow cuts or camera fades.
 3. If `output_format` is `"gif"`, encode the concatenated frames as an animated GIF.
 
@@ -78,16 +78,18 @@ Reports video generation capabilities from the proxy.
 
 ### `POST /api/video/generate`
 
-Generates video or GIF. Supports multipart form data with:
+Generates video or GIF. The Flask bridge forwards one JSON body to the proxy (`/v1/videos/generations`); it does not accept multipart form data. Image and audio inputs are passed as base64 data-URL strings (the same shape the UI produces from local files).
+
+JSON fields:
 
 - `model` - picture model name
 - `prompt` - text prompt
 - `output_format` - `"video"` or `"gif"`
-- `ref_images` - uploaded reference image files
-- `init_image` - optional first frame
-- `end_image` - optional last frame
-- `keyframes` - ordered keyframe image references
-- `ref_audios` - reference audio files
+- `ref_images` - array of reference image strings (base64 data URLs)
+- `init_image` - optional first frame (base64 data URL string)
+- `end_image` - optional last frame (base64 data URL string)
+- `keyframes` - ordered keyframe image strings (base64 data URLs) for motion stitch
+- `ref_audios` - array of reference audio strings (base64 data URLs)
 - `frames` - number of frames
 - `fps` - frames per second
 - `size` - resolution `WIDTHxHEIGHT`
