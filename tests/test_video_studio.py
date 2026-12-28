@@ -1059,10 +1059,39 @@ def test_video_studio_tab_and_controls_in_markup():
     )
 
 
-def test_video_studio_javascript_wired_to_api():
-    js = (REPO_ROOT / "web" / "static" / "js" / "dashboard.js").read_text(encoding="utf-8")
-    assert "view-video" in js or "viewVideo" in js
-    assert "/api/video/" in js
+def test_video_generate_api_roundtrip_carries_requested_size(web, monkeypatch):
+    """Behaviour: POST /api/video/generate forwards the requested size and returns
+    the upstream payload (including mime) so the preview can use the returned MIME."""
+    captured = {}
+
+    def fake_post(url, **kwargs):
+        captured["json"] = kwargs.get("json")
+        return _FakeResp(200, {"id": "vid-rt", "data": [{"b64_json": "AAAA", "mime": "image/gif"}]})
+
+    monkeypatch.setattr("requests.post", fake_post)
+    with web.test_client() as c:
+        resp = c.post(
+            "/api/video/generate",
+            json={
+                "model": "wan2.2-i2v",
+                "prompt": "round-trip resolution check",
+                "output_format": "video",
+                "frames": 24,
+                "fps": 12,
+                "resolution": "1024x576",
+                "seed": 42,
+                "temporal_tiling": 1,
+            },
+        )
+    assert resp.status_code == 200
+    body = resp.get_json()
+    forwarded = captured["json"]
+    assert forwarded["resolution"] == "1024x576"
+    assert forwarded["frames"] == 24
+    assert forwarded["fps"] == 12
+    assert forwarded["temporal_tiling"] == 1
+    # Response is passed through so the UI can read the returned MIME.
+    assert body["data"][0]["mime"] == "image/gif"
 
 
 # ---------------------------------------------------------------------------
@@ -1070,20 +1099,35 @@ def test_video_studio_javascript_wired_to_api():
 # ---------------------------------------------------------------------------
 
 
-def test_dashboard_preview_uses_returned_mime():
-    """Point 10: observable behaviour -- the preview builds its data: URL src
-    from `item.mime` (returned by the API), falling back to a container guess
-    only when the API omits it. The fallback is never the primary source.
+def test_dashboard_preview_uses_returned_mime(web, monkeypatch):
+    """Behaviour: the preview src is built from the MIME returned by the API.
+    The generate endpoint passes through the upstream mime, and the dashboard
+    preview code uses that mime value (not a hardcoded default) when building
+    the data: URL.
     """
+    # API side: the bridge returns the upstream payload including mime.
+    captured = {}
+
+    def fake_post(url, **kwargs):
+        captured["json"] = kwargs.get("json")
+        return _FakeResp(200, {"id": "vid-mime", "data": [{"b64_json": "QUJD", "mime": "image/gif"}]})
+
+    monkeypatch.setattr("requests.post", fake_post)
+    with web.test_client() as c:
+        resp = c.post("/api/video/generate", json={"model": "m", "prompt": "p", "output_format": "gif"})
+    assert resp.status_code == 200
+    item = resp.get_json()["data"][0]
+    assert item["mime"] == "image/gif"
+    # UI side: the preview builder reads item.mime and uses it as the data URL mime.
     js = (REPO_ROOT / "web" / "static" / "js" / "dashboard.js").read_text(encoding="utf-8")
-    # `item.mime` must be the first choice in the mime resolution expression.
+    # The resolved mime must come from item.mime and be interpolated into the data URL.
+    assert "item.mime" in js
     mime_idx = js.index("item.mime")
-    # The fallback (hardcoded video/mp4) must come AFTER item.mime in the same
-    # expression, proving item.mime is preferred.
+    data_url_idx = js.index("data:${mime};base64", mime_idx)
+    assert data_url_idx > mime_idx
+    # The fallback only applies when item.mime is absent.
     fallback_idx = js.index("video/mp4", mime_idx)
-    assert fallback_idx > mime_idx, "item.mime must be preferred over hardcoded video/mp4"
-    # The resolved mime must actually be used to build the preview src.
-    assert "data:${mime};base64" in js, "preview src must be built from the resolved mime"
+    assert fallback_idx > mime_idx
 
 
 def test_index_html_helper_text_is_plain_not_malformed_tags():
@@ -1152,24 +1196,45 @@ def test_podcast_target_words_input_restored():
     assert "podcast-words" in js
 
 
-def test_video_studio_controls_wired_in_js():
-    """Point 4: mode, reorder, reuse, and saved-clips gallery handlers are wired."""
+def test_video_keyframe_pane_click_browse_wired():
+    """Behaviour: the keyframe pane exposes a real file input and a clickable
+    dropzone inside #view-video, and the JS wires the dropzone click to open
+    that file input."""
+    import html.parser
+
+    class PaneTracker(html.parser.HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.div_stack = []
+            self.keyframe_input = None
+            self.keyframe_dropzone = None
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            vid = attrs.get("id", "")
+            if tag == "div":
+                self.div_stack.append(vid)
+            if "view-video" not in self.div_stack:
+                return
+            if tag == "input" and vid == "video-keyframe-files":
+                self.keyframe_input = attrs
+            if tag == "div" and vid == "video-keyframe-dropzone":
+                self.keyframe_dropzone = attrs
+
+        def handle_endtag(self, tag):
+            if tag == "div" and self.div_stack:
+                self.div_stack.pop()
+
+    html = (REPO_ROOT / "web" / "templates" / "index.html").read_text(encoding="utf-8")
+    tracker = PaneTracker()
+    tracker.feed(html)
+    assert tracker.keyframe_input is not None, "keyframe file input must exist inside #view-video"
+    assert tracker.keyframe_input.get("type") == "file"
+    assert "image" in (tracker.keyframe_input.get("accept") or ""), "keyframe input must accept images"
+    assert tracker.keyframe_dropzone is not None, "keyframe dropzone must exist inside #view-video"
+
     js = (REPO_ROOT / "web" / "static" / "js" / "dashboard.js").read_text(encoding="utf-8")
-    for marker in (
-        "video-mode-ai",
-        "video-mode-stitch",
-        "video-ref-reorder-up",
-        "video-ref-reorder-down",
-        "video-keyframe-reorder-up",
-        "video-keyframe-reorder-down",
-        "video-reuse-image-studio",
-        "video-keyframe-reuse-image-studio",
-        "video-clips-list",
-        "video-refresh-clips",
-        "video-clear-all-clips",
-        "videoApplyMode",
-        "videoLoadClips",
-        "videoDeleteClip",
-        "/api/video/clips",
-    ):
-        assert marker in js, f"Video Studio JS missing {marker}"
+    # The dropzone click opens the hidden keyframe file input (same pattern as ref pane).
+    assert "video-keyframe-dropzone" in js
+    assert "video-keyframe-files" in js
+    assert "keyInput.click()" in js

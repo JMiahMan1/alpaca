@@ -15084,20 +15084,33 @@ function wireVideoStudio() {
         });
     }
 
-    keyZone && keyZone.addEventListener('dragover', e => { e.preventDefault(); keyZone.style.borderColor = '#a855f7'; });
-    keyZone && keyZone.addEventListener('dragleave', () => { keyZone.style.borderColor = 'rgba(255,255,255,0.2)'; });
-    keyZone && keyZone.addEventListener('drop', async e => {
-        e.preventDefault();
-        keyZone.style.borderColor = 'rgba(255,255,255,0.2)';
-        const room = 8 - videoState.keyframes.length;
-        for (const file of Array.from(e.dataTransfer.files || []).slice(0, room)) {
-            if (!file.type.startsWith('image/')) continue;
-            try { videoState.keyframes.push(await videoFileToDataURL(file)); } catch (err) { showToast(`Could not read ${file.name}`, 'error'); }
-        }
-        if (videoState.keyframes.length > 8) videoState.keyframes.length = 8;
-        if (videoState.keyframes.length > 0 && videoState.selectedKeyframe < 0) videoState.selectedKeyframe = videoState.keyframes.length - 1;
-        videoRerenderAll();
-    });
+    if (keyZone && keyInput) {
+        keyZone.addEventListener('click', (e) => { if (e.target.closest('button')) return; keyInput.click(); });
+        keyInput.addEventListener('change', async () => {
+            const room = 8 - videoState.keyframes.length;
+            for (const file of Array.from(keyInput.files || []).slice(0, room)) {
+                try { videoState.keyframes.push(await videoFileToDataURL(file)); } catch (err) { showToast(`Could not read ${file.name}`, 'error'); }
+            }
+            if (videoState.keyframes.length > 8) videoState.keyframes.length = 8;
+            if (videoState.keyframes.length > 0 && videoState.selectedKeyframe < 0) videoState.selectedKeyframe = videoState.keyframes.length - 1;
+            keyInput.value = '';
+            videoRerenderAll();
+        });
+        keyZone.addEventListener('dragover', e => { e.preventDefault(); keyZone.style.borderColor = '#a855f7'; });
+        keyZone.addEventListener('dragleave', () => { keyZone.style.borderColor = 'rgba(255,255,255,0.2)'; });
+        keyZone.addEventListener('drop', async e => {
+            e.preventDefault();
+            keyZone.style.borderColor = 'rgba(255,255,255,0.2)';
+            const room = 8 - videoState.keyframes.length;
+            for (const file of Array.from(e.dataTransfer.files || []).slice(0, room)) {
+                if (!file.type.startsWith('image/')) continue;
+                try { videoState.keyframes.push(await videoFileToDataURL(file)); } catch (err) { showToast(`Could not read ${file.name}`, 'error'); }
+            }
+            if (videoState.keyframes.length > 8) videoState.keyframes.length = 8;
+            if (videoState.keyframes.length > 0 && videoState.selectedKeyframe < 0) videoState.selectedKeyframe = videoState.keyframes.length - 1;
+            videoRerenderAll();
+        });
+    }
 
     videoEl('video-clear-ref')?.addEventListener('click', () => { videoState.refs = []; videoState.selectedRef = -1; videoRerenderAll(); });
     videoEl('video-clear-keyframes')?.addEventListener('click', () => { videoState.keyframes = []; videoState.selectedKeyframe = -1; videoRerenderAll(); });
