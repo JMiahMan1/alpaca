@@ -6432,6 +6432,57 @@ def validate_sd_parameters(payload: dict[str, Any]) -> tuple[bool, str | None]:
 
 # Models trained to finish in a few steps, without the second calculation that guidance costs.
 _FEW_STEP_MODEL = re.compile(r"rapid|turbo|lightning|distill|schnell|hyper", re.IGNORECASE)
+_VIDEO_MODEL_HINT = re.compile(r"ltx|wan|cogvideo|hunyuan|mochi|svd|video", re.IGNORECASE)
+
+
+def default_video_model() -> str:
+    """The video model for a caller that names none.
+
+    ``DEFAULT_VIDEO_MODEL`` when it is installed; otherwise an installed video model
+    (preferring distilled/few-step models like LTX-2.5 distilled), falling back to
+    ``default_image_model()`` only when no video model is installed.
+    """
+    all_names = [name for name, _blob, _meta in iter_all_sd_models()]
+    wanted = public_model_name(os.getenv("DEFAULT_VIDEO_MODEL", "").strip()).lower()
+    video_names = [name for name in all_names if _VIDEO_MODEL_HINT.search(name) or (wanted and public_model_name(name).lower() == wanted)]
+    if video_names:
+        video_names.sort(key=lambda name: (public_model_name(name).lower() != wanted, not _FEW_STEP_MODEL.search(name)))
+        return video_names[0]
+    return default_image_model()
+
+
+def _normalize_media_data_url(value: Any, default_mime: str = "image/png") -> str:
+    """Ensure base64 media strings carry a data: URL prefix for sd-server."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if text.startswith(("data:", "http://", "https://")):
+        return text
+    mime = default_mime
+    if default_mime.startswith("image/"):
+        if text.startswith("/9j/"):
+            mime = "image/jpeg"
+        elif text.startswith("iVBOR"):
+            mime = "image/png"
+        elif text.startswith("R0lG"):
+            mime = "image/gif"
+        elif text.startswith("UklGR"):
+            mime = "image/webp"
+    return f"data:{mime};base64,{text}"
+
+
+def _parse_size_wh(size: Any, default_w: int = 512, default_h: int = 512) -> tuple[int, int]:
+    """Parse 'WxH' size strings into integer (width, height)."""
+    text = str(size or "").strip().lower()
+    if "x" in text:
+        parts = text.split("x", 1)
+        try:
+            w, h = int(parts[0].strip()), int(parts[1].strip())
+            if w > 0 and h > 0:
+                return w, h
+        except ValueError:
+            pass
+    return default_w, default_h
 
 
 def default_image_model(edit: bool = False) -> str:
@@ -9033,9 +9084,23 @@ def _job_media(data: dict) -> list[dict[str, Any]]:
     result = data.get("result")
     if isinstance(result, dict):
         if result.get("b64_json"):
-            return [{"b64_json": result["b64_json"], "output_format": result.get("output_format", "video")}]
+            item: dict[str, Any] = {"b64_json": result["b64_json"], "output_format": result.get("output_format", "video")}
+            if result.get("mime_type"):
+                item["mime"] = result["mime_type"]
+            return [item]
         if result.get("url"):
             return [{"url": result["url"], "output_format": result.get("output_format", "video")}]
+        media = result.get("media")
+        if isinstance(media, list) and media:
+            extracted = []
+            for entry in media:
+                if isinstance(entry, dict) and (entry.get("b64_json") or entry.get("url")):
+                    item = dict(entry)
+                    if item.get("mime_type") and not item.get("mime"):
+                        item["mime"] = item["mime_type"]
+                    extracted.append(item)
+            if extracted:
+                return extracted
     return []
 
 
@@ -9060,7 +9125,44 @@ def _guess_container(raw: bytes) -> tuple[str, str]:
         return ".mp4", "video/mp4"
     if raw.startswith(b"\x1aE\xdf\xa3"):
         return ".webm", "video/webm"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"AVI ":
+        return ".avi", "video/x-msvideo"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return ".webp", "image/webp"
     return ".bin", "application/octet-stream"
+
+
+def _transcode_video_to_mp4(raw: bytes, src_suffix: str) -> bytes | None:
+    """Convert non-browser video containers (such as sd-server AVI) into H.264 MP4."""
+    if not raw or not shutil.which("ffmpeg"):
+        return None
+    workdir = video_clips_dir() / f".transcode-{uuid.uuid4().hex[:8]}"
+    workdir.mkdir(parents=True, exist_ok=True)
+    try:
+        src = workdir / f"in{src_suffix}"
+        dst = workdir / "out.mp4"
+        src.write_bytes(raw)
+        done = subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-v", "error", "-y",
+                "-i", str(src),
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-movflags", "+faststart",
+                str(dst),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if done.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
+            return dst.read_bytes()
+        logger.warning("ffmpeg AVI->MP4 transcode returned %s: %s", done.returncode, (done.stderr or "")[:400])
+        return None
+    except Exception as e:
+        logger.warning("ffmpeg AVI->MP4 transcode failed: %r", e)
+        return None
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 def _save_clip_bytes(raw: bytes, model: str, output_format: str) -> dict[str, Any] | None:
@@ -9085,7 +9187,9 @@ def _persist_take_items(items: list[dict], model: str, output_format: str) -> li
     """Save a finished take's first decodable media blob and attach clip metadata.
 
     Every finished generation (single take, stitched result, or stitch fallback)
-    is persisted so the saved-clips gallery can list and serve it.
+    is persisted so the saved-clips gallery can list and serve it. Non-browser
+    video containers like sd-server's AVI are transcoded to MP4 when ffmpeg is
+    available so browsers can play them directly.
     """
     enriched: list[dict] = []
     saved = None
@@ -9095,6 +9199,13 @@ def _persist_take_items(items: list[dict], model: str, output_format: str) -> li
         current = dict(item)
         blob = _b64_to_bytes(current.get("b64_json") or "")
         if blob and saved is None:
+            suffix, _mime = _guess_container(blob)
+            if output_format == "video" and suffix == ".avi":
+                mp4_bytes = _transcode_video_to_mp4(blob, suffix)
+                if mp4_bytes:
+                    blob = mp4_bytes
+                    current["b64_json"] = base64.b64encode(mp4_bytes).decode("ascii")
+                    current["mime"] = "video/mp4"
             saved = _save_clip_bytes(blob, model, output_format)
         if saved:
             current.setdefault("url", saved["url"])
@@ -9124,7 +9235,9 @@ async def generate_videos(request: Request) -> JSONResponse:
         raise HTTPException(status_code=400, detail="Invalid JSON payload.") from None
 
     # 1. Validate parameters first
-    requested_model = payload.get("model") or default_image_model()
+    raw_model = payload.get("model")
+    model_config = raw_model if isinstance(raw_model, dict) else None
+    requested_model = (str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() else "") or default_video_model()
     try:
         # settle_loras still runs for its side effects: it takes any "lora" out of the
         # payload and folds trigger words into the prompt before the defaults fill in.
@@ -9152,11 +9265,12 @@ async def generate_videos(request: Request) -> JSONResponse:
         await _to_the_end(ensure_sd_model_loaded(requested_model))
 
         # Translate the OpenAI-shaped quality fields into the native block sd-server
-        # actually reads. Without this, steps, CFG, seed, sampler and the negative prompt
-        # are accepted and then ignored.
-        if native and await get_sd_video_capabilities() is not None:
+        # actually reads (applied at most once so <sd_cpp_extra_args> is never duplicated).
+        prompt_text = str(payload.get("prompt", "") or "")
+        if native:
             payload = {k: v for k, v in payload.items() if k not in _SD_NATIVE_PARAM_PATHS}
-            payload["prompt"] = apply_sd_video_native_params(str(payload.get("prompt", "")), native)
+            prompt_text = apply_sd_video_native_params(prompt_text, native)
+            payload["prompt"] = prompt_text
 
         # Track this request in the Active Requests UI (so SD generations are visible
         # alongside LLM chat/completion requests).
@@ -9170,7 +9284,14 @@ async def generate_videos(request: Request) -> JSONResponse:
             client_ip=get_client_ip(request),
         )
 
-        logger.info(f"Forwarding video generation request: {payload}")
+        logger.info(
+            "Forwarding video generation request: model=%s mode=%s output_format=%s keyframes=%d ref_images=%d",
+            requested_model,
+            payload.get("mode"),
+            payload.get("output_format", "video"),
+            len(payload.get("keyframes") or []),
+            len(payload.get("ref_images") or []),
+        )
         sd_url = os.getenv("SD_SERVER_URL", "http://localhost:8081")
         headers = {
             "Content-Type": "application/json",
@@ -9178,26 +9299,47 @@ async def generate_videos(request: Request) -> JSONResponse:
             "User-Agent": "alpaca-proxy/1.0",
         }
 
-        # Extract keyframe-related parameters for stitching logic
-        keyframes = payload.get("keyframes", [])
-        ref_images = payload.get("ref_images", [])
-        init_image = payload.get("init_image")
-        end_image = payload.get("end_image")
-        ref_audios = payload.get("ref_audios", [])
-        output_format = payload.get("output_format", "video")
+        # Extract and normalize media parameters for sd-server's native /sdcpp/v1/vid_gen API
+        keyframes = [_normalize_media_data_url(item) for item in (payload.get("keyframes") or []) if item]
+        ref_images = [_normalize_media_data_url(item) for item in (payload.get("ref_images") or []) if item]
+        init_image = _normalize_media_data_url(payload.get("init_image")) if payload.get("init_image") else None
+        end_image = _normalize_media_data_url(payload.get("end_image")) if payload.get("end_image") else None
+        ref_audios = [_normalize_media_data_url(item, default_mime="audio/wav") for item in (payload.get("ref_audios") or []) if item]
+        output_format = str(payload.get("output_format") or "video")
 
-        # Build native sd.cpp video generation payload
-        native_payload = {
-            "model": requested_model,
-            "prompt": payload.get("prompt", ""),
-            "output_format": output_format,
-            "frames": payload.get("frames", 30),
-            "fps": payload.get("fps", 8),
-            "size": payload.get("size") or payload.get("resolution") or "512x512",
-            "seed": payload.get("seed", 0) or 0,
-            "temporal_tiling": payload.get("temporal_tiling", 0),
-            "negative_prompt": payload.get("negative_prompt", ""),
+        if len(keyframes) == 1 and not init_image:
+            init_image = keyframes[0]
+
+        fps = int(payload.get("fps") or 8)
+        raw_frames = payload.get("video_frames") if payload.get("video_frames") is not None else payload.get("frames")
+        if raw_frames is not None:
+            video_frames = int(raw_frames)
+        elif payload.get("duration_seconds") is not None:
+            video_frames = max(9, round(float(payload["duration_seconds"]) * fps) + 1)
+        else:
+            video_frames = 33
+
+        size_w, size_h = _parse_size_wh(payload.get("size") or payload.get("resolution"), 512, 512)
+        width = int(payload.get("width") or size_w)
+        height = int(payload.get("height") or size_h)
+
+        # Build native sd-server /sdcpp/v1/vid_gen payload.
+        # Do NOT send "model" as a string: sd-server validates "model" as a model_config object
+        # and returns 400 {"code":"invalid_model_config","error":"expected an object"} for strings.
+        # The model is already loaded by ensure_sd_model_loaded(requested_model).
+        native_payload: dict[str, Any] = {
+            "prompt": prompt_text,
+            "width": width,
+            "height": height,
+            "video_frames": video_frames,
+            "fps": fps,
         }
+        if model_config is not None:
+            native_payload["model"] = model_config
+        if payload.get("seed") not in (None, ""):
+            native_payload["seed"] = int(payload["seed"])
+        if payload.get("negative_prompt"):
+            native_payload["negative_prompt"] = str(payload["negative_prompt"])
 
         # Add reference images and init/end frame for motion control
         if ref_images:
@@ -9208,11 +9350,6 @@ async def generate_videos(request: Request) -> JSONResponse:
             native_payload["end_image"] = end_image
         if ref_audios:
             native_payload["ref_audios"] = ref_audios
-
-        # Add native parameters embedded in prompt if needed
-        if native:
-            native_payload["prompt"] = apply_sd_video_native_params(native_payload["prompt"], native)
-        prompt_text = native_payload["prompt"]
 
         if not client_sd_httpx:
             raise HTTPException(status_code=503, detail="SD HTTP client is not initialized.")
@@ -9275,8 +9412,12 @@ async def generate_videos(request: Request) -> JSONResponse:
             items, answer = takes[0]
             items = _persist_take_items(items, requested_model, output_format)
             result_data = {**answer, "data": items}
+            if items and items[0].get("mime"):
+                result_data["mime"] = items[0]["mime"]
         else:
             result_data = _stitch_takes(takes, requested_model, output_format, int(native_payload.get("fps") or 8))
+            if result_data.get("data") and result_data["data"][0].get("mime"):
+                result_data["mime"] = result_data["data"][0]["mime"]
         return JSONResponse(content=result_data)
     finally:
         if my_turn:
