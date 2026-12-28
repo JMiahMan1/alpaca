@@ -986,6 +986,7 @@ def test_an_unavailable_harness_hands_the_job_to_another_harness(store, worktree
     clock = Clock()
     calls: list[Any] = []
     behaviors: list[Any] = []
+    refused_lease: list[Any] = []
 
     def held_slots() -> list[Any]:
         return store.fetchall(
@@ -998,6 +999,8 @@ def test_an_unavailable_harness_hands_the_job_to_another_harness(store, worktree
         index = len(calls)
         calls.append({"entry": entry, "prompt": prompt, "resume": resume, "state": state})
         if index == 0:
+            assert entry.lease is not None
+            refused_lease.append(entry.lease)
             raise RuntimeError(why)
         # The refused attempt's slot must be free by the time the next harness
         # launches: this group's capacity is one, so a leaked lease would have
@@ -1006,6 +1009,13 @@ def test_an_unavailable_harness_hands_the_job_to_another_harness(store, worktree
         rows = held_slots()
         assert len(rows) == 1, f"refused route still holds a lease: {rows}"
         assert entry.lease is not None and rows[0]["resource_id"] == entry.lease.resource_id
+        # The refused route's lease is gone (not the same lease row/token); the
+        # held slot belongs to this fallback attempt, not the refused one.
+        assert refused_lease
+        held_tokens = {row["fencing_token"] for row in rows}
+        assert refused_lease[0].fencing_token not in held_tokens, (
+            f"refused route lease still held: {rows}"
+        )
         return behaviors[0](entry, prompt, resume, state)
 
     # Capacity one on the shared opencode account group: the refused route and
