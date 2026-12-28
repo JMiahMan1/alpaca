@@ -442,16 +442,25 @@ class CodexClient:
         return [m for m in (_message_to_parts(item) for item in _read_session_file(session_id)) if m is not None]
 
     def session_tokens(self, session_id: str, *, cwd: str = "") -> int | None:
+        """Return the last token_count row's cumulative total (input+output).
+
+        A real rollout's ``event_msg`` token_count carries a running cumulative
+        ``total_token_usage``, not a per-row delta, so summing every row would
+        over-report the session size. The last token_count row wins.
+        """
         _ = cwd
         items = _read_session_file(session_id)
-        total = 0
-        found_any = False
+        total = None
         for item in items:
+            payload = item.get("payload")
+            payload = payload if isinstance(payload, dict) else {}
+            ev_type = item.get("type") or payload.get("type")
+            if ev_type != "token_count":
+                continue
             found = _tokens_from_event(item)
             if found:
-                found_any = True
-                total += sum(found.values())
-        return total if found_any else None
+                total = sum(found.values())
+        return total
 
     def compacted_copy(
         self, session_id: str, model: str = "", *, cwd: str = "", timeout: float = 240.0
