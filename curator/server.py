@@ -2087,6 +2087,35 @@ def create_app(
 
     app.state.self_recovery_once = self_recovery_once
 
+    _UNAVAILABLE_PROBE_GAP_S = 6 * 3600.0
+    _UNAVAILABLE_PERSISTENT_GAP_S = 24 * 3600.0
+    _PAID_ONLY_PROBE_GAP_S = 6 * 3600.0
+    _QUOTA_EXHAUSTED_PROBE_GAP_S = 2 * 3600.0
+    _SHARED_DAILY_QUOTA_PROVIDERS = frozenset({"openrouter", "cohere", "cloudflare", "opencode", "orcarouter"})
+
+    def _probe_backoff_s(state: str, consecutive_failures: int = 0) -> float | None:
+        """Longer probe backoff for non-transient states so background probing does not drain free quotas."""
+        if state == "unavailable":
+            return _UNAVAILABLE_PERSISTENT_GAP_S if consecutive_failures >= 3 else _UNAVAILABLE_PROBE_GAP_S
+        if state in ("paid_only", "credit_error"):
+            return _PAID_ONLY_PROBE_GAP_S
+        if state == "quota_exhausted":
+            return _QUOTA_EXHAUSTED_PROBE_GAP_S
+        return None
+
+    def _persisted_next_probe_epoch(route: dict[str, Any], now: float) -> float:
+        """Earliest next probe epoch derived from persisted SQLite probe state/reset timestamps."""
+        state = str(route.get("direct_probe_state") or "")
+        probed_at = iso_to_epoch(route.get("direct_probe_at")) or 0.0
+        reset_at = iso_to_epoch(route.get("direct_probe_reset_at")) or 0.0
+        earliest = 0.0
+        if state == "quota_exhausted" and reset_at > now:
+            earliest = max(earliest, min(reset_at, now + 24 * 3600.0))
+        backoff = _probe_backoff_s(state, int(route.get("direct_probe_consecutive_failures") or 0))
+        if backoff is not None and probed_at > 0.0:
+            earliest = max(earliest, probed_at + backoff)
+        return earliest
+
     def availability_pass(
         route_next_check: dict[str, float],
         last_catalog_refresh: float,
@@ -2095,11 +2124,12 @@ def create_app(
     ) -> float:
         """One pass of asking the closed free models again. Returns the new catalog stamp.
 
-        Most cooldowns are guesses and even a stated one can end early, so a model that is
-        cooling down is asked one short question after 1, 2, 4 and 8 minutes. An answer ends
-        its cooldown and wakes the jobs that can use it. After that every quarter of an hour, until
-        it answers, also when the cooldown is over. Open models are not asked: that would
-        only spend what jobs need. Models never asked before are asked once.
+        Transient cooldowns (rate_limited/capacity_limited) are probed with growing
+        gaps up to MAX_COOLDOWN_S. Non-transient states (unavailable, paid_only,
+        credit_error, quota_exhausted) respect persisted timestamps, provider
+        reset times, and multi-hour backoffs, and shared-daily-quota providers
+        (such as OpenRouter) never probe all models in parallel or hammer an
+        already-exhausted daily quota.
         """
         now = time.time() if now is None else now
         if now - last_catalog_refresh >= 6 * 3600:
@@ -2111,31 +2141,56 @@ def create_app(
 
         due: list[dict[str, Any]] = []
         by_hand: set[str] = set()  # Accounts asked through their program: one model each pass.
+        shared_group_picked: set[str] = set()  # Shared daily quota providers: at most one probe per group per pass.
         cooling = {
             str(row["route_id"]): iso_to_epoch(row["cooldown_until"]) or 0.0
             for row in curator.store.fetchall("SELECT route_id, cooldown_until FROM route_health WHERE cooldown_until IS NOT NULL")
         }
-        for route in curator.catalog.routes():
+        all_routes = curator.catalog.routes()
+
+        # If any route in a shared-daily-quota group is already known quota_exhausted
+        # (with a future reset_at or recently probed), hold off probing the whole group.
+        exhausted_shared_groups: set[str] = set()
+        for route in all_routes:
+            provider = str(route.get("provider_id") or "")
+            if provider not in _SHARED_DAILY_QUOTA_PROVIDERS:
+                continue
+            if str(route.get("direct_probe_state") or "") not in ("quota_exhausted", "credit_error"):
+                continue
+            if _persisted_next_probe_epoch(route, now) > now:
+                group = str(route.get("quota_group") or provider)
+                exhausted_shared_groups.add(group)
+
+        for route in all_routes:
             if not is_chat_model(route):
                 continue
             route_id = str(route["id"])
             if not (route.get("free") or route.get("free_tier")) or route.get("tombstoned"):
                 continue
-            if route.get("provider_id") == "local_proxy" or route.get("privacy_class") == "local":
+            if not route.get("enabled", 1) or route.get("deny_reason"):
                 continue
-            # A cooldown that ran out is no answer: asked on until the model gives one. (Ten models whose daily
-            # share was back at midnight still showed as used up in the morning, because nobody asked.)
+            provider = str(route.get("provider_id") or "")
+            if provider == "local_proxy" or route.get("privacy_class") == "local":
+                continue
+            # A cooldown that ran out is no answer: asked on until the model gives one.
             if cooling.get(route_id, 0.0) <= now and route.get("direct_probe_state") == "ok":
                 route_next_check.pop(route_id, None)
                 route_next_check.pop("gap:" + route_id, None)
                 continue
-            if now < route_next_check.get(route_id, 0.0):
+            group = str(route.get("quota_group") or provider)
+            if provider in _SHARED_DAILY_QUOTA_PROVIDERS and group in exhausted_shared_groups:
+                continue
+            earliest = max(route_next_check.get(route_id, 0.0), _persisted_next_probe_epoch(route, now))
+            if now < earliest:
                 continue
             if curator.probes.direct_address(route) is None:
-                group = str(route.get("quota_group") or route.get("provider_id"))
                 if group in by_hand:
                     continue
                 by_hand.add(group)
+            elif provider in _SHARED_DAILY_QUOTA_PROVIDERS:
+                if group in shared_group_picked:
+                    continue
+                shared_group_picked.add(group)
             due.append(route)
 
         def ask(route: dict[str, Any]) -> tuple[dict[str, Any], str]:
@@ -2153,9 +2208,23 @@ def create_app(
         with ThreadPoolExecutor(max_workers=DIRECT_PROBE_MAX_CONCURRENT) as pool:
             for route, state in pool.map(ask, due):
                 route_id = str(route["id"])
-                gap = min(route_next_check.get("gap:" + route_id, 30.0) * 2, MAX_COOLDOWN_S)
-                route_next_check["gap:" + route_id] = gap
-                route_next_check[route_id] = now + gap
+                refreshed = curator.store.fetchone(
+                    "SELECT direct_probe_state, direct_probe_at, direct_probe_reset_at, direct_probe_consecutive_failures"
+                    " FROM routes WHERE id=?",
+                    (route_id,),
+                )
+                persisted_until = _persisted_next_probe_epoch(dict(refreshed), now) if refreshed else 0.0
+                long_backoff = _probe_backoff_s(
+                    state, int((refreshed or {}).get("direct_probe_consecutive_failures") or 0)
+                )
+                if long_backoff is not None:
+                    next_at = max(now + long_backoff, persisted_until)
+                    route_next_check["gap:" + route_id] = long_backoff
+                    route_next_check[route_id] = next_at
+                else:
+                    gap = min(route_next_check.get("gap:" + route_id, 30.0) * 2, MAX_COOLDOWN_S)
+                    route_next_check["gap:" + route_id] = gap
+                    route_next_check[route_id] = max(now + gap, persisted_until)
                 if state == "ok":
                     provider = str(route.get("provider_id") or "")
                     opened |= {str(route.get("quota_group") or f"quota:{provider}"), f"account:{provider}"}

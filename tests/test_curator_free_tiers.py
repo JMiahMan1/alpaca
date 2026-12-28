@@ -977,5 +977,138 @@ class TestAvailabilityLoopWakesWaitingJob:
             store.close()
 
 
+class TestProbeQuotaProtection:
+    """Background availability probing must never drain shared free daily quotas or hammer dead routes."""
+
+    def test_openrouter_free_daily_429_is_quota_exhausted_with_reset_at(self):
+        import time
+
+        future_ms = int((time.time() + 3600) * 1000)
+        body = (
+            '{"message":"Rate limit exceeded: free-models-per-day-high-balance. ","code":429,'
+            f'"metadata":{{"headers":{{"X-RateLimit-Limit":"1000","X-RateLimit-Remaining":"0","X-RateLimit-Reset":"{future_ms}"}},'
+            '"limit_source":"openrouter_free_tier_daily"}}'
+        )
+        state, code, extra = classify_http_status(429, body, {}, provider="openrouter")
+        assert state == "quota_exhausted"
+        assert code == "openrouter_free_daily_cap"
+        assert extra.get("reset_at") is not None
+
+    def test_disabled_and_denied_routes_are_never_probed(self, tmp_path, monkeypatch):
+        from curator.api import CuratorAPI
+        from curator.catalog import Catalog
+        from curator.probes import ProbeOutcome
+        from curator.server import create_app
+
+        store = Store(tmp_path / "curator.db")
+        try:
+            monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "openrouter")
+            Catalog(store).reconcile([
+                route_from_native("openrouter/model-a:free"),
+                route_from_native("openrouter/model-b:free"),
+                route_from_native("openrouter/model-c:free"),
+            ])
+            store.execute("UPDATE routes SET enabled=0 WHERE native_id='openrouter/model-a:free'")
+            store.execute("UPDATE routes SET deny_reason='retired' WHERE native_id='openrouter/model-b:free'")
+            api = CuratorAPI(store)
+            probed: list[str] = []
+            monkeypatch.setattr(api.probes, "_get_provider_endpoint_and_key", lambda _p: ("http://test", "key"))
+            monkeypatch.setattr(
+                type(api.probes), "probe_direct_text",
+                lambda _s, r: probed.append(r["native_id"]) or ProbeOutcome("ok", "", ""),
+            )
+            app = create_app(api, brief_dir=tmp_path / "briefs")
+            app.state.availability_pass({}, 10_000.0, now=10_000.0)
+            assert probed == ["openrouter/model-c:free"]
+        finally:
+            store.close()
+
+    def test_shared_daily_quota_probes_one_per_pass_and_halts_group_until_reset(self, tmp_path, monkeypatch):
+        from curator.api import CuratorAPI
+        from curator.catalog import Catalog
+        from curator.probes import ProbeOutcome
+        from curator.server import create_app
+
+        store = Store(tmp_path / "curator.db")
+        try:
+            monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "openrouter")
+            Catalog(store).reconcile([
+                route_from_native("openrouter/free-1:free"),
+                route_from_native("openrouter/free-2:free"),
+                route_from_native("openrouter/free-3:free"),
+            ])
+            now = 100_000.0
+            reset_epoch = now + 4 * 3600.0
+            api = CuratorAPI(store, clock=lambda: now)
+            probed: list[str] = []
+
+            def fake_probe(self_runner, route_row):
+                probed.append(route_row["native_id"])
+                outcome = ProbeOutcome("quota_exhausted", "openrouter_free_daily_cap", "free-models-per-day", reset_at=reset_epoch)
+                self_runner.record_direct(str(route_row["id"]), "text", outcome)
+                return outcome
+
+            monkeypatch.setattr(api.probes, "_get_provider_endpoint_and_key", lambda _p: ("http://test", "key"))
+            monkeypatch.setattr(type(api.probes), "probe_direct_text", fake_probe)
+            app = create_app(api, brief_dir=tmp_path / "briefs")
+
+            # Pass 1: at most 1 model probed in the shared openrouter group
+            waits: dict[str, float] = {}
+            app.state.availability_pass(waits, now, now=now)
+            assert len(probed) == 1
+
+            # Subsequent passes before reset_epoch (even across restarts with fresh waits={}) probe NOTHING
+            probed.clear()
+            app.state.availability_pass(waits, now, now=now + 1800.0)
+            app.state.availability_pass({}, now, now=now + 3600.0)
+            assert probed == []
+
+            # After reset_epoch, probing resumes (1 model per pass)
+            app.state.availability_pass({}, now, now=reset_epoch + 60.0)
+            assert len(probed) == 1
+        finally:
+            store.close()
+
+    def test_unavailable_persisted_backoff_survives_restart(self, tmp_path, monkeypatch):
+        from curator.api import CuratorAPI
+        from curator.catalog import Catalog
+        from curator.probes import ProbeOutcome
+        from curator.server import create_app
+
+        store = Store(tmp_path / "curator.db")
+        try:
+            monkeypatch.setenv("CURATOR_FREE_TIER_ACCOUNTS", "google")
+            Catalog(store).reconcile([route_from_native("google/retired-model")])
+            now = 200_000.0
+            api = CuratorAPI(store, clock=lambda: now)
+            probed: list[str] = []
+
+            def fake_probe(self_runner, route_row):
+                probed.append(route_row["native_id"])
+                outcome = ProbeOutcome("unavailable", "tombstone", "no longer available")
+                self_runner.record_direct(str(route_row["id"]), "text", outcome)
+                return outcome
+
+            monkeypatch.setattr(api.probes, "_get_provider_endpoint_and_key", lambda _p: ("http://test", "key"))
+            monkeypatch.setattr(type(api.probes), "probe_direct_text", fake_probe)
+            app = create_app(api, brief_dir=tmp_path / "briefs")
+
+            app.state.availability_pass({}, now, now=now)
+            assert probed == ["google/retired-model"]
+
+            # Fresh dict simulates Curator restart: must NOT re-probe after 15 minutes
+            probed.clear()
+            app.state.availability_pass({}, now, now=now + 15 * 60.0)
+            app.state.availability_pass({}, now, now=now + 5 * 3600.0)
+            assert probed == []
+
+            # After 6 hours, 1 failure backs off 6h so it probes again
+            later = now + 6 * 3600.0 + 10.0
+            app.state.availability_pass({}, later, now=later)
+            assert probed == ["google/retired-model"]
+        finally:
+            store.close()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

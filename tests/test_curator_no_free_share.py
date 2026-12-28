@@ -78,10 +78,13 @@ def test_it_gets_no_job_until_a_short_question_is_answered(curator, monkeypatch,
     now = time.time()
     for minute in range(61):
         look(plan, now, now=now + 60 * minute)
-    assert 5 <= len(asked) <= 9, "asked again after 1, 2, 4, 8 and then every 15 minutes"
+    assert len(asked) == 0, "a freshly marked paid_only route is not hammered during its 6-hour backoff"
     answer[0] = "ok"
-    look(plan, now, now=now + 2 * 3600)
+    later = now + 6 * 3600 + 60
+    look(plan, later, now=later)
+    assert len(asked) == 1
     assert _may_work(curator)
     count = len(asked)
-    look(plan, now, now=now + 3 * 3600)
+    even_later = now + 7 * 3600
+    look(plan, even_later, now=even_later)
     assert len(asked) == count, "an open model is not asked"
