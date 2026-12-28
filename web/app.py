@@ -3683,7 +3683,7 @@ def video_generate_api():
         end_image = payload.get("end_image")
         frames = payload.get("frames", 30)
         fps = payload.get("fps", 8)
-        resolution = payload.get("resolution", "512x512")
+        size = payload.get("size")
         seed = payload.get("seed", "")
         temporal_tiling = payload.get("temporal_tiling", 0)
 
@@ -3695,10 +3695,11 @@ def video_generate_api():
             "output_format": output_format,
             "frames": frames,
             "fps": fps,
-            "resolution": resolution,
             "seed": seed if seed else "",
             "temporal_tiling": temporal_tiling,
         }
+        if size is not None:
+            json_payload["size"] = size
         ref_images = payload.get("ref_images", [])
         if ref_images:
             json_payload["ref_images"] = ref_images

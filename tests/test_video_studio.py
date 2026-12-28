@@ -801,7 +801,7 @@ def test_video_generate_api_builds_json_payload(web, monkeypatch):
                 "output_format": "gif",
                 "frames": 30,
                 "fps": 8,
-                "resolution": "768x512",
+                "size": "768x512",
                 "seed": 1337,
                 "temporal_tiling": 2,
                 "ref_images": ["data:image/png;base64,AAAA"],
@@ -816,10 +816,10 @@ def test_video_generate_api_builds_json_payload(web, monkeypatch):
     assert json_body["model"] == "wan2.2-i2v"
     assert json_body["frames"] == 30
     assert json_body["fps"] == 8
-    # Point 12: the bridge forwards the user-selected resolution as `resolution`
-    # (not `size`), so the proxy's native `size` field receives it.
-    assert json_body["resolution"] == "768x512"
-    assert "size" not in json_body
+    # Point 3/12: the bridge forwards the user-selected size as `size`
+    # (the agreed key the proxy consumes).
+    assert json_body["size"] == "768x512"
+    assert "resolution" not in json_body
     assert json_body["temporal_tiling"] == 2
     assert json_body["keyframes"] == ["data:image/png;base64,BBBB", "data:image/png;base64,CCCC"]
     assert json_body["ref_images"] == ["data:image/png;base64,AAAA"]
@@ -827,7 +827,7 @@ def test_video_generate_api_builds_json_payload(web, monkeypatch):
 
 def test_video_generate_api_roundtrip_resolution_forwards_to_proxy(web, monkeypatch):
     """Point 12: round-trip assertion that the forwarded body carries the
-    requested resolution so the user-selected size control reaches sd-server."""
+    requested size so the user-selected size control reaches sd-server."""
     captured = {}
 
     def fake_post(url, **kwargs):
@@ -844,14 +844,14 @@ def test_video_generate_api_roundtrip_resolution_forwards_to_proxy(web, monkeypa
                 "output_format": "video",
                 "frames": 24,
                 "fps": 12,
-                "resolution": "1024x576",
+                "size": "1024x576",
                 "seed": 42,
                 "temporal_tiling": 1,
             },
         )
     assert resp.status_code == 200
     assert captured["json"] is not None
-    assert captured["json"]["resolution"] == "1024x576"
+    assert captured["json"]["size"] == "1024x576"
     assert captured["json"]["frames"] == 24
     assert captured["json"]["fps"] == 12
     assert captured["json"]["temporal_tiling"] == 1
@@ -1078,7 +1078,7 @@ def test_video_generate_api_roundtrip_carries_requested_size(web, monkeypatch):
                 "output_format": "video",
                 "frames": 24,
                 "fps": 12,
-                "resolution": "1024x576",
+                "size": "1024x576",
                 "seed": 42,
                 "temporal_tiling": 1,
             },
@@ -1086,7 +1086,7 @@ def test_video_generate_api_roundtrip_carries_requested_size(web, monkeypatch):
     assert resp.status_code == 200
     body = resp.get_json()
     forwarded = captured["json"]
-    assert forwarded["resolution"] == "1024x576"
+    assert forwarded["size"] == "1024x576"
     assert forwarded["frames"] == 24
     assert forwarded["fps"] == 12
     assert forwarded["temporal_tiling"] == 1
@@ -1099,35 +1099,84 @@ def test_video_generate_api_roundtrip_carries_requested_size(web, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_dashboard_preview_uses_returned_mime(web, monkeypatch):
-    """Behaviour: the preview src is built from the MIME returned by the API.
-    The generate endpoint passes through the upstream mime, and the dashboard
-    preview code uses that mime value (not a hardcoded default) when building
-    the data: URL.
-    """
-    # API side: the bridge returns the upstream payload including mime.
-    captured = {}
+def test_dashboard_preview_uses_returned_mime():
+    """Behaviour: execute the real generateVideo() handler with a mocked DOM and
+    fetch, then assert the preview element src is built from the returned MIME."""
+    import subprocess
 
-    def fake_post(url, **kwargs):
-        captured["json"] = kwargs.get("json")
-        return _FakeResp(200, {"id": "vid-mime", "data": [{"b64_json": "QUJD", "mime": "image/gif"}]})
-
-    monkeypatch.setattr("requests.post", fake_post)
-    with web.test_client() as c:
-        resp = c.post("/api/video/generate", json={"model": "m", "prompt": "p", "output_format": "gif"})
-    assert resp.status_code == 200
-    item = resp.get_json()["data"][0]
-    assert item["mime"] == "image/gif"
-    # UI side: the preview builder reads item.mime and uses it as the data URL mime.
     js = (REPO_ROOT / "web" / "static" / "js" / "dashboard.js").read_text(encoding="utf-8")
-    # The resolved mime must come from item.mime and be interpolated into the data URL.
-    assert "item.mime" in js
-    mime_idx = js.index("item.mime")
-    data_url_idx = js.index("data:${mime};base64", mime_idx)
-    assert data_url_idx > mime_idx
-    # The fallback only applies when item.mime is absent.
-    fallback_idx = js.index("video/mp4", mime_idx)
-    assert fallback_idx > mime_idx
+    start = js.index("async function generateVideo()")
+    # Brace-match to extract the function.
+    depth = 0
+    end = start
+    for i in range(start, len(js)):
+        if js[i] == "{":
+            depth += 1
+        elif js[i] == "}":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+    fn = js[start:end]
+    assert "item.mime" in fn  # sanity: we extracted the right function
+
+    harness = r"""
+const elements = {};
+function makeEl(id) {
+  return elements[id] || (elements[id] = {
+    id, value: '', textContent: '', disabled: false, style: {}, innerHTML: '',
+    files: [], dataset: {},
+    firstElementChild: { style: {} },
+    appendChild(child) { this.children = this.children || []; this.children.push(child); this.lastChild = child; },
+    addEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  });
+}
+global.document = {
+  getElementById(id) { return makeEl(id); },
+  createElement(tag) { return { tagName: tag.toUpperCase(), style: {}, set src(v){ this._src=v; }, get src(){ return this._src; }, setAttribute(){}, appendChild(){} }; },
+  querySelector() { return null; },
+};
+global.showToast = () => {};
+global.fetch = async () => ({ ok: true, status: 200, json: async () => ({ data: [{ b64_json: 'QUJD', mime: 'image/gif' }] }) });
+const videoState = { refs: [], keyframes: [], audio: null, busy: false, lastResult: null, selectedRef: -1, selectedKeyframe: -1 };
+function videoEl(id) { return document.getElementById(id); }
+function videoSetStatus() {}
+function videoSetProgress() {}
+function videoApplyMode() {}
+const _noop = () => {};
+const videoRerenderAll = _noop;
+const videoLoadClips = async () => {};
+"""
+    harness += fn + r"""
+;(async () => {
+  // seed minimal inputs
+  document.getElementById('video-prompt').value = 'a cat';
+  document.getElementById('video-frames').value = '30';
+  document.getElementById('video-fps').value = '8';
+  document.getElementById('video-resolution').value = '512x512';
+  document.getElementById('video-seed').value = '';
+  document.getElementById('video-temporal-tiling').value = '0';
+  document.getElementById('video-mode-ai').checked = true;
+  document.getElementById('video-mode-stitch').checked = false;
+  document.getElementById('video-output-gif').checked = true;
+  document.getElementById('video-output-video').checked = false;
+  await generateVideo();
+  const preview = document.getElementById('video-preview');
+  const child = preview.lastChild;
+  const src = child ? (child._src || child.src || '') : '';
+  console.log(JSON.stringify({ src, mime: (global.videoState||videoState).lastResult && (global.videoState||videoState).lastResult.mime, childTag: child && child.tagName }));
+})().catch(e => { console.error(e); process.exit(2); });
+"""
+    proc = subprocess.run(["node", "--input-type=commonjs", "-e", harness], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, f"node harness failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    # last line of stdout is the JSON result
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    result = json.loads(lines[-1])
+    assert result["mime"] == "image/gif"
+    assert result["src"] == "data:image/gif;base64,QUJD"
+    assert result["childTag"] == "IMG"
 
 
 def test_index_html_helper_text_is_plain_not_malformed_tags():
@@ -1197,10 +1246,11 @@ def test_podcast_target_words_input_restored():
 
 
 def test_video_keyframe_pane_click_browse_wired():
-    """Behaviour: the keyframe pane exposes a real file input and a clickable
-    dropzone inside #view-video, and the JS wires the dropzone click to open
-    that file input."""
+    """Behaviour: the keyframe pane has a file input and dropzone inside #view-video,
+    and clicking the dropzone invokes the real wired handler which calls click() on
+    the keyframe file input."""
     import html.parser
+    import subprocess
 
     class PaneTracker(html.parser.HTMLParser):
         def __init__(self):
@@ -1234,7 +1284,70 @@ def test_video_keyframe_pane_click_browse_wired():
     assert tracker.keyframe_dropzone is not None, "keyframe dropzone must exist inside #view-video"
 
     js = (REPO_ROOT / "web" / "static" / "js" / "dashboard.js").read_text(encoding="utf-8")
-    # The dropzone click opens the hidden keyframe file input (same pattern as ref pane).
-    assert "video-keyframe-dropzone" in js
-    assert "video-keyframe-files" in js
-    assert "keyInput.click()" in js
+    start = js.index("function wireVideoStudio()")
+    depth = 0
+    end = start
+    for i in range(start, len(js)):
+        if js[i] == "{":
+            depth += 1
+        elif js[i] == "}":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+    fn = js[start:end]
+    assert "keyInput" in fn
+
+    harness = r"""
+const elements = {};
+function makeEl(id) {
+  return elements[id] || (elements[id] = {
+    id, value: '', textContent: '', disabled: false, style: {}, innerHTML: '',
+    files: [], dataset: {}, checked: false,
+    children: [],
+    firstElementChild: { style: {} },
+    appendChild(child) { this.children.push(child); this.lastChild = child; },
+    listeners: {},
+    addEventListener(name, fn) { (this.listeners[name] = this.listeners[name] || []).push(fn); },
+    dispatch(name, ev={}) { (this.listeners[name] || []).forEach(fn => fn({ target: this, preventDefault(){}, stopPropagation(){}, dataTransfer:{ files: [] }, ...ev })); },
+    click() { this.clicked = (this.clicked || 0) + 1; },
+    closest() { return null; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  });
+}
+global.document = {
+  getElementById(id) { return makeEl(id); },
+  createElement(tag) { return makeEl('created-' + tag + '-' + Math.random()); },
+  querySelector() { return null; },
+};
+global.showToast = () => {};
+global.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) });
+global.loadVoiceClones = async () => {};
+const videoState = { refs: [], keyframes: [], audio: null, busy: false, lastResult: null, selectedRef: -1, selectedKeyframe: -1 };
+function videoEl(id) { return document.getElementById(id); }
+function videoSetStatus() {}
+function videoSetProgress() {}
+function videoApplyMode() {}
+function videoRerenderAll() {}
+async function videoLoadClips() {}
+async function videoFileToDataURL() { return 'data:image/png;base64,AAAA'; }
+function videoMoveSelected() {}
+function generateVideo() {}
+function downloadVideoResult() {}
+function videoClearAllClips() {}
+"""
+    harness += fn + r"""
+;(() => {
+  wireVideoStudio();
+  const zone = document.getElementById('video-keyframe-dropzone');
+  const input = document.getElementById('video-keyframe-files');
+  zone.dispatch('click', { target: zone });
+  console.log(JSON.stringify({ clicked: input.clicked || 0 }));
+})();
+"""
+    proc = subprocess.run(["node", "--input-type=commonjs", "-e", harness], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, f"node harness failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    result = json.loads(lines[-1])
+    assert result["clicked"] == 1

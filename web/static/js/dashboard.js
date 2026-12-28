@@ -15214,7 +15214,7 @@ async function generateVideo() {
         output_format: outputFormat,
         frames: parseInt(videoEl('video-frames')?.value, 10) || 30,
         fps: parseInt(videoEl('video-fps')?.value, 10) || 8,
-        resolution: (videoEl('video-resolution')?.value || '').trim() || '512x512',
+        size: (videoEl('video-resolution')?.value || '').trim(),
         seed: (videoEl('video-seed')?.value || '').trim(),
         temporal_tiling: parseInt(videoEl('video-temporal-tiling')?.value, 10) || 0,
         ref_images: stitchMode ? [] : videoState.refs,
