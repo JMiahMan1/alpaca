@@ -481,6 +481,32 @@ def test_stitch_takes_gif_output_encodes_animated_gif(proxy, monkeypatch, tmp_pa
         assert gif.n_frames == 2
 
 
+def test_stitch_takes_video_requires_ffmpeg(proxy, monkeypatch, tmp_path):
+    """Point 6: video stitch must fail clearly when ffmpeg is missing, not return a GIF."""
+    import base64
+    import io
+
+    pytest.importorskip("PIL", reason="frame blob needs Pillow")
+    from PIL import Image
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(proxy.shutil, "which", lambda name: None)
+
+    def _png_b64(color):
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), color).save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    takes = [
+        ([{"b64_json": _png_b64((10, 20, 30))}], {"id": "v1"}),
+        ([{"b64_json": _png_b64((30, 20, 10))}], {"id": "v2"}),
+    ]
+    with pytest.raises(proxy.HTTPException) as exc:
+        proxy._stitch_takes(takes, "wan2.2-flf2v", "video", 8)
+    assert exc.value.status_code == 503
+    assert "ffmpeg" in str(exc.value.detail).lower()
+
+
 def test_generate_video_keyframes_gif_stitches_end_to_end(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
     """Review finding: AI motion stitching across keyframes was missing.
 
@@ -942,3 +968,34 @@ def test_index_html_video_status_chip_has_no_ellipsis():
     assert "loading video services\u2026" not in html
     # The chip keeps plain text; dashboard.js replaces it once capabilities load.
     assert "loading video services" in html
+
+
+def test_podcast_target_words_input_restored():
+    """Point 5: the Target words input must exist so the draft handler does not throw."""
+    html = (REPO_ROOT / "web" / "templates" / "index.html").read_text(encoding="utf-8")
+    assert 'id="podcast-words"' in html
+    js = (REPO_ROOT / "web" / "static" / "js" / "dashboard.js").read_text(encoding="utf-8")
+    assert "podcast-words" in js
+
+
+def test_video_studio_controls_wired_in_js():
+    """Point 4: mode, reorder, reuse, and saved-clips gallery handlers are wired."""
+    js = (REPO_ROOT / "web" / "static" / "js" / "dashboard.js").read_text(encoding="utf-8")
+    for marker in (
+        "video-mode-ai",
+        "video-mode-stitch",
+        "video-ref-reorder-up",
+        "video-ref-reorder-down",
+        "video-keyframe-reorder-up",
+        "video-keyframe-reorder-down",
+        "video-reuse-image-studio",
+        "video-keyframe-reuse-image-studio",
+        "video-clips-list",
+        "video-refresh-clips",
+        "video-clear-all-clips",
+        "videoApplyMode",
+        "videoLoadClips",
+        "videoDeleteClip",
+        "/api/video/clips",
+    ):
+        assert marker in js, f"Video Studio JS missing {marker}"

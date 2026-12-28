@@ -8949,7 +8949,12 @@ def _stitch_takes(takes: list, model: str, output_format: str, fps: int) -> dict
 
         stitched_frames = stitch_frame_lists(frame_lists) if frame_lists else []
         saved = None
-        if output_format == "video" and len(clip_blobs) == len(takes) and shutil.which("ffmpeg"):
+        if output_format == "video" and len(clip_blobs) == len(takes):
+            if not shutil.which("ffmpeg"):
+                raise HTTPException(
+                    status_code=503,
+                    detail="Video stitching requires ffmpeg, but ffmpeg is not installed in the proxy container.",
+                )
             clip_paths = []
             for index, blob in enumerate(clip_blobs):
                 suffix, _mime = _guess_container(blob)
@@ -8959,6 +8964,11 @@ def _stitch_takes(takes: list, model: str, output_format: str, fps: int) -> dict
             joined = stitch_video_files(clip_paths, workdir / "stitched.mp4")
             if joined is not None:
                 saved = _save_clip_bytes(joined.read_bytes(), model, "video")
+            if saved is None:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Video stitching failed: ffmpeg could not join the generated clips.",
+                )
 
         if saved is None and stitched_frames:
             encoded = encode_gif(stitched_frames, workdir / "stitched.gif", fps)

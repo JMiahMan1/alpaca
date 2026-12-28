@@ -2765,6 +2765,10 @@
                                 <input type="text" id="podcast-topic" placeholder="Topic for the draft..." style="flex:1; min-width:150px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem; font-size:0.8rem;">
                                 <button id="btn-podcast-draft" class="btn btn-secondary btn-sm">✨ Draft with the model</button>
                             </div>
+                            <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.45rem; align-items:center;">
+                                <label style="font-size:0.75rem; color:#94a3b8;">Target words</label>
+                                <input type="number" id="podcast-words" min="50" max="4000" step="50" value="600" style="width:80px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.35rem; font-size:0.8rem;">
+                            </div>
 
                             
                             <textarea id="podcast-script" rows="12" placeholder="HOST A: Welcome back.&#10;HOST B: Glad to be here." style="width:100%; box-sizing:border-box; margin-top:0.5rem; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.6rem; font-size:0.85rem; font-family:monospace; resize:vertical;"></textarea>
@@ -2816,7 +2820,7 @@
                             </div>
                                 <div class="video-studio-grid">
                                     <!-- Reference Images pane -->
-                                    <div class="card" style="border-left:4px solid #fb923c;">
+                                    <div id="video-ref-pane" class="card" style="border-left:4px solid #fb923c;">
                                         <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">📤 Reference Images</h3>
                                         <p style="font-size: 0.78rem; color: #94a3b8; margin:0; margin-bottom:0.5rem;">Upload images to animate or use as keyframes for motion stitching. Supports JPG, PNG, WebP.</p>
                                         <div id="video-ref-dropzone" class="dropzone" style="border:2px dashed rgba(255,255,255,0.2); border-radius:8px; min-height:120px; background:#090d16; padding:1rem; margin-bottom:1rem;">
@@ -2838,7 +2842,7 @@
                                     </div>
 
                                     <!-- Keyframes pane -->
-                                    <div class="card" style="border-left:4px solid #a855f7;">
+                                    <div id="video-keyframe-pane" class="card" style="border-left:4px solid #a855f7;">
                                         <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">🔢 Keyframes</h3>
                                         <p style="font-size: 0.78rem; color: #94a3b8; margin:0; margin-bottom:0.5rem;">Upload ordered keyframes for AI motion stitching. Adjacent keyframes generate consecutive motion clips that concatenate into one continuous video.</p>
                                         <div id="video-keyframe-dropzone" class="dropzone" style="border:2px dashed rgba(255,255,255,0.2); border-radius:8px; min-height:120px; background:#090d16; padding:1rem; margin-bottom:1rem;">

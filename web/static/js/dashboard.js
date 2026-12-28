@@ -14877,7 +14877,7 @@ async function refreshVideoStatus() {
 }
 
 // One ordered list per pane; entries are data URLs so reordering is a splice.
-const videoState = { refs: [], keyframes: [], audio: null, busy: false };
+const videoState = { refs: [], keyframes: [], audio: null, busy: false, selectedRef: -1, selectedKeyframe: -1 };
 
 function videoFileToDataURL(file) {
     return new Promise((resolve, reject) => {
@@ -14888,7 +14888,7 @@ function videoFileToDataURL(file) {
     });
 }
 
-function videoRenderThumbs(pane, list, onRemove) {
+function videoRenderThumbs(pane, list, onRemove, selectedIdx, onSelect) {
     const box = videoEl(pane);
     if (!box) return;
     box.innerHTML = '';
@@ -14898,13 +14898,15 @@ function videoRenderThumbs(pane, list, onRemove) {
         const img = document.createElement('img');
         img.src = entry;
         img.alt = `${pane === 'video-ref-thumbnails' ? 'Reference' : 'Keyframe'} ${idx + 1}`;
-        img.style.cssText = 'width:72px; height:72px; object-fit:cover; border-radius:8px; border:1px solid rgba(255,255,255,0.15); display:block;';
+        const selected = idx === selectedIdx;
+        img.style.cssText = `width:72px; height:72px; object-fit:cover; border-radius:8px; border:2px solid ${selected ? '#60a5fa' : 'rgba(255,255,255,0.15)'}; display:block; cursor:pointer;`;
+        img.addEventListener('click', () => { if (onSelect) onSelect(idx); });
         const rm = document.createElement('button');
         rm.type = 'button';
         rm.textContent = '\u00d7';
         rm.setAttribute('aria-label', `Remove ${idx + 1}`);
         rm.style.cssText = 'position:absolute; top:-6px; right:-6px; width:24px; height:24px; border-radius:50%; border:none; background:#1e293b; color:#e2e8f0; font-size:0.9rem; cursor:pointer; line-height:1;';
-        rm.addEventListener('click', () => onRemove(idx));
+        rm.addEventListener('click', (e) => { e.stopPropagation(); onRemove(idx); });
         wrap.appendChild(img);
         wrap.appendChild(rm);
         box.appendChild(wrap);
@@ -14912,10 +14914,136 @@ function videoRenderThumbs(pane, list, onRemove) {
 }
 
 function videoRerenderAll() {
-    const removeRef = idx => { videoState.refs.splice(idx, 1); videoRenderThumbs('video-ref-thumbnails', videoState.refs, removeRef); };
-    const removeKey = idx => { videoState.keyframes.splice(idx, 1); videoRenderThumbs('video-keyframe-thumbnails', videoState.keyframes, removeKey); };
-    videoRenderThumbs('video-ref-thumbnails', videoState.refs, removeRef);
-    videoRenderThumbs('video-keyframe-thumbnails', videoState.keyframes, removeKey);
+    if (videoState.selectedRef >= videoState.refs.length) videoState.selectedRef = videoState.refs.length - 1;
+    if (videoState.selectedKeyframe >= videoState.keyframes.length) videoState.selectedKeyframe = videoState.keyframes.length - 1;
+    const removeRef = idx => {
+        videoState.refs.splice(idx, 1);
+        if (videoState.selectedRef === idx) videoState.selectedRef = Math.min(idx, videoState.refs.length - 1);
+        else if (videoState.selectedRef > idx) videoState.selectedRef -= 1;
+        videoRerenderAll();
+    };
+    const removeKey = idx => {
+        videoState.keyframes.splice(idx, 1);
+        if (videoState.selectedKeyframe === idx) videoState.selectedKeyframe = Math.min(idx, videoState.keyframes.length - 1);
+        else if (videoState.selectedKeyframe > idx) videoState.selectedKeyframe -= 1;
+        videoRerenderAll();
+    };
+    const selectRef = idx => { videoState.selectedRef = idx; videoRerenderAll(); };
+    const selectKey = idx => { videoState.selectedKeyframe = idx; videoRerenderAll(); };
+    videoRenderThumbs('video-ref-thumbnails', videoState.refs, removeRef, videoState.selectedRef, selectRef);
+    videoRenderThumbs('video-keyframe-thumbnails', videoState.keyframes, removeKey, videoState.selectedKeyframe, selectKey);
+}
+
+function videoApplyMode() {
+    const stitch = !!videoEl('video-mode-stitch')?.checked;
+    const refPane = videoEl('video-ref-pane');
+    const keyPane = videoEl('video-keyframe-pane');
+    if (refPane) refPane.style.display = stitch ? 'none' : '';
+    if (keyPane) keyPane.style.display = stitch ? '' : 'none';
+}
+
+function videoGetLastImageStudioResult() {
+    const candidates = ['sd-anim-result-img', 'sd-photo-preview-img'];
+    for (const id of candidates) {
+        const el = document.getElementById(id);
+        if (!el || !el.src) continue;
+        const src = el.src;
+        if (!src.startsWith('data:image') && !src.startsWith('blob:') && !src.startsWith('http')) continue;
+        if (el.classList && el.classList.contains('d-none')) continue;
+        return src;
+    }
+    const view = document.getElementById('view-image-studio');
+    if (view) {
+        const imgs = Array.from(view.querySelectorAll('img[src]'));
+        for (let i = imgs.length - 1; i >= 0; i--) {
+            const src = imgs[i].src || '';
+            if ((src.startsWith('data:image') || src.startsWith('blob:')) && imgs[i].offsetParent !== null) return src;
+        }
+    }
+    return null;
+}
+
+async function videoLoadClips() {
+    const box = videoEl('video-clips-list');
+    if (!box) return;
+    try {
+        const resp = await fetch('/api/video/clips');
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(data.error || 'Could not load clips');
+        videoRenderClips(Array.isArray(data.clips) ? data.clips : []);
+    } catch (err) {
+        box.innerHTML = '';
+        const msg = document.createElement('div');
+        msg.style.cssText = 'font-size:0.75rem; color:#f87171;';
+        msg.textContent = err.message || 'Could not load saved clips.';
+        box.appendChild(msg);
+    }
+}
+
+function videoRenderClips(clips) {
+    const box = videoEl('video-clips-list');
+    if (!box) return;
+    box.innerHTML = '';
+    if (!clips.length) {
+        const empty = document.createElement('div');
+        empty.style.cssText = 'font-size:0.75rem; color:#6b7280;';
+        empty.textContent = 'No saved clips yet.';
+        box.appendChild(empty);
+        return;
+    }
+    clips.forEach((clip) => {
+        const card = document.createElement('div');
+        card.style.cssText = 'width:180px; background:#111827; border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:0.5rem;';
+        const name = clip.filename || 'clip';
+        const isGif = /\.gif$/i.test(name) || (clip.mime || '') === 'image/gif';
+        const media = document.createElement(isGif ? 'img' : 'video');
+        media.src = clip.url || '';
+        if (!isGif) { media.controls = true; media.muted = true; }
+        media.style.cssText = 'width:100%; height:100px; object-fit:cover; border-radius:6px; background:#000; display:block;';
+        const label = document.createElement('div');
+        label.style.cssText = 'font-size:0.68rem; color:#94a3b8; margin-top:0.35rem; word-break:break-word;';
+        label.textContent = name;
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex; gap:0.4rem; margin-top:0.35rem;';
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'btn btn-link text-sm';
+        del.style.cssText = 'font-size:0.7rem; color:#f87171; padding:0;';
+        del.textContent = 'Delete';
+        del.addEventListener('click', () => { void videoDeleteClip(name); });
+        row.appendChild(del);
+        card.appendChild(media);
+        card.appendChild(label);
+        card.appendChild(row);
+        box.appendChild(card);
+    });
+}
+
+async function videoDeleteClip(filename) {
+    try {
+        const resp = await fetch(`/api/video/clips/${encodeURIComponent(filename)}`, { method: 'DELETE' });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(data.error || 'Could not delete clip');
+        await videoLoadClips();
+    } catch (err) {
+        showToast(err.message || 'Could not delete clip', 'error');
+    }
+}
+
+async function videoClearAllClips() {
+    try {
+        const resp = await fetch('/api/video/clips');
+        const data = await resp.json().catch(() => ({}));
+        const clips = Array.isArray(data.clips) ? data.clips : [];
+        for (const clip of clips) {
+            if (clip.filename) {
+                await fetch(`/api/video/clips/${encodeURIComponent(clip.filename)}`, { method: 'DELETE' });
+            }
+        }
+        await videoLoadClips();
+    } catch (err) {
+        showToast(err.message || 'Could not clear clips', 'error');
+    }
 }
 
 function wireVideoStudio() {
@@ -14929,13 +15057,14 @@ function wireVideoStudio() {
     const audioPane = videoEl('video-audio-pane');
 
     if (refZone && refInput) {
-        refZone.addEventListener('click', () => refInput.click());
+        refZone.addEventListener('click', (e) => { if (e.target.closest('button')) return; refInput.click(); });
         refInput.addEventListener('change', async () => {
             const room = 4 - videoState.refs.length;
             for (const file of Array.from(refInput.files || []).slice(0, room)) {
                 try { videoState.refs.push(await videoFileToDataURL(file)); } catch (err) { showToast(`Could not read ${file.name}`, 'error'); }
             }
             if (videoState.refs.length > 4) videoState.refs.length = 4;
+            if (videoState.refs.length > 0 && videoState.selectedRef < 0) videoState.selectedRef = videoState.refs.length - 1;
             refInput.value = '';
             videoRerenderAll();
         });
@@ -14950,38 +15079,71 @@ function wireVideoStudio() {
                 try { videoState.refs.push(await videoFileToDataURL(file)); } catch (err) { showToast(`Could not read ${file.name}`, 'error'); }
             }
             if (videoState.refs.length > 4) videoState.refs.length = 4;
+            if (videoState.refs.length > 0 && videoState.selectedRef < 0) videoState.selectedRef = videoState.refs.length - 1;
             videoRerenderAll();
         });
     }
 
-    if (keyZone && keyInput) {
-        keyZone.addEventListener('click', () => keyInput.click());
-        keyInput.addEventListener('change', async () => {
-            const room = 8 - videoState.keyframes.length;
-            for (const file of Array.from(keyInput.files || []).slice(0, room)) {
-                try { videoState.keyframes.push(await videoFileToDataURL(file)); } catch (err) { showToast(`Could not read ${file.name}`, 'error'); }
-            }
-            if (videoState.keyframes.length > 8) videoState.keyframes.length = 8;
-            keyInput.value = '';
-            videoRerenderAll();
-        });
-        keyZone.addEventListener('dragover', e => { e.preventDefault(); keyZone.style.borderColor = '#a855f7'; });
-        keyZone.addEventListener('dragleave', () => { keyZone.style.borderColor = 'rgba(255,255,255,0.2)'; });
-        keyZone.addEventListener('drop', async e => {
-            e.preventDefault();
-            keyZone.style.borderColor = 'rgba(255,255,255,0.2)';
-            const room = 8 - videoState.keyframes.length;
-            for (const file of Array.from(e.dataTransfer.files || []).slice(0, room)) {
-                if (!file.type.startsWith('image/')) continue;
-                try { videoState.keyframes.push(await videoFileToDataURL(file)); } catch (err) { showToast(`Could not read ${file.name}`, 'error'); }
-            }
-            if (videoState.keyframes.length > 8) videoState.keyframes.length = 8;
-            videoRerenderAll();
-        });
-    }
+    keyZone && keyZone.addEventListener('dragover', e => { e.preventDefault(); keyZone.style.borderColor = '#a855f7'; });
+    keyZone && keyZone.addEventListener('dragleave', () => { keyZone.style.borderColor = 'rgba(255,255,255,0.2)'; });
+    keyZone && keyZone.addEventListener('drop', async e => {
+        e.preventDefault();
+        keyZone.style.borderColor = 'rgba(255,255,255,0.2)';
+        const room = 8 - videoState.keyframes.length;
+        for (const file of Array.from(e.dataTransfer.files || []).slice(0, room)) {
+            if (!file.type.startsWith('image/')) continue;
+            try { videoState.keyframes.push(await videoFileToDataURL(file)); } catch (err) { showToast(`Could not read ${file.name}`, 'error'); }
+        }
+        if (videoState.keyframes.length > 8) videoState.keyframes.length = 8;
+        if (videoState.keyframes.length > 0 && videoState.selectedKeyframe < 0) videoState.selectedKeyframe = videoState.keyframes.length - 1;
+        videoRerenderAll();
+    });
 
-    videoEl('video-clear-ref')?.addEventListener('click', () => { videoState.refs = []; videoRerenderAll(); });
-    videoEl('video-clear-keyframes')?.addEventListener('click', () => { videoState.keyframes = []; videoRerenderAll(); });
+    videoEl('video-clear-ref')?.addEventListener('click', () => { videoState.refs = []; videoState.selectedRef = -1; videoRerenderAll(); });
+    videoEl('video-clear-keyframes')?.addEventListener('click', () => { videoState.keyframes = []; videoState.selectedKeyframe = -1; videoRerenderAll(); });
+
+    const modeRadios = [videoEl('video-mode-ai'), videoEl('video-mode-stitch')].filter(Boolean);
+    modeRadios.forEach(r => r.addEventListener('change', videoApplyMode));
+    videoApplyMode();
+
+    function videoMoveSelected(listName, dir) {
+        const isRef = listName === 'refs';
+        const list = isRef ? videoState.refs : videoState.keyframes;
+        const selKey = isRef ? 'selectedRef' : 'selectedKeyframe';
+        const idx = videoState[selKey];
+        if (idx < 0 || idx >= list.length) return;
+        const next = idx + dir;
+        if (next < 0 || next >= list.length) return;
+        const [item] = list.splice(idx, 1);
+        list.splice(next, 0, item);
+        videoState[selKey] = next;
+        videoRerenderAll();
+    }
+    videoEl('video-ref-reorder-up')?.addEventListener('click', () => videoMoveSelected('refs', -1));
+    videoEl('video-ref-reorder-down')?.addEventListener('click', () => videoMoveSelected('refs', 1));
+    videoEl('video-keyframe-reorder-up')?.addEventListener('click', () => videoMoveSelected('keyframes', -1));
+    videoEl('video-keyframe-reorder-down')?.addEventListener('click', () => videoMoveSelected('keyframes', 1));
+
+    function videoReuseFromImageStudio(target) {
+        const src = videoGetLastImageStudioResult();
+        if (!src) { showToast('No Image Studio result to reuse yet. Generate an image first.', 'info'); return; }
+        if (target === 'ref') {
+            if (videoState.refs.length >= 4) { showToast('Reference image limit reached (4).', 'info'); return; }
+            videoState.refs.push(src);
+            videoState.selectedRef = videoState.refs.length - 1;
+        } else {
+            if (videoState.keyframes.length >= 8) { showToast('Keyframe limit reached (8).', 'info'); return; }
+            videoState.keyframes.push(src);
+            videoState.selectedKeyframe = videoState.keyframes.length - 1;
+        }
+        videoRerenderAll();
+        showToast('Image added from Image Studio.', 'success');
+    }
+    videoEl('video-reuse-image-studio')?.addEventListener('click', (e) => { e.stopPropagation(); videoReuseFromImageStudio('ref'); });
+    videoEl('video-keyframe-reuse-image-studio')?.addEventListener('click', (e) => { e.stopPropagation(); videoReuseFromImageStudio('keyframe'); });
+
+    videoEl('video-refresh-clips')?.addEventListener('click', () => { void videoLoadClips(); });
+    videoEl('video-clear-all-clips')?.addEventListener('click', () => { void videoClearAllClips(); });
 
     if (audioToggle && audioPane) {
         audioToggle.addEventListener('click', () => {
@@ -14991,7 +15153,7 @@ function wireVideoStudio() {
         });
     }
     if (audioZone && audioInput) {
-        audioZone.addEventListener('click', () => audioInput.click());
+        audioZone.addEventListener('click', (e) => { if (e.target.closest('button')) return; audioInput.click(); });
         audioInput.addEventListener('change', async () => {
             const file = (audioInput.files || [])[0];
             if (!file) return;
@@ -15002,6 +15164,7 @@ function wireVideoStudio() {
 
     videoEl('video-generate-btn')?.addEventListener('click', generateVideo);
     videoEl('video-download-btn')?.addEventListener('click', downloadVideoResult);
+    void videoLoadClips();
 }
 
 function videoSetProgress(pct) {
@@ -15016,13 +15179,21 @@ async function generateVideo() {
     if (videoState.busy) return;
     const prompt = (videoEl('video-prompt')?.value || '').trim();
     const outputFormat = videoEl('video-output-gif')?.checked ? 'gif' : 'video';
-    if (!prompt && videoState.refs.length === 0 && videoState.keyframes.length === 0) {
-        showToast('Describe the motion or add reference images first.', 'info');
-        return;
-    }
-    if (videoState.keyframes.length === 1) {
-        showToast('AI motion stitching needs at least 2 keyframes. Add one more or use Reference Images instead.', 'info');
-        return;
+    const stitchMode = !!videoEl('video-mode-stitch')?.checked;
+    if (stitchMode) {
+        if (videoState.keyframes.length < 2) {
+            showToast('AI motion stitching needs at least 2 keyframes.', 'info');
+            return;
+        }
+    } else {
+        if (!prompt && videoState.refs.length === 0) {
+            showToast('Describe the motion or add reference images first.', 'info');
+            return;
+        }
+        if (videoState.keyframes.length === 1) {
+            showToast('AI motion stitching needs at least 2 keyframes. Add one more or use Reference Images instead.', 'info');
+            return;
+        }
     }
 
     const body = {
@@ -15033,8 +15204,8 @@ async function generateVideo() {
         resolution: (videoEl('video-resolution')?.value || '').trim() || '512x512',
         seed: (videoEl('video-seed')?.value || '').trim(),
         temporal_tiling: parseInt(videoEl('video-temporal-tiling')?.value, 10) || 0,
-        ref_images: videoState.refs,
-        keyframes: videoState.keyframes,
+        ref_images: stitchMode ? [] : videoState.refs,
+        keyframes: stitchMode ? videoState.keyframes : [],
     };
     if (videoState.audio) body.ref_audios = [videoState.audio];
 
@@ -15086,6 +15257,7 @@ async function generateVideo() {
         videoState.lastResult = { src, outputFormat };
         if (result) result.style.display = '';
         videoSetStatus('Done - preview below', 'ok');
+        void videoLoadClips();
     } catch (err) {
         videoSetStatus(err.message || 'Video generation failed', 'bad');
         if (preview) {
