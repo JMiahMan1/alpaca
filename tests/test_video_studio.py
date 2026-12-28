@@ -801,7 +801,7 @@ def test_video_studio_javascript_wired_to_api():
 
 
 # ---------------------------------------------------------------------------
-# 3c. Regression guards for UI review findings (fixup-round-2 points 10-12)
+# 3c. Regression guards for UI review findings (fixup-round-2 points 10-13)
 # ---------------------------------------------------------------------------
 
 
@@ -860,3 +860,12 @@ def test_index_html_video_panel_is_balanced_sibling():
     depths = {vid: tracker.view_depths.get(vid) for vid in ("view-podcast", "view-video", "view-requests", "view-docs")}
     assert all(d is not None for d in depths.values()), f"missing tab views: {depths}"
     assert len(set(depths.values())) == 1, f"tab views are not siblings: {depths}"
+
+
+def test_index_html_video_status_chip_has_no_ellipsis():
+    """Point 13: the video status chip must not use an ellipsis (brief char rules)."""
+    html = (REPO_ROOT / "web" / "templates" / "index.html").read_text(encoding="utf-8")
+    assert "loading video services..." not in html
+    assert "loading video services\u2026" not in html
+    # The chip keeps plain text; dashboard.js replaces it once capabilities load.
+    assert "loading video services" in html
