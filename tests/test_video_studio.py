@@ -798,3 +798,65 @@ def test_video_studio_javascript_wired_to_api():
     js = (REPO_ROOT / "web" / "static" / "js" / "dashboard.js").read_text(encoding="utf-8")
     assert "view-video" in js or "viewVideo" in js
     assert "/api/video/" in js
+
+
+# ---------------------------------------------------------------------------
+# 3c. Regression guards for UI review findings (fixup-round-2 points 10-12)
+# ---------------------------------------------------------------------------
+
+
+def test_dashboard_preview_uses_returned_mime():
+    # Point 10: the preview must use the MIME type returned by the API, not a
+    # hardcoded video/mp4. dashboard.js resolves `item.mime` first and only
+    # falls back to a container guess when the API omits it.
+    js = (REPO_ROOT / "web" / "static" / "js" / "dashboard.js").read_text(encoding="utf-8")
+    assert "item.mime ||" in js, "preview must prefer the returned item.mime over a hardcoded type"
+
+
+def test_index_html_helper_text_is_plain_not_malformed_tags():
+    # Point 11: the old `<max 4 reference images supported</div>` / `<max 8 ...>`
+    # malformed helper markup is gone; plain sentences replaced it.
+    html = (REPO_ROOT / "web" / "templates" / "index.html").read_text(encoding="utf-8")
+    assert "<max " not in html, "malformed <max ...> helper tags must not reappear"
+    assert "Up to 4 reference images supported." in html
+    assert "Up to 8 keyframes supported." in html
+
+
+def test_index_html_video_panel_is_balanced_sibling():
+    # Point 12: the Video Studio block must be a sibling of the other tab views,
+    # not nested inside view-podcast, and the document div stack must balance.
+    import html.parser
+
+    class DivTracker(html.parser.HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.depth = 0
+            self.opens = 0
+            self.closes = 0
+            self.view_depths = {}
+
+        def handle_starttag(self, tag, attrs):
+            if tag != "div":
+                return
+            self.depth += 1
+            self.opens += 1
+            vid = dict(attrs).get("id", "")
+            if vid.startswith("view-") and vid not in self.view_depths:
+                self.view_depths[vid] = self.depth - 1
+
+        def handle_endtag(self, tag):
+            if tag != "div":
+                return
+            self.depth -= 1
+            self.closes += 1
+
+    tracker = DivTracker()
+    tracker.feed((REPO_ROOT / "web" / "templates" / "index.html").read_text(encoding="utf-8"))
+    assert tracker.opens == tracker.closes, (
+        f"unbalanced div stack: {tracker.opens} opens vs {tracker.closes} closes"
+    )
+    # view-video must sit at the same nesting depth as its sibling tab views,
+    # proving it is not swallowed by view-podcast.
+    depths = {vid: tracker.view_depths.get(vid) for vid in ("view-podcast", "view-video", "view-requests", "view-docs")}
+    assert all(d is not None for d in depths.values()), f"missing tab views: {depths}"
+    assert len(set(depths.values())) == 1, f"tab views are not siblings: {depths}"
