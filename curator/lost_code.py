@@ -54,11 +54,12 @@ def _brief_asks_for_it(path: str, brief: str) -> bool:
     )
     tokens = _stem_tokens(stem)
     for line in brief.splitlines():
-        if _NOT.search(line):
-            continue
-        if asked.search(line):
+        asked_match = asked.search(line)
+        if asked_match and not _NOT.search(line[: asked_match.start()]):
             return True
         for match in _FEATURE_REMOVAL.finditer(line):
+            if _NOT.search(line[: match.start()]):
+                continue
             subject = match.group(1).lower()
             if subject not in _GENERIC_SUBJECTS and subject in tokens:
                 return True
