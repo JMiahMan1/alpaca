@@ -81,6 +81,7 @@ from .reviewer import (
     build_review_prompt,
     build_takeover_prompt,
     collect_review_context,
+    filter_part_issues,
     lost_in_part,
     parse_review_verdict,
     rank_reviewer_routes,
@@ -4305,6 +4306,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 open_to_ask = list(ranked)
                 asked: set[str] = set()
                 objection: tuple[str, dict[str, Any], dict[str, Any]] | None = None
+                weak_approvals = 0
 
                 while open_to_ask or (open_to_ask := self._reviewers_not_asked(job, asked, tried)):
                     candidate = self._next_reviewer(job, open_to_ask)
@@ -4432,6 +4434,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                                 )
                             verdict = again
                     self.lessons.record_broken(job_id, verdict.get("lessons_broken"))
+                    verdict = filter_part_issues(verdict, part)
                     verdict["seconds"] = round(time.monotonic() - review_started, 1)
                     if (
                         verdict["verdict"] == "needs_fixes"
@@ -4465,10 +4468,12 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                     handled = judged(reviewer_model, candidate, verdict, part)
                     if handled is not None:
                         return handled
+                    if verdict["verdict"] == "approved":
+                        weak_approvals += 1
                     # Should not happen for a valid verdict, but keep trying defensively.
                     tried.append({"model": reviewer_model, "error": "unhandled_verdict"})
 
-                if objection is not None and (handled := judged(*objection, part)) is not None:
+                if objection is not None and weak_approvals == 0 and (handled := judged(*objection, part)) is not None:
                     return handled  # nobody else could be asked: better its complaint than a job that waits
 
                 # Every candidate failed, timed out, or returned unparseable output:
