@@ -402,3 +402,83 @@ def test_a_refused_report_names_the_points_that_are_still_open():
     assert "2. Show the sizes" in before and "3. Write the docs" in before and "Count the cards" not in before
     assert after != before, "finishing a point must not look like the same failure again"
     assert "no checklist" in WorkerReport(checklist=[]).open_items_text()
+
+
+def test_changed_file_texts_handles_files_over_1mb_without_false_lost_code(worktree, monkeypatch):
+    from curator.harness import subprocess_runner
+    from curator.lost_code import lost_code
+    from curator.supervisor import GitRepo
+
+    git = GitRepo(worktree, subprocess_runner)
+    big_content = "".join(f"def fn_{i}():\n    return {i}\n" for i in range(45_000))
+    assert len(big_content.encode("utf-8")) > 1_000_000
+    base_sha = commit_file(worktree, "big_gateway.py", big_content, "Add large gateway file")
+
+    # Add a small feature to the >1 MB file; lost_code must NOT report it went to 0 lines.
+    commit_file(worktree, "big_gateway.py", big_content + "\ndef added():\n    return 1\n", "Add helper")
+    texts = git.changed_file_texts(base_sha)
+    assert "big_gateway.py" in texts
+    assert texts["big_gateway.py"][1] is not None
+    assert lost_code(texts, brief="add helper") == []
+
+    # Even if a file exceeds MAX_CHANGED_FILE_BYTES, skip it on both sides rather than pairing (old, None).
+    monkeypatch.setattr(GitRepo, "MAX_CHANGED_FILE_BYTES", 100_000)
+    skipped = git.changed_file_texts(base_sha)
+    assert "big_gateway.py" not in skipped
+    assert lost_code(skipped, brief="add helper") == []
+
+
+def test_watchdog_stops_job_exceeding_total_runtime_even_with_commits(store, worktree, harness, tmp_path, monkeypatch):
+    from curator import self_recovery as sr
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CURATOR_JOB_MAX_TOTAL_RUNTIME_S", "600")
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id, start = _running_job(store, supervisor, worktree, tmp_path)
+    # Job has recent commits and heartbeats, plus a later restart JOB_STARTED,
+    # yet total runtime since first start exceeds the hard cap.
+    store.append_event(job_id, "COMMIT", {"sha": "deadbeef"})
+    store.append_event(job_id, "JOB_STARTED", {})
+    store.append_event(job_id, "HEARTBEAT", {"last_activity_at": epoch_to_iso(start + 650)})
+    job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+
+    action = supervisor._watchdog_check_job(job, start + 700, watchdog_config_from_env())
+
+    assert action is not None
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "needs_human"
+    assert "total limit" in action["reason"]
+    # Self-recovery stays autonomous (continues after cooldown) and immediately activates rethink mode.
+    updated = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+    decision = sr.decide(store, updated, start + 1000, alive=lambda _j: False)
+    assert decision.action == "continue"
+    brief_text = sr.continue_brief(updated, action["reason"], tries=0)
+    assert "contradicts a passing" in brief_text
+
+
+def test_watchdog_stops_job_after_total_verification_failures_across_commits_and_models(
+    store, worktree, harness, tmp_path, monkeypatch
+):
+    from curator import self_recovery as sr
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CURATOR_JOB_MAX_VERIFICATION_FAILURES_TOTAL", "4")
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id, start = _running_job(store, supervisor, worktree, tmp_path)
+    store.append_event(job_id, "VERIFY_FIXUP", {"native_id": MODEL_A, "reasons": ["ui-browser failed"]})
+    store.append_event(job_id, "VERIFICATION_FAILED", {"native_id": MODEL_A, "commit": "c1", "reasons": ["ui-browser failed"]})
+    store.append_event(job_id, "VERIFY_FIXUP", {"native_id": MODEL_B, "reasons": ["ui-browser failed"]})
+    store.append_event(job_id, "VERIFICATION_FAILED", {"native_id": MODEL_B, "commit": "c2", "reasons": ["ui-browser failed"]})
+    store.append_event(job_id, "ATTEMPT_STARTED", {"native_id": MODEL_B})
+    store.append_event(job_id, "HEARTBEAT", {"last_activity_at": epoch_to_iso(start + 100)})
+    job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+
+    action = supervisor._watchdog_check_job(job, start + 120, watchdog_config_from_env())
+
+    assert action is not None
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "needs_human"
+    assert "across commits/models" in action["reason"]
+    updated = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+    decision = sr.decide(store, updated, start + 500, alive=lambda _j: False)
+    assert decision.action == "continue"
+    brief_text = sr.continue_brief(updated, action["reason"], tries=0)
+    assert "contradicts a passing" in brief_text

@@ -30,6 +30,9 @@ STOPPED_STATES = ("needs_human", "failed")
 CONTINUE_MARK = "<!-- curator:continue -->"
 #: Reasons that a second run cannot change.
 FINAL_REASONS = ("worktree or brief gone", "sent back too often", "cannot land by itself")
+#: Stop reasons that warrant an immediate rethink on automatic recovery instead
+#: of waiting for RETHINK_AFTER tries.
+IMMEDIATE_RETHINK_REASONS = ("total limit", "across commits/models")
 #: Wait before try 1, 2, 3...: a short outage should pass in between.
 #: After those it goes on slowly: other models become free, limits reset.
 #: Nothing is left alone for more than 15 minutes.
@@ -234,13 +237,17 @@ def continue_brief(job: dict[str, Any], reason: str, tries: int) -> str:
     commits = _git(worktree, "log", "--oneline", "-20", f"{base}..HEAD") if base else ""
     changed = _git(worktree, "status", "--short")
     changed = "\n".join(changed.splitlines()[:40])
+    rethink_now = tries >= RETHINK_AFTER or any(tag in reason for tag in IMMEDIATE_RETHINK_REASONS)
     rethink = [
-        "This job has stopped several times, so the way it was tried does not work. Read the commits and the",
-        "reason above, then take a different way: split the open work into pieces of at most 20 minutes and",
-        "do the smallest first. If one point really cannot be done here, note it under remaining_issues with",
-        "the reason and finish all the others.",
+        "This job has stopped several times or looped on verification, so the way it was tried does not work.",
+        "Read the commits and the reason above, then take a different way: split the open work into pieces of",
+        "at most 20 minutes and do the smallest first. If an earlier review/fixup note contradicts a passing",
+        "project check (for example reverting a class or font size that a browser/layout test requires), keep",
+        "the change that makes the project check pass and explain the conflict in your report instead of",
+        "ping-ponging. If one point really cannot be done here, note it under remaining_issues with the reason",
+        "and finish all the others.",
         "",
-    ] if tries >= RETHINK_AFTER else []
+    ] if rethink_now else []
     return "\n".join([
         original_brief(Path(str(job["brief_path"])).read_text(encoding="utf-8", errors="replace")),
         "",
