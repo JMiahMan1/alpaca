@@ -14831,7 +14831,7 @@ async function animRender() {
     }
 }
 
-// ══════════════════════════════ VIDEO STUDIO ═══════════════════════════════
+// --- VIDEO STUDIO ---
 // Reference images animate a subject; ordered keyframes stitch consecutive
 // motion clips into one continuous video. Everything goes through
 // /api/video/* on the web bridge, which forwards to the proxy's
@@ -15231,8 +15231,13 @@ async function generateVideo() {
 
         const item = (data.data || [])[0] || {};
         let src = item.url || '';
+        let mime = item.mime;
         if (item.b64_json) {
-            const mime = (item.mime || (outputFormat === 'gif' ? 'image/gif' : 'video/mp4'));
+            if (!mime && src) {
+                const ext = src.split('.').pop().toLowerCase();
+                mime = ext === 'gif' ? 'image/gif' : ext === 'webm' ? 'video/webm' : 'video/mp4';
+            }
+            if (!mime) throw new Error('The server returned no MIME type for the video.');
             src = `data:${mime};base64,${item.b64_json}`;
         }
         if (!src) throw new Error('The server returned no video data.');
@@ -15240,7 +15245,7 @@ async function generateVideo() {
         if (preview) {
             preview.style.display = '';
             preview.innerHTML = '';
-            if (outputFormat === 'gif') {
+            if (mime === 'image/gif') {
                 const img = document.createElement('img');
                 img.src = src;
                 img.alt = 'Generated GIF preview';
@@ -15254,7 +15259,7 @@ async function generateVideo() {
                 preview.appendChild(vid);
             }
         }
-        videoState.lastResult = { src, outputFormat };
+        videoState.lastResult = { src, mime, outputFormat };
         if (result) result.style.display = '';
         videoSetStatus('Done - preview below', 'ok');
         void videoLoadClips();
@@ -15281,7 +15286,14 @@ function downloadVideoResult() {
     if (!last || !last.src) return;
     const a = document.createElement('a');
     a.href = last.src;
-    a.download = `alpaca-video.${last.outputFormat === 'gif' ? 'gif' : 'mp4'}`;
+    let ext = 'bin';
+    if (last.mime) {
+        ext = last.mime === 'image/gif' ? 'gif' : last.mime === 'video/webm' ? 'webm' : 'mp4';
+    } else {
+        const urlExt = last.src.split('.').pop().toLowerCase();
+        if (urlExt === 'gif' || urlExt === 'mp4' || urlExt === 'webm') ext = urlExt;
+    }
+    a.download = `alpaca-video.${ext}`;
     document.body.appendChild(a);
     a.click();
     a.remove();
