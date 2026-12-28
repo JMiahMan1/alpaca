@@ -994,7 +994,21 @@ def test_an_unavailable_harness_hands_the_job_to_another_harness(store, worktree
             raise RuntimeError(why)
         return behaviors[0](entry, prompt, resume, state)
 
-    supervisor = make_supervisor(store, harness, launcher, clock)
+    # A real LeaseManager makes self.router.release(entry) in the except branch
+    # actually free the refused route's slot instead of being a no-op. Capture
+    # release calls so the test verifies the refused route's lease is handed back
+    # (same-owner re-acquire and end-of-job cleanup would otherwise mask it).
+    leases = LeaseManager(store, clock=clock)
+    leases.set_capacity("account:opencode", 1)
+    released: list[Any] = []
+    _real_release = leases.release
+
+    def capture_release(lease: Any, owner_id: str | None = None) -> bool:
+        released.append(lease)
+        return _real_release(lease, owner_id)
+
+    leases.release = capture_release
+    supervisor = make_supervisor(store, harness, launcher, clock, leases=leases)
     job_id = create_job(supervisor, worktree, write_brief(tmp_path))
     behaviors.append(finishing_worker(worktree, job_dir(tmp_path, job_id)))
 
@@ -1010,6 +1024,11 @@ def test_an_unavailable_harness_hands_the_job_to_another_harness(store, worktree
     unavailable = next(e for e in store.events(job_id) if e["type"] == "HARNESS_UNAVAILABLE")
     assert unavailable["payload"]["why"] == why
     assert unavailable["payload"]["native_id"] == first["native_id"]
+    # The refused route's lease was released back to the lease manager.
+    assert released, "self.router.release(entry) was never called for the refused route"
+    assert any(
+        str(getattr(l, "resource_id", l)).startswith("slot:account:opencode:") for l in released
+    ), "the released lease is not the refused opencode route's slot"
     # The job did not end as an error because one harness was unavailable.
     assert result["status"] != "failed"
 
