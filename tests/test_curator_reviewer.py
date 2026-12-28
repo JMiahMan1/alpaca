@@ -130,14 +130,14 @@ def make_store(tmp_path):
 
 
 def add_job(store, state="awaiting_review", base_sha="abc123", worktree="/tmp/wt", privacy="private",
-            brief_path=""):
+            brief_path="", job_id="job_1"):
     stamp = utc_now_iso()
     store.execute(
         "INSERT INTO jobs (id, state, base_sha, worktree, privacy, brief_path, created_at, updated_at)"
         " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        ("job_1", state, base_sha, worktree, privacy, brief_path, stamp, stamp),
+        (job_id, state, base_sha, worktree, privacy, brief_path, stamp, stamp),
     )
-    return "job_1"
+    return job_id
 
 
 def add_commit_event(store, job_id, sha):
@@ -1451,6 +1451,78 @@ def test_reconcile_pushed_jobs_unmerged_commit_on_top_of_main_stays_awaiting_rev
     assert result["reconciled"] == 0
     row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
     assert row["state"] == "awaiting_review"
+
+
+def test_reconcile_pushed_jobs_ignores_earlier_commit_on_main_when_newer_commits_unmerged(tmp_path):
+    """A base-sync or earlier COMMIT event already on origin/main must not hide newer unmerged commits."""
+    wt = init_worktree(tmp_path / "wt")
+    initial_base = git_head(wt)
+    origin = _make_bare_origin(tmp_path)
+    commit_file(wt, "upstream.txt", "from main\n", "upstream merge commit")
+    synced_main_sha = git_head(wt)
+    _push_commit(wt, origin)
+
+    commit_file(wt, "feature.txt", "feature work\n", "feat: add feature")
+    feat_sha = git_head(wt)
+    commit_file(wt, "fixup.txt", "fixup work\n", "fix: address review feedback")
+    fixup_sha = git_head(wt)
+
+    store = make_store(tmp_path)
+    job_id = add_job(store, state="awaiting_review", base_sha=initial_base, worktree=str(wt))
+    add_commit_event(store, job_id, synced_main_sha)
+    add_commit_event(store, job_id, feat_sha)
+    add_commit_event(store, job_id, fixup_sha)
+
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(wt)))
+    result = api.reconcile_pushed_jobs(fetch=True, search_roots=[str(tmp_path)])
+    assert result["reconciled"] == 0
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "awaiting_review"
+
+    # Even if the worktree path is gone, the latest COMMIT event (not the first) must be checked.
+    sibling = tmp_path / "sibling"
+    subprocess.run(["git", "clone", "-q", "-b", "main", origin, str(sibling)], check=True)
+    missing_job_id = add_job(
+        store,
+        job_id="job_2",
+        state="awaiting_review",
+        base_sha=initial_base,
+        worktree=str(tmp_path / "deleted-wt"),
+    )
+    add_commit_event(store, missing_job_id, synced_main_sha)
+    add_commit_event(store, missing_job_id, fixup_sha)
+
+    result2 = api.reconcile_pushed_jobs(fetch=True, search_roots=[str(tmp_path)])
+    assert result2["reconciled"] == 0
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (missing_job_id,))["state"] == "awaiting_review"
+
+
+def test_reconcile_pushed_jobs_partial_cherry_pick_stays_awaiting_review(tmp_path):
+    """Only reconciling the tip commit patch when earlier commits in base_sha..HEAD are unmerged is wrong."""
+    wt = init_worktree(tmp_path / "wt")
+    base = git_head(wt)
+    origin = _make_bare_origin(tmp_path)
+    _push_commit(wt, origin)
+
+    commit_file(wt, "feature.txt", "big unmerged feature\n", "feat: main feature")
+    commit_file(wt, "tip.txt", "small tip fix\n", "fix: small tip")
+    tip_sha = git_head(wt)
+
+    # Cherry-pick only the tip commit onto origin/main, leaving feature.txt unmerged.
+    sibling = tmp_path / "sibling"
+    subprocess.run(["git", "clone", "-q", "-b", "main", origin, str(sibling)], check=True)
+    subprocess.run(["git", "config", "user.name", "Maintainer"], cwd=str(sibling), check=True)
+    subprocess.run(["git", "config", "user.email", "m@example.invalid"], cwd=str(sibling), check=True)
+    commit_file(str(sibling), "tip.txt", "small tip fix\n", "fix: small tip")
+    subprocess.run(["git", "push", "-q", "origin", "HEAD:refs/heads/main"], cwd=str(sibling), check=True)
+
+    store = make_store(tmp_path)
+    job_id = add_job(store, state="awaiting_review", base_sha=base, worktree=str(wt))
+    add_commit_event(store, job_id, tip_sha)
+
+    api = CuratorAPI(store, harness=FakeHarness(worktree=str(wt)))
+    result = api.reconcile_pushed_jobs(fetch=True, search_roots=[str(tmp_path)])
+    assert result["reconciled"] == 0
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "awaiting_review"
 
 
 def test_no_model_that_worked_on_the_job_reviews_it(tmp_path, monkeypatch):
