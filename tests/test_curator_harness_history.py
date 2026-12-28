@@ -148,14 +148,21 @@ def test_sign_in_is_yes_only_with_a_config_marker(tmp_path, monkeypatch):
     # file is absent and "yes" only when the marker file is present.
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))
+    # No markers in this empty HOME: not signed in.
     assert HARNESS_REGISTRY["claude_code"].is_signed_in() == "no"
     assert HARNESS_REGISTRY["codex"].is_signed_in() == "no"
+    # Markers present: signed in.
     (home / ".claude").mkdir(parents=True)
     (home / ".claude" / ".credentials.json").write_text("{}", encoding="utf-8")
     (home / ".codex").mkdir(parents=True)
     (home / ".codex" / "auth.json").write_text("{}", encoding="utf-8")
     assert HARNESS_REGISTRY["claude_code"].is_signed_in() == "yes"
     assert HARNESS_REGISTRY["codex"].is_signed_in() == "yes"
+    # Markers removed: signed out again (proves marker is required, not stale state).
+    (home / ".claude" / ".credentials.json").unlink()
+    (home / ".codex" / "auth.json").unlink()
+    assert HARNESS_REGISTRY["claude_code"].is_signed_in() == "no"
+    assert HARNESS_REGISTRY["codex"].is_signed_in() == "no"
 
 
 def test_registry_reports_truthful_state_with_an_allowed_flag(api, monkeypatch):

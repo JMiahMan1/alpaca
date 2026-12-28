@@ -107,14 +107,6 @@ def _claude_env() -> dict[str, str]:
     return env
 
 
-def _project_folder(cwd: str) -> str:
-    """Folder under projects/ holding one session's JSONL.
-
-    Claude Code stores sessions as ``<projects>/<folder with / as ->/<id>.jsonl``.
-    """
-    return (cwd or "").replace("/", "-")
-
-
 def _sessions_dir() -> Path:
     raw = (os.environ.get("CLAUDE_SESSIONS_DIR") or "").strip()
     if raw:

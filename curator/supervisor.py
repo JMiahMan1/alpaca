@@ -3350,6 +3350,9 @@ class Supervisor:
                 # another harness instead of ending it with an uncaught
                 # exception.
                 message = str(exc) or "unavailable"
+                # Release before emitting HARNESS_UNAVAILABLE so the route lease is
+                # freed before we report the refusal; the per-route finally below
+                # also calls release but entry.lease is already None, so it is harmless.
                 self.router.release(entry)
                 self.emit(
                     job["id"],
