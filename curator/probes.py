@@ -92,6 +92,7 @@ QUOTA_PATTERNS = re.compile(
 )
 CAPACITY_PATTERNS = re.compile(
     r"capacity limited|capacity is limited|retry shortly|overloaded|high demand|"
+    r"interrupted for a voice request|no llama-server|"
     r"stream ended without finish_reason|503|502",
     re.IGNORECASE,
 )
