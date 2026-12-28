@@ -1509,6 +1509,8 @@
                          #view-curator .curator-now-summary { display:flex; flex-wrap:wrap; gap:0.45rem 0.55rem; align-items:center; margin:0 0 0.85rem 0; padding:0.6rem 0.85rem; border-radius:10px; background:rgba(30,41,59,0.35); border:1px solid rgba(148,163,184,0.1); }
                          #view-curator .curator-now-title { color:#f8fafc; font-size:0.9rem; font-weight:600; margin-bottom:0.35rem; word-break:break-word; line-height:1.4; }
                          #view-curator .curator-now-meta { display:flex; flex-wrap:wrap; gap:0.3rem 0.65rem; align-items:center; font-size:0.76rem; color:#94a3b8; }
+                         #view-curator .curator-job-times { display:flex; flex-wrap:wrap; gap:0.15rem 1rem; width:100%; margin:0.3rem 0; font-size:0.86rem; color:#cbd5e1; }
+                         #view-curator .curator-job-times strong { color:#f1f5f9; font-weight:600; }
                          #view-curator .curator-now-commit { margin-top:0.35rem; word-break:break-word; }
                          #view-curator .curator-now-actions { display:flex; align-items:center; gap:0.5rem; }
                          #view-curator .curator-job { display:flex; flex-wrap:wrap; gap:0.45rem 0.85rem; align-items:center; width:100%; text-align:left; background:none; border:none; border-bottom:1px solid rgba(148,163,184,0.09); padding:0.7rem 0.65rem; border-radius:8px; cursor:pointer; color:inherit; transition:background 0.15s ease; }
@@ -3735,41 +3737,6 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
                     <div id="test-result-orcarouter" style="font-size:0.72rem; display:none;"></div>
                 </div>
 
-                <!-- ClinePass Section -->
-                <div style="background:#090d16; border:1px solid var(--border-color); border-radius:8px; padding:1rem; display:flex; flex-direction:column; gap:0.6rem;">
-                    <div class="kv-row">
-                        <strong style="color:white; font-size:0.88rem; display:flex; align-items:center; gap:0.4rem;">
-                            <span>🧭</span> ClinePass
-                        </strong>
-                        <span id="badge-status-cline" class="badge badge-secondary" style="font-size:0.68rem;">Not Configured</span>
-                    </div>
-                    <p style="font-size:0.75rem; color:var(--text-muted); margin:0;">
-                        Cline's OpenAI-compatible subscription API (<code style="font-size:0.72rem;">cline-pass/...</code> models) as a chat provider, separate from the Cline agent harness below.
-                    </p>
-                    <div class="provider-input-row">
-                        <input type="password" id="input-cline-key" placeholder="Cline API Key" style="flex:1 1 180px; min-width:0; background:#0f172a; color:white; border:1px solid var(--border-color); padding:0.45rem 0.65rem; border-radius:6px; font-size:0.8rem; font-family:monospace;">
-                        <button id="btn-test-cline" class="btn btn-secondary btn-sm btn-slate">Test</button>
-                    </div>
-                    <div id="test-result-cline" style="font-size:0.72rem; display:none;"></div>
-                </div>
-
-                <!-- Cline Harness Section -->
-                <div style="background:#090d16; border:1px solid var(--border-color); border-radius:8px; padding:1rem; display:flex; flex-direction:column; gap:0.6rem;">
-                    <div style="display:flex; justify-content:space-between; align-items:center;">
-                        <strong style="color:white; font-size:0.88rem; display:flex; align-items:center; gap:0.4rem;">
-                            <span>🤖</span> Cline Agent Harness
-                        </strong>
-                        <span id="badge-status-cline-harness" class="badge badge-secondary" style="font-size:0.68rem;">Not Installed</span>
-                    </div>
-                    <p style="font-size:0.75rem; color:var(--text-muted); margin:0;">
-                        Runs benchmarks through the Cline CLI agent loop (<code style="font-size:0.72rem;">cline:...</code>) instead of a raw chat API. Uses local <code style="font-size:0.72rem;">cline</code>, <code style="font-size:0.72rem;">CLINE_BIN</code>, or an ephemeral <code style="font-size:0.72rem;">CLINE_DOCKER_IMAGE</code> container.
-                    </p>
-                    <div style="display:flex; gap:0.5rem; align-items:center;">
-                        <button id="btn-test-cline-harness" class="btn btn-secondary btn-sm btn-slate">Test Harness</button>
-                    </div>
-                    <div id="test-result-cline-harness" style="font-size:0.72rem; display:none;"></div>
-                </div>
-
                 <!-- Agent Harnesses Section -->
                 <div style="background:#090d16; border:1px solid var(--border-color); border-radius:8px; padding:1rem; display:flex; flex-direction:column; gap:0.6rem;">
                     <div style="display:flex; justify-content:space-between; align-items:center;">
@@ -3806,7 +3773,7 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
             </div>
             <div class="modal-body" style="display:flex; flex-direction:column; gap:0.75rem;">
                 <p class="online-modal-intro" style="font-size:0.8rem; color:var(--text-muted); margin:0;">
-                    Discover live chat models from OpenRouter, ClinePass, Hugging Face Router, Cloudflare, Gemini, Groq, and OpenCode. Check models to add them to your benchmark target list.
+                    Discover live chat models from OpenRouter, Hugging Face Router, Cloudflare, Gemini, Groq, and OpenCode. Check models to add them to your benchmark target list.
                 </p>
 
                 <!-- Search & Filters Toolbar -->
@@ -3823,8 +3790,6 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
                             <option value="groq">⚡ Groq</option>
                             <option value="orcarouter">🐋 OrcaRouter</option>
                             <option value="gemini">✨ Gemini</option>
-                            <option value="cline_pass">🧭 ClinePass</option>
-                            <option value="cline">🤖 Cline Harness</option>
                             <option value="claude">🅰️ Claude Code</option>
                             <option value="codex">🧑‍💻 Codex</option>
                             <option value="deepseek">🐋 DeepSeek</option>
@@ -4008,7 +3973,7 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
     {% endif %}
     <script src="{{ url_for('static', filename='js/curator-lessons.js', v='20261223c') }}"></script>
     <script src="{{ url_for('static', filename='js/curator-work.js', v='20261224a') }}"></script>
-    <script src="{{ url_for('static', filename='js/curator.js', v='20261224b') }}"></script>
+    <script src="{{ url_for('static', filename='js/curator.js', v='20261226t') }}"></script>
     <script>
     // Responsive layout controller:
     // - Mobile & tablet (<=1024px): off-canvas slide-over controls drawer with quick shortcuts, backdrop, scroll lock & auto-close
@@ -4106,13 +4071,24 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
             syncBodyLock();
         }
 
+        // Curator's page has no use for the model controls: there they stay closed until
+        // the person opens them, which counts for this visit and for no other view.
+        let onCurator = false;
+        let curatorHidden = true;
+
         function setDesktopHidden(hidden) {
             if (grid) grid.classList.toggle('sidebar-hidden', hidden);
             if (desktopBtn) {
                 desktopBtn.setAttribute('aria-expanded', hidden ? 'false' : 'true');
                 desktopBtn.textContent = hidden ? '☰ Show Controls' : '☰ Hide Controls';
             }
-            try { localStorage.setItem('alpaca-desktop-sidebar-hidden', hidden ? '1' : '0'); } catch(e) {}
+        }
+
+        function switchDesktopHidden() {
+            const hidden = !(grid && grid.classList.contains('sidebar-hidden'));
+            setDesktopHidden(hidden);
+            if (onCurator) curatorHidden = hidden;
+            else try { localStorage.setItem('alpaca-desktop-sidebar-hidden', hidden ? '1' : '0'); } catch(e) {}
         }
 
         function renderMobileSubnav(tabName) {
@@ -4195,7 +4171,7 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
                 }
                 setSheetOpen(false);
                 syncBodyLock();
-                setDesktopHidden(savedDesk === '1');
+                setDesktopHidden(onCurator ? curatorHidden : savedDesk === '1');
             }
         }
 
@@ -4212,7 +4188,13 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
         if (mobileBtn) mobileBtn.addEventListener('click', () => setMobileDrawerOpen(!sidebar.classList.contains('drawer-open')));
         if (closeDrawerBtn) closeDrawerBtn.addEventListener('click', () => setMobileDrawerOpen(false));
         if (backdrop) backdrop.addEventListener('click', () => setMobileDrawerOpen(false));
-        if (desktopBtn) desktopBtn.addEventListener('click', () => setDesktopHidden(!(grid && grid.classList.contains('sidebar-hidden'))));
+        if (desktopBtn) desktopBtn.addEventListener('click', switchDesktopHidden);
+        document.addEventListener('tabChanged', (event) => {
+            const now = event.detail === 'curator';
+            if (now === onCurator) return;
+            onCurator = now;
+            if (!mq.matches) syncLayout();
+        });
         // The view title and the All Views dock button both open the quick switcher
         // (the old sheet stays as the fallback when nav.js is not loaded).
         function openViewPicker() {

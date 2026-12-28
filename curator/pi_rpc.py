@@ -122,6 +122,57 @@ class FutureResult:
         return self._value
 
 
+def _format_log_row(row: dict[str, Any], raw_line: str) -> str:
+    """Compact high-volume Pi RPC JSON rows before writing to the attempt log.
+
+    Pi's ``message_update`` streaming event repeats the entire accumulated
+    assistant message JSON on every token delta, and ``get_state`` /
+    ``get_messages`` responses dump the full model catalog or session history,
+    ballooning attempt logs to tens or hundreds of megabytes. Strip those
+    redundant snapshots while keeping the event type, deltas, and errors intact.
+    """
+    kind = str(row.get("type") or "")
+    if kind == "message_update":
+        ame = row.get("assistantMessageEvent")
+        compact_ame: dict[str, Any] = {}
+        if isinstance(ame, dict):
+            for key in ("type", "contentIndex", "reason", "error"):
+                if key in ame and ame[key] is not None:
+                    compact_ame[key] = ame[key]
+            if "delta" in ame and ame["delta"] is not None:
+                compact_ame["delta"] = str(ame["delta"])[:500]
+        return json.dumps({"type": "message_update", "assistantMessageEvent": compact_ame}, ensure_ascii=True)
+    if kind == "response" and str(row.get("command") or "") in ("get_state", "get_messages"):
+        summary: dict[str, Any] = {
+            "type": "response",
+            "id": row.get("id"),
+            "command": row.get("command"),
+            "success": row.get("success"),
+        }
+        if row.get("error") is not None:
+            summary["error"] = str(row["error"])[:500]
+        return json.dumps(summary, ensure_ascii=True)
+    return raw_line
+
+
+def _is_error_retry_event(row: dict[str, Any]) -> bool:
+    """True for PI RPC events that only report provider timeout/retry errors."""
+    kind = str(row.get("type") or "")
+    if kind == "auto_retry_start":
+        return True
+    if kind == "auto_retry_end" and row.get("success") is False:
+        return True
+    if kind in {"message_start", "message_end"}:
+        msg = row.get("message")
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            stop = str(msg.get("stopReason") or "")
+            content = msg.get("content")
+            empty = not content or (isinstance(content, list) and len(content) == 0)
+            if stop in {"error", "aborted"} and empty:
+                return True
+    return False
+
+
 @dataclass
 class PiRpcSession:
     """One live ``pi --mode rpc`` process."""
@@ -178,9 +229,11 @@ class PiRpcSession:
 
     def _emit_event(self, event: dict[str, Any]) -> None:
         listeners: list[Callable[[dict[str, Any]], None]]
+        is_err = _is_error_retry_event(event)
         with self._lock:
             self._last_event = event
-            self._last_activity = time.time()
+            if not is_err:
+                self._last_activity = time.time()
             listeners = list(self._event_listeners)
         for listener in listeners:
             with contextlib.suppress(Exception):
@@ -228,11 +281,12 @@ class PiRpcSession:
                 return
             for raw_line in stream:
                 line = raw_line.rstrip("\n")
-                self._log_line(line)
                 row = _decode_line(line)
                 if row is None:
-                    # Malformed line: ignore but do not kill the transport.
+                    # Malformed or non-JSON line: log raw line, do not kill transport.
+                    self._log_line(line)
                     continue
+                self._log_line(_format_log_row(row, line))
                 self._handle_row(row)
         finally:
             self._on_exit()
@@ -276,7 +330,8 @@ class PiRpcSession:
                 self.session_id = str(session_id)
             if session_file and not self.session_file:
                 self.session_file = str(session_file)
-            self._last_activity = time.time()
+            if not _is_error_retry_event(row):
+                self._last_activity = time.time()
 
     def _on_exit(self) -> None:
         err = PiRpcProcessExited(self._exit_message())

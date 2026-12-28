@@ -280,13 +280,6 @@ def _opencode_cli_available() -> bool:
     return shutil.which("opencode") is not None
 
 
-def _cline_cli_available() -> bool:
-    """True when the local `cline` binary is on PATH (required for cline: harness models)."""
-    import shutil
-
-    return shutil.which(os.getenv("CLINE_BIN") or "cline") is not None
-
-
 def _parse_claude_harness_output(stdout: str, stderr: str) -> dict[str, Any]:
     """Parse `claude --output-format json` (one result object) into result fields."""
     text = (stdout or "").strip()
@@ -778,8 +771,6 @@ class OnlineModelProvider:
         self.groq_api_key = os.getenv("GROQ_API_KEY")
         self.orcarouter_api_key = os.getenv("ORCAROUTER_API_KEY")
         self.gemini_api_key = os.getenv("GEMINI_API_KEY")
-        self.cline_api_key = os.getenv("CLINE_API_KEY")
-        self.cline_bin = os.getenv("CLINE_BIN")
 
     @staticmethod
     def generate_alpaca_token() -> str:
@@ -859,8 +850,6 @@ class OnlineModelProvider:
             "groq": bool(self.groq_api_key),
             "orcarouter": bool(self.orcarouter_api_key),
             "gemini": bool(self.gemini_api_key),
-            "cline_pass": bool(self.cline_api_key),
-            "cline": _cline_cli_available(),
             **{name: _harness_configured(name) for name in AGENT_HARNESS_SPECS},
         }
 
@@ -924,18 +913,6 @@ class OnlineModelProvider:
                 "configured": bool(self.gemini_api_key),
                 "masked_key": mask(self.gemini_api_key),
                 "has_key": bool(self.gemini_api_key),
-            },
-            "cline_pass": {
-                "configured": bool(self.cline_api_key),
-                "masked_key": mask(self.cline_api_key),
-                "has_key": bool(self.cline_api_key),
-            },
-            "cline": {
-                "configured": _cline_cli_available(),
-                "masked_key": "",
-                "has_key": False,
-                "auth_required": False,
-                "note": "Uses the local cline CLI as an agent harness (separate from the ClinePass API service).",
             },
             **{
                 name: {
@@ -1135,54 +1112,6 @@ class OnlineModelProvider:
                         "error": self._format_http_error("Gemini", resp.status_code, resp.text[:200]),
                     }
 
-            elif provider == "cline_pass":
-                api_key = custom.get("cline_api_key") or self.cline_api_key
-                if not api_key:
-                    return {"success": False, "error": "Cline API Key not provided."}
-
-                headers = {"Authorization": f"Bearer {api_key}"}
-                async with httpx.AsyncClient(timeout=15.0) as client:
-                    resp = await client.get("https://api.cline.bot/api/v1/models", headers=headers)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        api_models = data.get("data", []) or data.get("models", [])
-                        cp_models = [
-                            m
-                            for m in api_models
-                            if isinstance(m, dict) and str(m.get("id") or m.get("name") or "").startswith("cline-pass/")
-                        ]
-                        if not cp_models:
-                            cp_models = await self._fetch_cline_pass_subscription_models()
-                        count = len(cp_models)
-                        return {"success": True, "message": f"Connected to ClinePass! {count} models available."}
-                    return {
-                        "success": False,
-                        "error": self._format_http_error("ClinePass", resp.status_code, resp.text[:200]),
-                    }
-
-            elif provider == "cline":
-                if not _cline_cli_available():
-                    return {"success": False, "error": "cline CLI not found on PATH. Install it or set CLINE_BIN."}
-                import subprocess
-
-                try:
-                    cline_bin = os.getenv("CLINE_BIN") or "cline"
-                    proc = subprocess.run(
-                        [cline_bin, "--version"], capture_output=True, text=True, timeout=10, check=False
-                    )
-                    if proc.returncode == 0:
-                        version = (proc.stdout or proc.stderr or "").strip().splitlines()
-                        return {
-                            "success": True,
-                            "message": f"Connected to cline CLI{' ' + version[0] if version else ''}!",
-                        }
-                    return {
-                        "success": False,
-                        "error": (proc.stderr or proc.stdout or "cline CLI failed.").strip()[:300],
-                    }
-                except Exception as e:
-                    return {"success": False, "error": f"cline CLI error: {e}"}
-
             elif provider in AGENT_HARNESS_SPECS:
                 return await self._test_harness_connection(provider)
 
@@ -1289,61 +1218,6 @@ class OnlineModelProvider:
                 return False
         return not cls._NON_CHAT_MODEL_RE.search(mid)
 
-    async def _fetch_cline_pass_subscription_models(self) -> list[dict[str, Any]]:
-        """Fetch live ClinePass subscription models (cline-pass/*) from models.dev,
-        falling back to the local opencode CLI catalog if models.dev is unreachable.
-        """
-        sub_models: list[dict[str, Any]] = []
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.get("https://models.dev/api.json")
-                if resp.status_code == 200:
-                    payload = resp.json()
-                    cp_block = payload.get("cline-pass") if isinstance(payload, dict) else None
-                    cp_models = cp_block.get("models") if isinstance(cp_block, dict) else None
-                    if isinstance(cp_models, dict):
-                        for m_id, info in cp_models.items():
-                            if not isinstance(info, dict):
-                                continue
-                            if not self._is_usable_chat_model(
-                                m_id,
-                                modalities=info.get("modalities"),
-                                status=info.get("status"),
-                            ):
-                                continue
-                            slug = m_id if m_id.startswith("cline-pass/") else f"cline-pass/{m_id}"
-                            raw_limit = info.get("limit")
-                            limit: dict[str, Any] = raw_limit if isinstance(raw_limit, dict) else {}
-                            sub_models.append(
-                                {
-                                    "id": slug,
-                                    "name": info.get("name") or slug,
-                                    "label": info.get("name") or slug,
-                                    "context_length": int(limit.get("context") or 131072),
-                                    "reasoning": bool(info.get("reasoning")),
-                                }
-                            )
-        except Exception as e:
-            logger.debug(f"Could not fetch ClinePass catalog from models.dev: {e}")
-
-        if not sub_models and _opencode_cli_available():
-            try:
-                import subprocess
-
-                proc = subprocess.run(["opencode", "models"], capture_output=True, text=True, timeout=15)
-                if proc.returncode == 0:
-                    for raw_line in proc.stdout.splitlines():
-                        line = raw_line.strip()
-                        if not line.startswith("cline-pass/"):
-                            continue
-                        slug = line[len("cline-pass/") :] if line.startswith("cline-pass/cline-pass/") else line
-                        if self._is_usable_chat_model(slug):
-                            sub_models.append({"id": slug, "name": slug, "label": slug, "context_length": 131072})
-            except Exception as e:
-                logger.debug(f"Could not read ClinePass models from opencode CLI: {e}")
-
-        return sub_models
-
     async def fetch_live_models(
         self, provider: str = "all", query: str = "", free_only: bool = False
     ) -> list[dict[str, Any]]:
@@ -1359,8 +1233,6 @@ class OnlineModelProvider:
                 "groq",
                 "orcarouter",
                 "gemini",
-                "cline_pass",
-                "cline",
                 *AGENT_HARNESS_SPECS,
             ]
             if provider == "all"
@@ -1568,8 +1440,8 @@ class OnlineModelProvider:
                         m_id = line.strip()
                         if not m_id or m_id.startswith("#"):
                             continue
-                        # Skip gateways requiring separate gateway IDs and double-prefixed ClinePass slugs
-                        if m_id.startswith("cloudflare-ai-gateway/") or m_id.startswith("cline-pass/cline-pass/"):
+                        # Skip gateways requiring separate gateway IDs
+                        if m_id.startswith("cloudflare-ai-gateway/"):
                             continue
                         if not self._is_usable_chat_model(m_id):
                             continue
@@ -1792,146 +1664,6 @@ class OnlineModelProvider:
             except Exception as e:
                 logger.warning(f"Error discovering Gemini models: {e}")
 
-        if "cline_pass" in providers_to_query:
-            if not self.cline_api_key:
-                if provider == "cline_pass":
-                    raise ValueError("Cline API Key not configured. Set CLINE_API_KEY in Settings.")
-            else:
-                try:
-                    headers = {"Authorization": f"Bearer {self.cline_api_key}"}
-                    api_sub_models: list[dict[str, Any]] = []
-                    async with httpx.AsyncClient(timeout=10.0) as client:
-                        resp = await client.get("https://api.cline.bot/api/v1/models", headers=headers)
-                        if resp.status_code == 200:
-                            data = resp.json()
-                            api_models = data.get("data") or data.get("models") or []
-                            if isinstance(api_models, list) and api_models and isinstance(api_models[0], str):
-                                api_models = [{"id": m} for m in api_models]
-                            if isinstance(api_models, list):
-                                api_sub_models = [
-                                    m
-                                    for m in api_models
-                                    if isinstance(m, dict)
-                                    and str(m.get("id") or m.get("name") or "").startswith("cline-pass/")
-                                ]
-
-                    # ClinePass only exposes cline-pass/* subscription models; Cline pay-as-you-go
-                    # API models live under a separate billing pool and return HTTP 402 without credits.
-                    sub_models = api_sub_models or await self._fetch_cline_pass_subscription_models()
-
-                    seen_cp: set[str] = set()
-                    cline_pass_only: list[dict[str, Any]] = []
-                    for m in sub_models:
-                        m_id = str(m.get("id") or m.get("name") or "").strip()
-                        if not m_id or not m_id.startswith("cline-pass/") or m_id in seen_cp:
-                            continue
-                        if not self._is_usable_chat_model(m_id):
-                            continue
-                        seen_cp.add(m_id)
-                        cline_pass_only.append(m)
-
-                    self._cached_live_models["cline_pass"] = cline_pass_only
-                    for m in cline_pass_only:
-                        m_id = str(m.get("id") or m.get("name") or "").strip()
-                        label = m.get("label") or m.get("name") or m_id
-                        if query_lower and query_lower not in m_id.lower() and query_lower not in str(label).lower():
-                            continue
-                        results.append(
-                            {
-                                "id": f"cline_pass:{m_id}",
-                                "name": m_id,
-                                "label": label,
-                                "provider": "cline_pass",
-                                "free": True,
-                                "free_tier": "ClinePass Subscription",
-                                "pricing_label": "Included in ClinePass",
-                                "context_length": m.get("context_window") or m.get("context_length") or 131072,
-                                "reasoning": bool(
-                                    m.get("reasoning")
-                                    or m.get("supports_reasoning")
-                                    or "reasoning" in (m.get("capabilities") or [])
-                                ),
-                                "description": f"ClinePass subscription model {m_id}.",
-                            }
-                        )
-                except Exception as e:
-                    logger.warning(f"Error discovering ClinePass models: {e}")
-
-        if "cline" in providers_to_query:
-            if not _cline_cli_available():
-                if provider == "cline":
-                    raise ValueError("cline CLI not found on PATH. Install it or set CLINE_BIN.")
-            else:
-                raw_models = self._cached_live_models.get("cline_pass")
-                if raw_models is None and self.cline_api_key:
-                    try:
-                        headers = {"Authorization": f"Bearer {self.cline_api_key}"}
-                        api_sub_models = []
-                        async with httpx.AsyncClient(timeout=10.0) as client:
-                            resp = await client.get("https://api.cline.bot/api/v1/models", headers=headers)
-                            if resp.status_code == 200:
-                                data = resp.json()
-                                api_models = data.get("data") or data.get("models") or []
-                                if isinstance(api_models, list) and api_models and isinstance(api_models[0], str):
-                                    api_models = [{"id": m} for m in api_models]
-                                if isinstance(api_models, list):
-                                    api_sub_models = [
-                                        m
-                                        for m in api_models
-                                        if isinstance(m, dict)
-                                        and str(m.get("id") or m.get("name") or "").startswith("cline-pass/")
-                                    ]
-                        raw_models = api_sub_models or await self._fetch_cline_pass_subscription_models()
-                        self._cached_live_models["cline_pass"] = raw_models
-                    except Exception as e:
-                        logger.warning(f"Error discovering Cline harness models: {e}")
-
-                if not query_lower or query_lower in "cline:default":
-                    results.append(
-                        {
-                            "id": "cline:default",
-                            "name": "default",
-                            "label": "Cline harness (configured default)",
-                            "provider": "cline",
-                            "free": False,
-                            "free_tier": "Local CLI",
-                            "pricing_label": "Uses the CLI's configured provider",
-                            "context_length": 0,
-                            "reasoning": False,
-                            "description": "Runs the prompt through the local cline CLI agent harness.",
-                        }
-                    )
-
-                for m in raw_models or []:
-                    if not isinstance(m, dict):
-                        continue
-                    m_id = m.get("id") or m.get("name") or ""
-                    if not m_id:
-                        continue
-                    label = m.get("label") or m.get("name") or m_id
-                    slug = m_id if m_id.startswith("cline-pass/") else f"cline-pass/{m_id}"
-                    display = f"Cline harness - {label}"
-                    if query_lower and query_lower not in slug.lower() and query_lower not in display.lower():
-                        continue
-                    results.append(
-                        {
-                            "id": f"cline:{slug}",
-                            "name": slug,
-                            "label": display,
-                            "provider": "cline",
-                            "free": False,
-                            "free_tier": "Local CLI",
-                            "pricing_label": "Cline harness via local CLI",
-                            "context_length": m.get("context_window") or m.get("context_length") or 131072,
-                            "reasoning": bool(
-                                m.get("reasoning")
-                                or m.get("supports_reasoning")
-                                or "reasoning" in (m.get("capabilities") or [])
-                            ),
-                            "description": f"Runs {slug} through the cline CLI agent harness.",
-                        }
-                    )
-
         for harness_name in [name for name in providers_to_query if name in AGENT_HARNESS_SPECS]:
             spec = AGENT_HARNESS_SPECS[harness_name]
             if not _harness_configured(harness_name):
@@ -2032,9 +1764,6 @@ class OnlineModelProvider:
             "groq:",
             "orcarouter:",
             "gemini:",
-            "cline_pass:",
-            "cline:",
-            "cline-pass:",
             *(f"{name}:" for name in AGENT_HARNESS_SPECS),
             *(f"{alias}:" for alias in _HARNESS_ALIASES),
         )
@@ -2053,10 +1782,6 @@ class OnlineModelProvider:
             "groq",
             "orcarouter",
             "gemini",
-            "cline_pass",
-            "cline",
-            "cline-pass",
-            "clinepass",
             *AGENT_HARNESS_SPECS,
             *_HARNESS_ALIASES,
         }
@@ -2066,8 +1791,6 @@ class OnlineModelProvider:
             if provider_clean in valid_providers:
                 if provider_clean == "hf":
                     provider_clean = "huggingface"
-                if provider_clean in ("cline-pass", "clinepass"):
-                    provider_clean = "cline_pass"
                 if provider_clean in _HARNESS_ALIASES:
                     provider_clean = _HARNESS_ALIASES[provider_clean]
                 return provider_clean, raw_model
@@ -2137,9 +1860,6 @@ class OnlineModelProvider:
                     f"{resp.text[:200]!r}. Verify the provider base URL and credentials."
                 ),
             }
-        # Some gateways (e.g. ClinePass) nest the completion one level deep as
-        # {"data": {"choices": [...]}} instead of the flat OpenAI shape. Unwrap it
-        # so the rest of the pipeline parses the completion normally.
         if isinstance(data, dict) and "choices" not in data:
             inner = data.get("data")
             if isinstance(inner, dict) and "choices" in inner:
@@ -2299,21 +2019,6 @@ class OnlineModelProvider:
                 if isinstance(m, dict) and m.get("id") == model_name:
                     return "reasoning" in (m.get("supported_features") or [])
             return None
-        if provider in ("cline_pass", "cline"):
-            data = self._cached_live_models.get("cline_pass")
-            if data is None:
-                return None
-            for m in data:
-                if not isinstance(m, dict):
-                    continue
-                m_id = m.get("id") or m.get("name") or ""
-                if m_id == model_name or m_id == f"cline-pass/{model_name}" or f"cline-pass/{m_id}" == model_name:
-                    return bool(
-                        m.get("reasoning")
-                        or m.get("supports_reasoning")
-                        or "reasoning" in (m.get("capabilities") or [])
-                    )
-            return None
         return None
 
     async def _resolve_thinking_model(self, model_identifier: str) -> bool:
@@ -2342,7 +2047,7 @@ class OnlineModelProvider:
 
         # 3. Live fetch if the provider cache is cold, then retry.
         provider, _ = self.parse_model_identifier(model_identifier)
-        if provider in ("openrouter", "gemini", "groq", "cline_pass"):
+        if provider in ("openrouter", "gemini", "groq"):
             try:
                 await self.fetch_live_models(provider=provider)
                 cached = self._get_provider_model_metadata(model_identifier)
@@ -2431,7 +2136,7 @@ class OnlineModelProvider:
             headroom = max(estimate_headroom, budget_floor, requested_max_tokens // 2)
             effective_max_tokens = min(requested_max_tokens + headroom, 65536)
         timeout = 180.0 if thinking else 120.0
-        if provider in AGENT_HARNESS_SPECS or provider in {"cline", "opencode"}:
+        if provider in AGENT_HARNESS_SPECS or provider == "opencode":
             timeout = max(timeout, 600.0)
 
         working_prompt = prompt
@@ -3182,79 +2887,6 @@ class OnlineModelProvider:
                         "error": self._format_http_error("OrcaRouter", resp.status_code, err_msg),
                     }
 
-            elif provider == "cline_pass":
-                api_key = custom.get("cline_api_key") or self.cline_api_key
-                if not api_key:
-                    return {
-                        "success": False,
-                        "latency": 0.0,
-                        "response": None,
-                        "tokens_generated": 0,
-                        "error": "Cline API Key not configured. Set CLINE_API_KEY in Settings.",
-                    }
-
-                headers = {
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                }
-                payload = {
-                    "model": model_name,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": max_tokens,
-                    "temperature": temperature,
-                    "stream": False,
-                }
-                async with httpx.AsyncClient(timeout=request_timeout) as client:
-                    resp = await client.post(
-                        "https://api.cline.bot/api/v1/chat/completions",
-                        headers=headers,
-                        json=payload,
-                    )
-                    latency = time.time() - start_t
-                    if resp.status_code == 200:
-                        data, decode_err = self._decode_json_response(resp, "Cline API")
-                        if data is None or decode_err:
-                            return decode_err or {
-                                "success": False,
-                                "latency": latency,
-                                "response": None,
-                                "tokens_generated": 0,
-                                "error": "Cline API returned an empty response body.",
-                            }
-                        tokens = data.get("usage", {}).get("completion_tokens", 0)
-                        content, thinking, finish, cerr = self._extract_online_content(data, "Cline API")
-                        if cerr:
-                            return {
-                                "success": False,
-                                "latency": latency,
-                                "response": None,
-                                "thinking": thinking,
-                                "tokens_generated": 0,
-                                "finish_reason": finish,
-                                "error": cerr,
-                            }
-                        return {
-                            "success": True,
-                            "latency": latency,
-                            "response": content,
-                            "thinking": thinking,
-                            "finish_reason": finish,
-                            "tokens_generated": tokens,
-                            "error": None,
-                        }
-                    try:
-                        err_data = resp.json()
-                        err_msg = err_data.get("error", {}).get("message") or err_data.get("message") or resp.text[:300]
-                    except Exception:
-                        err_msg = resp.text[:300]
-                    return {
-                        "success": False,
-                        "latency": latency,
-                        "response": None,
-                        "tokens_generated": 0,
-                        "error": self._format_http_error("Cline API", resp.status_code, err_msg),
-                    }
-
             elif provider == "gemini":
                 api_key = custom.get("gemini_api_key") or self.gemini_api_key
                 if not api_key:
@@ -3342,16 +2974,6 @@ class OnlineModelProvider:
                             with suppress(ValueError):
                                 fail["retry_after"] = float(m.group(1))
                     return fail
-
-            elif provider == "cline":
-                return await self._query_cline_cli(
-                    model_name,
-                    prompt,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    request_timeout=request_timeout,
-                    start_t=start_t,
-                )
 
             elif provider == "opencode":
                 return await self._query_opencode_cli(
@@ -3580,184 +3202,6 @@ class OnlineModelProvider:
             "tokens_generated": tokens_out,
             "error": None,
         }
-
-    async def _query_cline_cli(
-        self,
-        model_name: str,
-        prompt: str,
-        max_tokens: int = 4000,
-        temperature: float = 0.2,
-        request_timeout: float = 600.0,
-        start_t: float | None = None,
-    ) -> dict[str, Any]:
-        """Run a Cline CLI harness query, natively or in a disposable Docker container.
-
-        The container path is enabled with ``CLINE_DOCKER_IMAGE``. It uses
-        ``docker run --rm`` so the harness container disappears after the run,
-        while Alpaca persists the returned transcript/result in the normal
-        per-model result files. ``CLINE_DATA_DIR`` (host path) is mounted to
-        /data inside the container so setup/state can be reused between runs.
-        """
-        import asyncio
-        import shutil
-
-        docker_image = os.getenv("CLINE_DOCKER_IMAGE", "").strip()
-        data_dir = os.getenv("CLINE_DATA_DIR", "").strip()
-        container_bin = os.getenv("CLINE_CONTAINER_BIN", "cline")
-        native_bin = self.cline_bin or os.getenv("CLINE_BIN") or "cline"
-
-        if docker_image:
-            cmd_prefix = ["docker", "run", "--rm", "--network", "host", "-i"]
-            if data_dir:
-                cmd_prefix += ["-v", f"{data_dir}:/data"]
-            if self.cline_api_key:
-                cmd_prefix += ["-e", f"CLINE_API_KEY={self.cline_api_key}"]
-            cmd_prefix += [docker_image, container_bin]
-        else:
-            if not shutil.which(native_bin):
-                return {
-                    "success": False,
-                    "latency": (time.time() - start_t) if start_t else 0.0,
-                    "response": None,
-                    "tokens_generated": 0,
-                    "error": (
-                        "cline CLI not found on PATH. Install the Cline CLI, set CLINE_BIN, "
-                        "or set CLINE_DOCKER_IMAGE to run the harness in a container."
-                    ),
-                }
-            cmd_prefix = [native_bin]
-
-        args = ["--json", "--yolo"]
-        if data_dir:
-            args += ["--data-dir", "/data" if docker_image else data_dir]
-        cli_model = (model_name or "").strip()
-        if cli_model and cli_model != "default":
-            if "/" in cli_model:
-                provider_part, model_part = cli_model.split("/", 1)
-            else:
-                provider_part, model_part = "", cli_model
-            if provider_part:
-                args += ["-P", provider_part]
-            if model_part:
-                args += ["-m", model_part]
-        args += ["--", prompt]
-        cmd = cmd_prefix + args
-
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            try:
-                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=request_timeout)
-            except TimeoutError:
-                with suppress(ProcessLookupError):
-                    proc.kill()
-                await proc.wait()
-                return {
-                    "success": False,
-                    "latency": time.time() - (start_t or time.time()),
-                    "response": None,
-                    "tokens_generated": 0,
-                    "error": f"cline harness timed out after {request_timeout:.0f}s (model={model_name}).",
-                }
-        except Exception as exc:
-            return {
-                "success": False,
-                "latency": time.time() - (start_t or time.time()),
-                "response": None,
-                "tokens_generated": 0,
-                "error": f"Failed to launch cline harness: {exc}",
-            }
-
-        stdout = (stdout_b or b"").decode("utf-8", errors="replace")
-        stderr = (stderr_b or b"").decode("utf-8", errors="replace")
-        latency = time.time() - (start_t or time.time())
-
-        if proc.returncode not in (0, None) and not stdout.strip():
-            err_tail = (stderr or stdout).strip()[-400:]
-            return {
-                "success": False,
-                "latency": latency,
-                "response": None,
-                "tokens_generated": 0,
-                "error": f"cline harness failed (exit {proc.returncode}): {err_tail or 'no output'}",
-            }
-
-        texts: list[str] = []
-        thinking_parts: list[str] = []
-        tokens_out = 0
-        finish: str | None = None
-        cli_error: str | None = None
-        for line in stdout.splitlines():
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
-            try:
-                evt = json.loads(line)
-            except Exception:
-                continue
-            etype = evt.get("type")
-            if etype == "agent_event":
-                inner = evt.get("event") or {}
-                text = inner.get("text") if isinstance(inner, dict) else None
-                if text:
-                    texts.append(str(text))
-            elif etype == "run_result":
-                result = evt.get("result") or evt.get("text") or ""
-                if result and not texts:
-                    texts.append(str(result))
-                usage = evt.get("usage") or {}
-                if isinstance(usage, dict):
-                    with suppress(TypeError, ValueError):
-                        tokens_out = int(
-                            usage.get("output_tokens")
-                            or usage.get("completion_tokens")
-                            or usage.get("total_tokens")
-                            or tokens_out
-                        )
-                reason = evt.get("finishReason") or evt.get("finish_reason")
-                if reason:
-                    finish = str(reason)
-                if evt.get("error") and not cli_error:
-                    cli_error = str(evt.get("error"))
-            elif etype in ("run_aborted", "error", "run_error") and not cli_error:
-                err = evt.get("error") or evt.get("message") or evt.get("reason") or etype
-                if isinstance(err, dict):
-                    err = err.get("message") or err.get("data") or str(err)
-                cli_error = str(err)
-
-        content = "".join(texts).strip()
-        if not content:
-            fallback = stdout.strip()
-            if fallback and not fallback.startswith("{"):
-                content = fallback
-        if not content:
-            detail = " ".join(x for x in (cli_error or "", (stderr or "").strip()[-400:]) if x)
-            return {
-                "success": False,
-                "latency": latency,
-                "response": None,
-                "thinking": "\n".join(thinking_parts) or None,
-                "tokens_generated": tokens_out,
-                "finish_reason": finish,
-                "error": f"cline harness returned empty text (model={model_name}). {detail}".strip(),
-            }
-
-        if tokens_out <= 0:
-            tokens_out = max(1, len(content) // 4)
-
-        return {
-            "success": True,
-            "latency": latency,
-            "response": content,
-            "thinking": "\n".join(thinking_parts) or None,
-            "finish_reason": finish or "stop",
-            "tokens_generated": tokens_out,
-            "error": None,
-        }
-
 
 # Global instance
 online_model_provider = OnlineModelProvider()

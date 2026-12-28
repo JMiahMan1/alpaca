@@ -1,4 +1,4 @@
-"""Policy: free-first, the paid guard, Cline Kimi, privacy, and certificates.
+"""Policy: free-first, the paid guard, privacy, and certificates.
 
 These are the hard rules of sections 6.1 and 6.2 of docs/MODEL_CURATOR.md.
 """
@@ -39,8 +39,6 @@ DS_FREE = "opencode/deepseek-v4.1-flash-free"
 KIMI_NIM = "nvidia/moonshotai/kimi-k3.1-pro"
 FLINT_FREE = "opencode/flint-40b-free"
 PAID_OR_DS = "openrouter/deepseek/deepseek-v4.1-flash-1017"
-PAID_CLINE_DS = "cline-pass/cline-pass/deepseek-v4.1-flash-1017"
-CLINE_KIMI = "cline-pass/moonshotai/kimi-k3.1-pro"
 
 
 def fixture_routes() -> list[dict]:
@@ -50,9 +48,6 @@ def fixture_routes() -> list[dict]:
         route_row(FLINT_FREE, family="flint"),
         route_row(PAID_OR_DS, free=0, price_in_microusd=20_000, price_out_microusd=200_000,
                   price_observed_at="2026-12-01T00:00:00+00:00", family="deepseek-v4.1-flash"),
-        route_row(PAID_CLINE_DS, free=0, price_in_microusd=150_000, price_out_microusd=600_000,
-                  price_observed_at="2026-12-01T00:00:00+00:00", family="deepseek-v4.1-flash"),
-        route_row(CLINE_KIMI, family="kimi-k3.1-pro"),
         local_route_row(),
     ]
 
@@ -92,33 +87,17 @@ def test_free_only_and_privacy_defaults_are_authoritative(tmp_path):
     store.close()
 
 
-def test_cline_kimi_is_denied_unconditionally(tmp_path):
-    store = Store(tmp_path / "curator.db")
-    assert is_denied(CLINE_KIMI, "cline_pass") == "kimi_on_cline_denied"
-    assert is_denied("cline-pass/cline-pass/deepseek-v4.1-flash-1017", "cline_pass") is None
-    routes = fixture_routes()
-    seed_catalog(store, routes)
-    states = probe_states_for(routes)
-    scores = bootstrap_scores(store, routes)
-    selection = select(
-        store, Constraints(kind="backend_agentic", privacy="dev"), routes, states, scores,
-        purpose="agent_job", free_routes_for_certificate=[route for route in routes if route["free"]],
-    )
-    denied = [item for item in selection.excluded if item.native_id == CLINE_KIMI]
-    assert denied and denied[0].reason == "denied" and denied[0].detail == "kimi_on_cline_denied"
-    assert CLINE_KIMI not in [candidate.route["native_id"] for candidate in selection.ranked]
-    store.close()
-
-
-def test_the_two_paid_last_resorts_are_the_only_ones_in_order(tmp_path):
+def test_the_paid_last_resort_table_is_the_only_one_in_order():
     assert PAID_LAST_RESORTS == (
         ("openrouter", "openrouter/deepseek/deepseek-v4.1-flash-1017"),
-        ("cline_pass", "cline-pass/cline-pass/deepseek-v4.1-flash-1017"),
     )
     assert is_paid_last_resort(PAID_OR_DS, "openrouter") == 0
-    assert is_paid_last_resort(PAID_CLINE_DS, "cline_pass") == 1
-    assert is_paid_last_resort("cline-pass/moonshotai/kimi-k3.1-pro", "cline_pass") is None
     assert is_paid_last_resort("openrouter/deepseek/deepseek-v4-pro", "openrouter") is None
+
+
+def test_the_agy_google_one_deny_rule_is_keyed_by_scope():
+    assert is_denied("google/gemini-4-pro", "google", owner_scope="agy") == "google_one_scope_forbidden"
+    assert is_denied("google/gemini-4-pro", "google") is None
 
 
 def test_paid_requires_a_complete_certificate_a_failed_free_attempt_and_an_approval(tmp_path):

@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip("flask", reason="flask required for arcade.app imports")
+
 import arcade.app as arcade_app
 from arcade import family
 
@@ -107,7 +109,7 @@ def test_one_box_takes_the_code_of_every_game(client, monkeypatch):
 
     code = checkers.create_room(name="Ann", initials="AN", device_id="a1")["room"]["code"]
     assert client.get(f"/api/games/by-code/{code.lower()}").get_json()["url"] == f"/join/checkers/{code}"
-    waiting = party.presence.open_table(tv_games.GAMES["jubilee"].slug, party.ROOM_WORDS)
+    waiting, _tv_key = party.presence.open_table(tv_games.GAMES["jubilee"].slug, party.ROOM_WORDS)
     assert client.get(f"/api/games/by-code/{waiting}").get_json()["url"] == f"/join/jubilee/{waiting}"
     assert client.get("/api/games/by-code/QQQQ").status_code == 404
     checkers._rooms.pop(code, None)
@@ -115,6 +117,7 @@ def test_one_box_takes_the_code_of_every_game(client, monkeypatch):
 
 
 def test_the_android_app_is_offered_only_where_it_helps(client, monkeypatch):
+    monkeypatch.delenv("FAMILY_GAMES_APK_URL", raising=False)
     phone, app = "Mozilla/5.0 (Linux; Android 14) Chrome/130 Mobile", "Mozilla/5.0 (Linux; Android 14) Chrome/130 FamilyGamesApp/3"
     page = lambda agent: client.get("/games", headers={"User-Agent": agent}).get_data(as_text=True)  # noqa: E731
     assert "Get the Android app" not in page(phone), "no address, no offer"

@@ -81,6 +81,7 @@ from .reviewer import (
     build_review_prompt,
     build_takeover_prompt,
     collect_review_context,
+    filter_part_issues,
     lost_in_part,
     parse_review_verdict,
     rank_reviewer_routes,
@@ -92,7 +93,7 @@ from .roster import ModelRoster, create_roster
 from .router import ROUTE_COOLDOWN_STATES, Router
 from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
-from .store import Store, env_flag, epoch_to_iso, iso_to_epoch, record_route_failure, utc_now_iso
+from .store import Store, env_flag, epoch_to_iso, get_cooling_routes, iso_to_epoch, record_route_failure, utc_now_iso
 from .supervisor import Supervisor, SupervisorConfig, resolve_step_size, worker_report_path
 from .turned_back import (
     TurnedBackMixin,
@@ -140,7 +141,6 @@ PROVIDER_LABELS = {
     "cohere": "Cohere",
     "cloudflare": "Cloudflare",
     "groq": "Groq",
-    "cline_pass": "Cline Pass",
     "huggingface": "Hugging Face",
     "local_proxy": "Local",
 }
@@ -1362,7 +1362,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         attempts = self.store.fetchall(
             "SELECT id, job_id, route_id, attempt_number, session_id, started_at, ended_at, cost_microusd, tokens_in, tokens_out, tokens_reasoning,"
             " tokens_cache_read, tokens_cache_write, estimated_cost_microusd, estimated_cost_source, estimated_rate_kind"
-            f" FROM attempts WHERE job_id IN ({marks}) ORDER BY job_id, attempt_number",
+            f" FROM attempts WHERE job_id IN ({marks}) ORDER BY job_id, started_at, rowid",
             job_ids,
         )
         by_job: dict[str, list[dict[str, Any]]] = {}
@@ -1973,6 +1973,58 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             "coverage": coverage,
         }
 
+    def costs_overall(self, *, ttl_seconds: float = 60.0) -> dict[str, Any]:
+        """Overall cost totals across all recorded jobs, cached and refreshed in background.
+
+        The dashboard header uses this instead of summing a limited job list so the
+        shown amount never depends on the list window. The totals come from the same
+        computation as costs() with no filters. Refresh runs in the background so no
+        page view waits for the full costs() scan.
+        """
+        now = time.monotonic()
+        cached = getattr(self, "_costs_overall_cache", None)
+        if cached is not None:
+            at, value = cached
+            if now - at < max(0.0, float(ttl_seconds)):
+                return dict(value)
+            # Stale: return stale value now, refresh in background.
+            self._refresh_costs_overall_async()
+            return dict(value)
+        # No value yet: kick off background refresh and return empty totals.
+        self._refresh_costs_overall_async()
+        return {
+            "total_tokens": {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0},
+            "total_actual_cost_usd": 0.0,
+            "total_would_have_cost_usd": 0.0,
+            "saved_usd": 0.0,
+        }
+
+    def _refresh_costs_overall_async(self) -> None:
+        lock = getattr(self, "_costs_overall_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._costs_overall_lock = lock
+        if not lock.acquire(blocking=False):
+            return  # refresh already in progress
+
+        def run() -> None:
+            try:
+                overall = self.costs()["overall"]
+                value = {
+                    "total_tokens": dict(overall.get("tokens") or {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0}),
+                    "total_actual_cost_usd": float(overall.get("paid_usd") or 0.0),
+                    "total_would_have_cost_usd": float(overall.get("would_have_cost_usd") or 0.0),
+                    "saved_usd": float(overall.get("saved_usd") or 0.0),
+                }
+                self._costs_overall_cache = (time.monotonic(), value)
+            except Exception:
+                log.exception("background costs_overall refresh failed")
+            finally:
+                lock.release()
+
+        thread = threading.Thread(target=run, name="curator-costs-overall", daemon=True)
+        thread.start()
+
     def _empty_overall(self) -> dict[str, Any]:
         return {
             "paid_usd": 0.0,
@@ -2387,7 +2439,8 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         so the read can never be steered off the job's own files.
         """
         attempts = self.store.fetchall(
-            "SELECT id FROM attempts WHERE job_id=? ORDER BY attempt_number DESC, started_at DESC",
+            "SELECT id FROM attempts WHERE job_id=?"
+            " ORDER BY (ended_at IS NULL) DESC, started_at DESC, rowid DESC",
             (job_id,),
         )
         attempts_dir = job_artifact_dir(job_id, create=False) / "attempts"
@@ -2630,7 +2683,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         marks = ", ".join("?" for _ in job_ids)
 
         attempts = self.store.fetchall(
-            "SELECT job_id, route_id, attempt_number, started_at, ended_at, session_id"
+            "SELECT rowid, job_id, route_id, attempt_number, started_at, ended_at, session_id"
             f" FROM attempts WHERE job_id IN ({marks})",
             job_ids,
         )
@@ -2681,7 +2734,11 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             job_attempts = attempts_by_job.get(job_id, [])
             latest = max(
                 job_attempts,
-                key=lambda attempt: (attempt["attempt_number"], attempt["started_at"]),
+                key=lambda attempt: (
+                    attempt["ended_at"] is None,
+                    attempt["started_at"] or "",
+                    attempt.get("rowid", 0),
+                ),
                 default=None,
             )
             started_at = min((attempt["started_at"] for attempt in job_attempts), default=None)
@@ -3192,6 +3249,15 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 reconciled += 1
                 out.append({"job_id": job_id, "decision": "rejected"})
             elif existing and str(existing["decision"]) in FINAL_DECISIONS:
+                # Never undo a post-review escalation (e.g. landing failed and moved to needs_human).
+                escalated_after = self.store.fetchone(
+                    "SELECT 1 FROM job_events WHERE job_id=? AND type='JOB_NEEDS_HUMAN'"
+                    " AND created_at > COALESCE((SELECT MAX(created_at) FROM reviews WHERE job_id=?), '')"
+                    " LIMIT 1",
+                    (job_id, job_id),
+                )
+                if escalated_after:
+                    continue
                 self._set_state_done(job_id)
                 self.store.append_event(
                     job_id,
@@ -3567,17 +3633,30 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
 
     def _rest_the_route(self, route: dict[str, Any], state: str, detail: str) -> None:
         """Let no job ask this route again before its provider said."""
+        from .router import is_account_wide_exhaustion
+
         route_id = str(route.get("id") or "")
         if state not in ROUTE_COOLDOWN_STATES or not self.store.fetchone("SELECT 1 FROM routes WHERE id=?", (route_id,)):
             return
-        try:
-            record_route_failure(
-                self.store, route_id, str(route.get("model_id") or ""),
-                str(route.get("provider_id") or route.get("provider") or ""), route.get("account_id"),
-                state, time.time(), detail=detail,
-            )
-        except sqlite3.Error:
-            log.warning("could not note that %s rests", route_id, exc_info=True)
+        now = time.time()
+        to_rest = [route]
+        if state in {"quota_exhausted", "credit_error"} and is_account_wide_exhaustion(detail):
+            group = str(route.get("concurrency_group") or "")
+            if group:
+                for sibling in self.catalog.routes():
+                    sid = str(sibling.get("id") or "")
+                    if sid and sid != route_id and str(sibling.get("concurrency_group") or "") == group:
+                        to_rest.append(dict(sibling))
+        for item in to_rest:
+            rid = str(item.get("id") or "")
+            try:
+                record_route_failure(
+                    self.store, rid, str(item.get("model_id") or ""),
+                    str(item.get("provider_id") or item.get("provider") or ""), item.get("account_id"),
+                    state, now, detail=detail,
+                )
+            except sqlite3.Error:
+                log.warning("could not note that %s rests", rid, exc_info=True)
 
     def _review_size(self, session_id: str, cwd: str) -> int | None:
         size = getattr(self.harness, "session_tokens", None)
@@ -3821,14 +3900,16 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         )
 
     def _moved_on(self, job: dict[str, Any]) -> bool:
-        """Whether the job went back to work since this review began.
+        """Whether the job went back to work or settled since this review began.
 
         A person sent a job back while a review of the older commit was running; its findings then
         replaced the person's instructions, and a running job was marked as queued (Dec 2026).
         """
         now = self.store.fetchone("SELECT state FROM jobs WHERE id=?", (job["id"],))
         before = str(job.get("state") or "")
-        return bool(now) and str(now["state"]) != before and str(now["state"]) in ("queued", "running", "cancelled")
+        return bool(now) and str(now["state"]) != before and str(now["state"]) in (
+            "queued", "running", "cancelling", "cancelled", "done", "rejected", "needs_human",
+        )
 
     def _handle_reviewer_verdict(
         self,
@@ -3941,15 +4022,20 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             if queued is not None:
                 return queued
 
-        # Count prior AI fixup rounds for this job.
+        # Count prior AI fixup rounds for this job since the last human verdict.
         prior_rounds = 0
         for event in self.store.events(job_id):
-            if event["type"] == "AI_FIXUP_QUEUED":
+            if event["type"] == "REVIEW_VERDICT":
+                prior_rounds = 0
+            elif event["type"] == "AI_FIXUP_QUEUED":
                 payload = event.get("payload") or {}
                 # A diagnosis is a new start with a smaller piece of work.
                 prior_rounds = 0 if payload.get("diagnosis") else max(prior_rounds, int(payload.get("fixup_round") or 0))
 
-        if auto_fixup and (small or prior_rounds < max_fixup_rounds) and on_queue_fixup is not None and worktree:
+        if auto_fixup and (small or prior_rounds < max_fixup_rounds) and on_queue_fixup is not None and worktree and Path(worktree).is_dir():
+            if self.person_decided(job_id) or self._moved_on(job):
+                self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "the job is being worked on again"})
+                return {"status": "skipped_moved_on", "reviewer_model": None}
             fixup_round = prior_rounds + 1
             brief_path_out = str(Path(worktree) / ".curator-reports" / f"fixup-round-{fixup_round}.md")
             write_fixup_brief(job, reviewer_model, verdict, brief_path_out)
@@ -3957,6 +4043,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 reason = (verdict.get("summary") or "").strip() or "rejected by AI reviewer"
                 original = Path(brief_path_out).read_text(encoding="utf-8", errors="replace")
                 Path(brief_path_out).write_text(f"Reason: {reason}\n\n{original}", encoding="utf-8")
+            on_queue_fixup(job, brief_path_out, fixup_round)
             self.store.append_event(
                 job_id,
                 "AI_FIXUP_QUEUED",
@@ -3968,7 +4055,6 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                     "small": small,
                 },
             )
-            on_queue_fixup(job, brief_path_out, fixup_round)
             return {
                 "status": "fixup_queued",
                 "round": fixup_round,
@@ -3994,11 +4080,18 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
 
         A full or closed provider is no attempt: nobody looked at the work, so the next model is asked at once.
         """
-        looked = sum(entry["error"] not in ROUTE_COOLDOWN_STATES for entry in tried)
-        if looked >= MAX_REVIEWER_ATTEMPTS:
+        busy_errors = ROUTE_COOLDOWN_STATES | {"LocalProbeBusy"}
+        looked = sum(entry["error"] not in busy_errors for entry in tried)
+        remaining = MAX_REVIEWER_ATTEMPTS - looked
+        if remaining <= 0:
             return []
-        ranked = rank_reviewer_routes(self, job, limit=MAX_REVIEWER_ATTEMPTS + len(asked))
-        return [route for route in ranked if str(route.get("id") or "") not in asked]
+        try:
+            ranked = rank_reviewer_routes(
+                self, job, limit=remaining + len(asked), exclude_route_ids=asked
+            )
+        except TypeError:
+            ranked = rank_reviewer_routes(self, job, limit=remaining + len(asked))
+        return [route for route in ranked if str(route.get("id") or "") not in asked][:remaining]
 
     def _next_reviewer(self, job: dict[str, Any], ranked: list[dict[str, Any]]) -> dict[str, Any]:
         """Take the next reviewer from the ranking: of those that count alike, one at a provider no other review uses.
@@ -4162,7 +4255,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                     review_source_dir, commit_sha, job_id
                 )
             effective_worktree = review_worktree or ""
-            effective_repo_dir = review_source_dir if review_worktree else None
+            effective_repo_dir = review_source_dir
             if not review_worktree:
                 import tempfile
 
@@ -4232,9 +4325,11 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 # One review is one session: whoever cannot go on leaves what it read to the next.
                 review_began = time.time()
                 session_id = ""
-                open_to_ask = list(ranked)
-                asked: set[str] = set()
+                cooling_now = set(get_cooling_routes(self.store))
+                open_to_ask = [r for r in ranked if str(r.get("id") or "") not in cooling_now]
+                asked: set[str] = set(cooling_now)
                 objection: tuple[str, dict[str, Any], dict[str, Any]] | None = None
+                weak_approvals = 0
 
                 while open_to_ask or (open_to_ask := self._reviewers_not_asked(job, asked, tried)):
                     candidate = self._next_reviewer(job, open_to_ask)
@@ -4296,6 +4391,20 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                         self._emit_ai_review_fallback(job_id, reviewer_model, exc.state, str(exc))
                         self._rest_the_route(candidate, exc.state, str(exc))
                         tried.append({"model": reviewer_model, "error": exc.state})
+                        from .router import is_account_wide_exhaustion
+
+                        if exc.state in {"quota_exhausted", "credit_error"} and is_account_wide_exhaustion(str(exc)):
+                            spent_group = str(candidate.get("concurrency_group") or "")
+                            if spent_group:
+                                kept: list[dict[str, Any]] = []
+                                for rem in open_to_ask:
+                                    if str(rem.get("concurrency_group") or "") == spent_group:
+                                        rid = str(rem.get("id") or "")
+                                        if rid:
+                                            asked.add(rid)
+                                    else:
+                                        kept.append(rem)
+                                open_to_ask = kept
                         continue
                     except (subprocess.TimeoutExpired, LocalProbeBusy, RuntimeError) as exc:
                         self._emit_ai_review_fallback(
@@ -4348,7 +4457,23 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                                 )
                             verdict = again
                     self.lessons.record_broken(job_id, verdict.get("lessons_broken"))
+                    verdict = filter_part_issues(verdict, part)
                     verdict["seconds"] = round(time.monotonic() - review_started, 1)
+                    if (
+                        verdict["verdict"] == "needs_fixes"
+                        and not (verdict.get("issues") or [])
+                        and not (verdict.get("lessons_broken") or [])
+                    ):
+                        # A reviewer that says needs_fixes without naming a single issue or broken
+                        # lesson (for example refusing an excerpt) gives the author nothing to repair.
+                        self._emit_ai_review_fallback(
+                            job_id,
+                            reviewer_model,
+                            "empty_findings",
+                            str(verdict.get("summary") or "reviewer returned needs_fixes with no issues"),
+                        )
+                        tried.append({"model": reviewer_model, "error": "empty_findings"})
+                        continue
                     if (verdict["verdict"] in {"needs_fixes", "rejected"} and objection is None
                             and not approval_counts(self, job, candidate)):
                         # A weak reviewer's "looks fine" decides nothing, so neither does its complaint alone: the five
@@ -4366,10 +4491,12 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                     handled = judged(reviewer_model, candidate, verdict, part)
                     if handled is not None:
                         return handled
+                    if verdict["verdict"] == "approved":
+                        weak_approvals += 1
                     # Should not happen for a valid verdict, but keep trying defensively.
                     tried.append({"model": reviewer_model, "error": "unhandled_verdict"})
 
-                if objection is not None and (handled := judged(*objection, part)) is not None:
+                if objection is not None and weak_approvals == 0 and (handled := judged(*objection, part)) is not None:
                     return handled  # nobody else could be asked: better its complaint than a job that waits
 
                 # Every candidate failed, timed out, or returned unparseable output:
@@ -4377,8 +4504,10 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 if prompt_too_large:
                     self.supervisor.emit(job_id, "AI_REVIEW_EXHAUSTED", {"job_id": job_id, "tried": tried, "reason": "prompt_too_large"})
                     return {"status": "prompt_too_large", "reviewer_model": None, "tried": tried}
-                # Nobody looked at the work: this does not count as one of the tries a review has.
-                full = all(entry["error"] in ROUTE_COOLDOWN_STATES for entry in tried)
+                # Nobody looked at the work (or only weak reviewers answered while strong ones
+                # were cooling): this does not count against MAX_REVIEW_RETRIES.
+                non_burning = ROUTE_COOLDOWN_STATES | {"LocalProbeBusy", "its complaint needs a second reviewer", "unhandled_verdict"}
+                full = all(entry["error"] in non_burning for entry in tried)
                 self.supervisor.emit(
                     job_id, "AI_REVIEW_EXHAUSTED",
                     {"job_id": job_id, "tried": tried, **({"reason": "reviewers full"} if full else {})},
@@ -4388,9 +4517,13 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             if not ctx["parts"]:
                 return review(None)
             # Too large for one review: every part gets its own, and only all of them together decide. An answer
-            # stays good for a part that has not changed; a complaint only for the commit it was made about.
+            # stays good for a part that has not changed since the last human verdict; a complaint only for the
+            # commit it was made about.
             known: dict[str, dict[str, Any]] = {}
             for event in self.store.events(job_id):
+                if event["type"] == "REVIEW_VERDICT":
+                    known.clear()
+                    continue
                 payload = event.get("payload") or {}
                 if event["type"] == "AI_REVIEW_PART" and (
                         payload.get("verdict") == "approved" or payload.get("commit_sha") == commit_sha):

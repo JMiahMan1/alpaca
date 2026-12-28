@@ -123,7 +123,7 @@ class LookBack:
         """A fault that waits for its second opinion, else the newest merged work nobody looked back on."""
         repos = repositories()
         rows = self.store.fetchall(
-            "SELECT l.job_id, l.repo, l.base, l.base_sha, l.merged_sha, j.title, b.state AS seen, b.reviewer, b.fault_json FROM landings l"
+            "SELECT l.job_id, l.sha, l.repo, l.base, l.base_sha, l.merged_sha, j.title, b.state AS seen, b.reviewer, b.fault_json FROM landings l"
             " JOIN jobs j ON j.id=l.job_id LEFT JOIN look_backs b ON b.job_id=l.job_id"
             " WHERE l.state='merged' AND (b.job_id IS NULL OR b.state='named') ORDER BY b.state IS NULL, l.updated_at DESC")
         return next((row for row in rows if row["repo"] in repos), None)
@@ -141,7 +141,8 @@ class LookBack:
             fault, base, merged = {}, str(row["base_sha"]), str(row["merged_sha"])
             brief = Path(str(job.get("brief_path") or ""))
             asked = brief.read_text(encoding="utf-8", errors="replace") if brief.is_file() else ""
-            prompt = _first_question(job, asked, bounded_diff(git(here, "diff", base, merged), base, merged),
+            # Its own changes: other work may have been merged together with it.
+            prompt = _first_question(job, asked, bounded_diff(git(here, "diff", f"{base}...{row['sha'] or merged}"), base, merged),
                                      self.curator.lessons.prompt_for_job(job, asked) or "")
         answer = self._answer(job, prompt, here, str(row["reviewer"] or ""))
         if answer is None:

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -79,13 +80,37 @@ def install_confine_shell(wrapper_path: str | Path | None = None) -> Path:
     program = Path(__file__).resolve().with_name("confine.py")
     python = os.environ.get("CURATOR_PYTHON", "") or shutil.which("python3") or "/usr/bin/python3"
     script = f"""#!/bin/sh
-exec {python} -I "{program}" "$@"
+exec nice -n 15 {python} -I "{program}" "$@"
 """
     staging = target.with_name("." + target.name + ".tmp")
     staging.write_text(script)
     staging.chmod(0o755)
     os.replace(staging, target)
     return target
+
+
+def use_confine_shell() -> bool:
+    """Every OpenCode service started from here on runs its commands as ``$SHELL -c <command>``: confined."""
+    shell = confine_shell_path()
+    if not os.access(shell, os.X_OK):
+        return False
+    os.environ["SHELL"] = str(shell)
+    return True
+
+
+def keep_confine_shell() -> None:
+    """Put the shell of the jobs back when something else took its place."""
+    target = confine_shell_path()
+    if not os.environ.get("CURATOR_CONFINE_SHELL", "").strip() or not target.parent.is_dir():
+        return
+    program = str(Path(__file__).resolve().with_name("confine.py"))
+    try:
+        if f'"{program}"' in target.read_text():
+            return
+    except OSError:
+        pass
+    logging.getLogger("curator.opencode_setup").error("the shell that confines the jobs was replaced or missing; it is put back")
+    install_confine_shell(target)
 
 
 def prepare(home: Path, *, host_config: Path = HOST_CONFIG, host_auth: Path = HOST_AUTH, zen_key: str = "") -> Path:
@@ -488,6 +513,10 @@ def connect_zen_key(
 def main() -> None:
     zen_key = os.environ.get("OPENCODE_ZEN_API_KEY", "").strip()
     target = prepare(Path.home(), zen_key=zen_key)
+    # Before the first opencode call: that one starts the service all jobs share. Without this it ran every
+    # command of every job unconfined, and a job installed packages into Curator's own Python (Dec 26, 2026).
+    if not use_confine_shell():
+        print("opencode: the shell that confines the jobs is missing", flush=True)
     providers = sorted(json.loads(target.read_text()))
     print(f"opencode auth ready: {', '.join(providers) or 'no providers'}", flush=True)
     try:

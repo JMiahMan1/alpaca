@@ -69,7 +69,34 @@ def test_continue_requires_a_rejected_job(client, api, worktree):
     api.store.execute("UPDATE jobs SET state='awaiting_review' WHERE id=?", (job_id,))
     resp = client.post(f"/api/jobs/{job_id}/continue")
     assert resp.status_code == 409
-    assert "only a rejected job" in resp.json()["detail"]
+    assert "only a rejected or cancelled job can be continued" in resp.json()["detail"]
+
+
+def test_continue_accepts_a_cancelled_job(client, api, worktree):
+    """A cancelled job can be continued, same folder, branch and session."""
+    job_id = api.supervisor.create_job(
+        worktree=worktree, brief_path=str(Path(worktree) / "b.md"), kind="backend_agentic"
+    )
+    api.store.execute("UPDATE jobs SET state='cancelled' WHERE id=?", (job_id,))
+    assert api.job(job_id)["state"] == "cancelled"
+
+    resp = client.post(f"/api/jobs/{job_id}/continue", json={"instructions": "Try again with a smaller model."})
+    assert resp.status_code == 202
+    body = resp.json()
+    assert body["continued_from"] == job_id
+    assert body["existing"] is False
+    follow_id = body["job_id"]
+    assert follow_id != job_id
+
+    old = api.job(job_id)
+    assert old["follow_up_job_id"] == follow_id
+    follow = api.job(follow_id)
+    assert follow["continues_job_id"] == job_id
+    assert follow["state"] == "queued"
+    assert follow["worktree"] == worktree
+    assert follow["branch"] == old["branch"]
+    brief_text = Path(follow["brief_path"]).read_text(encoding="utf-8")
+    assert "Try again with a smaller model." in brief_text
 
 
 def test_continue_unknown_job_is_404(client):

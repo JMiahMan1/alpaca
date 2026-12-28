@@ -91,7 +91,10 @@ QUOTA_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 CAPACITY_PATTERNS = re.compile(
-    r"capacity limited|capacity is limited|retry shortly|overloaded|503|502", re.IGNORECASE
+    r"capacity limited|capacity is limited|retry shortly|overloaded|high demand|"
+    r"interrupted for a voice request|no llama-server|"
+    r"stream ended without finish_reason|503|502",
+    re.IGNORECASE,
 )
 SAFETY_PATTERNS = re.compile(r"content safety|safety screening|content filter|safety system|flagged", re.IGNORECASE)
 PAID_PATTERNS = re.compile(
@@ -368,7 +371,6 @@ class ProbeRunner:
             "nvidia": ("NVIDIA_BASE_URL", "NVIDIA_API_KEY"),
             "orcarouter": ("ORCAROUTER_BASE_URL", "ORCAROUTER_API_KEY"),
             "opencode_zen": ("OPENCODE_ZEN_BASE_URL", "OPENCODE_ZEN_API_KEY"),
-            "cline_pass": ("CLINE_BASE_URL", "CLINE_API_KEY"),
             "cloudflare": ("CLOUDFLARE_BASE_URL", "CLOUDFLARE_API_TOKEN"),
             "huggingface": ("HUGGINGFACE_BASE_URL", "HUGGING_FACE_TOKEN"),
         }
@@ -388,7 +390,6 @@ class ProbeRunner:
             "nvidia": "https://integrate.api.nvidia.com/v1",
             "orcarouter": "https://api.orcarouter.ai/v1",
             "opencode_zen": "https://opencode.ai/zen/v1",
-            "cline_pass": "https://api.cline.bot/v1",
             "huggingface": "https://router.huggingface.co/v1",
         }
         if os.environ.get("CLOUDFLARE_ACCOUNT_ID"):
@@ -724,15 +725,17 @@ def _run_cli_probe(native_id: str, prompt: str, timeout: float, cwd: str) -> Com
     """The reference one-line probe: ``opencode run --auto -m <id> <prompt>``."""
     import subprocess
 
-    from .harness import OPENCODE_BIN
+    from .harness import OPENCODE_BIN, _connection
 
+    to, secret = _connection() or ([], {})
     proc = subprocess.run(
-        [OPENCODE_BIN, "run", "--auto", "-m", native_id, prompt],
+        [OPENCODE_BIN, "run", *to, "--auto", "-m", native_id, prompt],
         cwd=cwd or None,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True, errors="replace",
         timeout=timeout,
+        env={**os.environ, **secret},
     )
     return CommandResult([OPENCODE_BIN, "run"], proc.returncode, proc.stdout, proc.stderr)
 

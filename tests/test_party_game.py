@@ -7,6 +7,8 @@ import time
 
 import pytest
 
+pytest.importorskip("flask", reason="flask required for arcade.app imports")
+
 import arcade.app as arcade_app
 from arcade import party
 
@@ -318,6 +320,7 @@ def test_screens_are_discovered_by_the_execution_service(client, monkeypatch):
                          "state": "on", "display": "web", "methods": ["cast_web"], "method_labels": ["Google Cast"]}],
         }).encode())
 
+    monkeypatch.setattr(party, "JARVIS_GATEWAY_URL", "")
     monkeypatch.setattr(party, "EXECUTION_SVC_URL", "http://exec:8003")
     monkeypatch.setattr(party.urllib.request, "urlopen", _fake_urlopen)
     data = client.get("/api/party/tvs?refresh=1").get_json()
@@ -342,6 +345,7 @@ def test_execution_relay_sends_the_internal_secret_when_configured(monkeypatch):
 
 
 def test_screen_discovery_reports_when_unconfigured(client, monkeypatch):
+    monkeypatch.setattr(party, "JARVIS_GATEWAY_URL", "")
     monkeypatch.setattr(party, "EXECUTION_SVC_URL", "")
     data = client.get("/api/party/tvs").get_json()
     assert data["success"] is False and data["tvs"] == []
@@ -358,6 +362,8 @@ def test_cast_sends_only_the_arcades_own_stage_page(client, monkeypatch):
         sent.append((req.full_url, body))
         return _JsonResp(json.dumps({"success": True, "method": "cast_web", "display": "web", "verified": True}).encode())
 
+    monkeypatch.setattr(arcade_app, "_configured_public_url", lambda: "")
+    monkeypatch.setattr(party, "JARVIS_GATEWAY_URL", "")
     monkeypatch.setattr(party, "EXECUTION_SVC_URL", "http://exec:8003")
     monkeypatch.setattr(party.urllib.request, "urlopen", _fake_urlopen)
     resp = client.post(
@@ -384,6 +390,7 @@ def test_jubilee_cast_sends_the_jubilee_board_page(client, monkeypatch):
         sent.append((req.full_url, json.loads(req.data.decode())))
         return _JsonResp(json.dumps({"success": True, "display": "web", "verified": True}).encode())
 
+    monkeypatch.setattr(arcade_app, "_configured_public_url", lambda: "")
     monkeypatch.setattr(party, "JARVIS_GATEWAY_URL", "")
     monkeypatch.setattr(party, "EXECUTION_SVC_URL", "http://exec:8003")
     monkeypatch.setattr(party.urllib.request, "urlopen", _fake_urlopen)
@@ -631,6 +638,57 @@ def test_only_the_host_or_an_admin_ends_a_room(client, monkeypatch):
     monkeypatch.setattr(arcade_app, "ADMIN_TOKEN", "tok")
     assert client.post("/api/party/rooms/ADM/end", json={}, headers={"X-Arcade-Token": "nope"}).status_code == 403
     assert client.post("/api/party/rooms/ADM/end", json={}, headers={"X-Arcade-Token": "tok"}).status_code == 200
+
+
+def test_tv_key_ends_party_room(client):
+    """A TV holding the room's TV key can end it; wrong or missing key gets 403."""
+    # Open a table to get a tv_key, then create the room from it.
+    rv = client.post("/api/tv-home/tables", json={"game": "party"})
+    assert rv.status_code == 200
+    data = rv.get_json()
+    code = data["code"]
+    tv_key = data["tv_key"]
+
+    # First phone joins: room gets the tv_key.
+    client.post("/api/party/rooms", json={"code": code, "player_id": "h", "name": "Host"})
+
+    # Wrong key: 403.
+    assert client.post(f"/api/party/rooms/{code}/end", json={"tv_key": "wrong"}).status_code == 403
+    # No key: 403.
+    assert client.post(f"/api/party/rooms/{code}/end", json={}).status_code == 403
+    # Right key: 200, room is gone.
+    assert client.post(f"/api/party/rooms/{code}/end", json={"tv_key": tv_key}).status_code == 200
+    assert client.get(f"/api/party/rooms/{code}").status_code == 404
+
+
+def test_guest_phone_cannot_end_party_room_with_tv_key(client):
+    """A guest phone that knows the room code but not the TV key cannot end it."""
+    client.post("/api/party/rooms", json={"code": "GUEST", "player_id": "h", "name": "Host"})
+    client.post("/api/party/rooms", json={"code": "GUEST", "player_id": "g", "name": "Guest"})
+    # Guest has no tv_key, so TV-key auth fails.
+    assert client.post("/api/party/rooms/GUEST/end", json={"tv_key": "anything"}).status_code == 403
+    # Host can still end with player_id.
+    assert client.post("/api/party/rooms/GUEST/end", json={"player_id": "h"}).status_code == 200
+
+
+def test_tv_key_is_not_in_public_room_answer(client):
+    """The TV key is never listed in any public room answer."""
+    rv = client.post("/api/tv-home/tables", json={"game": "party"})
+    data = rv.get_json()
+    code = data["code"]
+    _tv_key = data["tv_key"]  # fetched but not asserted on: just confirms it exists in the table response
+    assert _tv_key, "table response must carry a tv_key"
+    client.post("/api/party/rooms", json={"code": code, "player_id": "h", "name": "Host"})
+    # The room snapshot must not contain the tv_key.
+    out = client.get(f"/api/party/rooms/{code}", json={"player_id": "h"}).get_json()
+    assert _tv_key not in str(out)
+    assert str(_tv_key) not in str(out)
+    assert "tv_key" not in str(out)
+    # Active rooms list also must not leak it.
+    out = client.get("/api/party/rooms").get_json()
+    for r in out.get("rooms", []):
+        assert str(_tv_key) not in str(r)
+        assert "tv_key" not in str(r)
 
 
 def test_abandoned_rooms_close_by_themselves():

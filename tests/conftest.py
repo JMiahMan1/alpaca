@@ -43,6 +43,8 @@ os.environ["PROXY_URL"] = "http://127.0.0.1:9"
 # every test that starts a server ended "abandoned" sessions there: the reviews that were at work
 # (Dec 2026: 2,000 interrupts in an hour, and every reviewer seemed to refuse).
 os.environ["OPENCODE_BIN"] = "/nonexistent/opencode"
+# Nor may they replace the shell that confines the jobs of the live Curator.
+os.environ["CURATOR_CONFINE_SHELL"] = "/tmp/curator-confine-of-a-test"
 
 # Not set here on purpose: filled in by the tests, it hid that jobs need a default (Dec 25, 2026).
 os.environ.pop("CURATOR_STEP_SIZE", None)
@@ -148,6 +150,12 @@ def fresh_room_codes() -> None:
     except Exception:
         return
     presence._reset_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def no_running_opencode_server(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Curator's own machine has an OpenCode server at work: a test never finds it."""
+    monkeypatch.setattr("curator.harness.SERVICE_JSON_PATH", tmp_path / "no-service.json")
 
 
 @pytest.fixture(autouse=True)

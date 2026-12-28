@@ -22,6 +22,22 @@ BREAKPOINT_CODE = {".tsx", ".jsx", ".html", ".vue"}
 MIN_BREAKPOINTS_LOST = 12
 _BREAKPOINT = re.compile(r"(?<![\w-])(?:sm|md|lg|xl|2xl):(?!text-(?:xs|sm|base|lg|xl)\b)([\w\[\]().,%/-]+)")
 _NOT = re.compile(r"\b(?:never|not|don't|without|nothing)\b", re.IGNORECASE)
+_FEATURE_REMOVAL = re.compile(
+    r"\b(?:remove|delete|drop|retire|strip)\s+(?:all\s+|every\s+|remaining\s+)+[`'\"]?([a-z][a-z0-9_-]{2,})\b",
+    re.IGNORECASE,
+)
+_GENERIC_SUBJECTS = frozenset({
+    "all", "the", "file", "files", "page", "pages", "code", "test", "tests",
+    "line", "lines", "text", "item", "items", "part", "parts", "check", "checks",
+    "cut", "old", "unused", "extra", "some", "any", "this", "that", "every",
+    "remaining", "existing", "references", "integrations",
+})
+
+
+def _stem_tokens(stem: str) -> set[str]:
+    """Split a filename stem across snake_case, kebab-case, and CamelCase boundaries."""
+    parts = re.findall(r"[A-Z]+(?=[A-Z][a-z]|\b)|[A-Z]?[a-z]+|[0-9]+", stem)
+    return {p.lower() for p in parts if len(p) >= 3}
 
 
 def _lines(text: str | None) -> list[str]:
@@ -29,13 +45,25 @@ def _lines(text: str | None) -> list[str]:
 
 
 def _brief_asks_for_it(path: str, brief: str) -> bool:
-    """``Split AdminPeople.tsx`` asks for it; ``remove the cut text in AdminPeople.tsx`` does not."""
+    """``Split AdminPeople.tsx`` or ``remove all Cline`` asks for it; ``remove the cut text in AdminPeople.tsx`` does not."""
+    stem = Path(path).stem
     asked = re.compile(
         r"\b(?:remove|delete|split|move|retire|shorten|slim)\s+(?:up\s+|down\s+)?(?:the\s+)?(?:file\s+|page\s+)?[`'\"]?(?:[\w./-]*/)?"
-        + re.escape(Path(path).stem) + r"\b",
+        + re.escape(stem) + r"\b",
         re.IGNORECASE,
     )
-    return any(asked.search(line) and not _NOT.search(line) for line in brief.splitlines())
+    tokens = _stem_tokens(stem)
+    for line in brief.splitlines():
+        asked_match = asked.search(line)
+        if asked_match and not _NOT.search(line[: asked_match.start()]):
+            return True
+        for match in _FEATURE_REMOVAL.finditer(line):
+            if _NOT.search(line[: match.start()]):
+                continue
+            subject = match.group(1).lower()
+            if subject not in _GENERIC_SUBJECTS and subject in tokens:
+                return True
+    return False
 
 
 def lost_code(files: dict[str, tuple[str | None, str | None]], brief: str = "") -> list[str]:

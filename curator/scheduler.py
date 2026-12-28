@@ -925,8 +925,9 @@ class JobDispatcher:
                 continue
             else:
                 # Some other block (worktree, max_active, local GPU, ...): the job
-                # is not waiting for a provider slot, so it gets no waiting note.
-                # Stay queued for this block type.
+                # is not waiting for a provider slot, so expire any stale waiting
+                # note to avoid blocking lower-priority jobs in a spin loop.
+                self._expire_job_notes(entry.job_id)
                 continue
         return False
 

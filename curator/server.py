@@ -87,7 +87,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import __version__, landing, leftovers, look_back, self_recovery
+from . import __version__, going_live, landing, leftovers, look_back, plan_work, self_recovery
 from .api import (
     HARNESS_NAMES,
     HARNESS_REGISTRY,
@@ -119,12 +119,12 @@ from .chat import (
     sanitize_messages,
 )
 from .claude_client import ClaudeCodeClient
-from .cline_client import ClineClient
 from .codex_client import CodexClient
 from .harness import OpenCodeClient
 from .history_reader import IMPORTED_HARNESSES, find_harness_session
 from .notifier import KNOWN_EVENT_NAMES, build_notifier
 from .pi_client import PiClient
+from .pi_first import PiFirst
 from .policy import NOT_A_CHAT_MODEL, Constraints, is_chat_model, is_denied, route_vision_caveat
 from .probes import DIRECT_PROBE_MAX_CONCURRENT
 from .reviewer import MAX_AI_FIXUP_ROUNDS, select_reviewer_route, write_fixup_brief
@@ -157,6 +157,7 @@ from .task_files import (
     tick_all_task_files,
     tick_task_file,
 )
+from .watching import hints_for_job_page, watch_running_jobs
 
 
 def env_disabled(name: str) -> bool:
@@ -1010,16 +1011,15 @@ def create_app(
     else:
         # The service builds its own API, so it wires a real probe executor
         # through the harness: on-demand probes run the one-line probe, they do
-        # not fall back to shelling out to the CLI. OpenCode stays the default
-        # harness; PI is registered alongside it for jobs that ask for it.
-        harness = OpenCodeClient()
+        # not fall back to shelling out to the CLI. A job runs in PI where its
+        # model allows that and in OpenCode otherwise (pi_first.py).
+        harness, pi, store = OpenCodeClient(), PiClient(), store or Store()
         curator = CuratorAPI(
-            store or Store(),
+            store,
             harness=harness,
             harnesses={
-                "opencode": harness,
-                "pi": PiClient(),
-                "cline": ClineClient(),
+                "opencode": PiFirst(harness, pi, store),
+                "pi": pi,
                 "claude_code": ClaudeCodeClient(),
                 "codex": CodexClient(),
             },
@@ -1074,6 +1074,12 @@ def create_app(
                 target=landing_loop, args=(stop_sweep, 30.0), name="curator-landing", daemon=True
             ).start()
             threading.Thread(
+                target=going_live_loop, args=(stop_sweep, 30.0), name="curator-going-live", daemon=True
+            ).start()
+            threading.Thread(
+                target=plan_loop, args=(stop_sweep, 30.0), name="curator-plan", daemon=True
+            ).start()
+            threading.Thread(
                 target=look_back_loop, args=(stop_sweep, 60.0), name="curator-look-back", daemon=True
             ).start()
         # Maintenance drain loop: its own thread (not the watchdog). At the
@@ -1081,6 +1087,11 @@ def create_app(
         threading.Thread(
             target=maintenance_loop, args=(stop_sweep, 1.0), name="curator-maintenance", daemon=True
         ).start()
+        helper_s = float(os.environ.get("CURATOR_HELPER_S") or 60)
+        if helper_s > 0:
+            threading.Thread(
+                target=helper_loop, args=(stop_sweep, helper_s), name="curator-helper", daemon=True
+            ).start()
         # Asks closed free models again, so that no guessed cooldown keeps one out.
         avail_s = int(os.environ.get("CURATOR_AVAILABILITY_S", "60") or 0)
         if avail_s > 0:
@@ -1821,6 +1832,39 @@ def create_app(
     lander = landing.Landing(curator.store, send_back_from_landing, landing_needs_person)
     app.state.lander = lander
 
+    def job_in_new_folder(repo: str, base: str, head: str, name: str, **fields: Any) -> str:
+        """A job Curator gives itself, in a new folder at exactly that commit of the base branch."""
+        folder = going_live.folder_of(curator.store, repo)
+        place = Path(folder).parent / f"{repo.split('/')[-1]}-{name}"
+        landing.git(folder, "fetch", "-q", "--no-tags", landing.push_address(repo), base)
+        landing.git(folder, "worktree", "prune")
+        landing.git(folder, "worktree", "add", "-q", "-B", f"curator/{name}", str(place), head)
+        made = app.state.submit_job(dict(worktree=str(place), kind="backend_agentic", privacy="dev", **fields))
+        return str(made.get("id") or made.get("job_id") or (made.get("job") or {}).get("id") or "")
+
+    def repair_on_base(repo: str, base: str, head: str, title: str, brief: str) -> str:
+        return job_in_new_folder(repo, base, head, f"repair-{head[:9]}", lane=1, priority=1,
+                                 requested_by="going live", title=title, brief=brief)
+
+    def job_from_plan(repo: str, base: str, head: str, name: str, title: str, brief: str) -> str:
+        return job_in_new_folder(repo, base, head, name, lane=3, priority=3, requested_by="the plan", title=title, brief=brief)
+
+    def plan_item_stuck(job_id: str, why: str) -> None:
+        curator.supervisor.emit(job_id, "JOB_NEEDS_HUMAN", {"job_id": job_id, "reason": why, "source": "the plan"})
+
+    def not_live(repo: str, why: str) -> None:
+        log.error("%s is not live: %s", repo, why)
+        row = curator.store.fetchone(
+            "SELECT job_id FROM landings WHERE repo=? AND state='merged' ORDER BY updated_at DESC LIMIT 1", (repo,))
+        if row:
+            curator.supervisor.emit(str(row["job_id"]), "JOB_NEEDS_HUMAN", {"job_id": row["job_id"], "reason": why, "source": "going live"})
+
+    goer = going_live.GoingLive(curator.store, repair_on_base, not_live)
+    app.state.goer = goer
+    lander.on_hold = lambda repo: goer.busy == repo
+    planner = plan_work.PlanWork(curator.store, job_from_plan, plan_item_stuck)
+    app.state.planner = planner
+
     def nothing_to_do() -> bool:
         with pending_lock:
             if pending or is_drain_active():
@@ -1846,6 +1890,24 @@ def create_app(
                 lander.tick()
             except Exception:
                 log.exception("curator landing failed")
+
+    def going_live_loop(stop: threading.Event, interval: float) -> None:
+        while not stop.wait(interval):
+            if is_drain_active():
+                continue
+            try:
+                goer.tick()
+            except Exception:
+                log.exception("putting merged work live failed")
+
+    def plan_loop(stop: threading.Event, interval: float) -> None:
+        while not stop.wait(interval):
+            if is_drain_active():
+                continue
+            try:
+                planner.tick()
+            except Exception:
+                log.exception("taking work from the plan failed")
 
     def is_drain_active() -> bool:
         """Check if maintenance drain is currently active."""
@@ -1921,6 +1983,19 @@ def create_app(
                 log.exception("curator self-recovery failed")
             if stop.wait(interval):
                 return
+
+    def helper_loop(stop: threading.Event, interval: float = 60.0) -> None:
+        """Own thread: the orchestrator may take a minute and a half to answer, the watchdog must not wait."""
+        while not stop.wait(interval):
+            if is_drain_active():
+                continue
+            try:
+                watch_harness = curator.harness_for("opencode") or getattr(curator.supervisor, "_default_harness", None)
+                hints = watch_running_jobs(curator.store, watch_harness)
+                for hint in hints:
+                    log.info("curator watch: job=%s action=%s cause=%s", hint.get("job_id"), hint.get("action"), hint.get("cause"))
+            except Exception:
+                log.exception("curator watch failed")
 
     def leftovers_once() -> list[dict[str, Any]]:
         return leftovers.stop_leftovers(
@@ -2321,6 +2396,7 @@ def create_app(
                     "jobs": 0,
                     "finished": 0,
                     "fallthroughs": 0,
+                    "loops": 0,
                     "expected_minutes_per_finished_job": None,
                     "points": 0.0,
                 }
@@ -2493,14 +2569,9 @@ def create_app(
             raise HTTPException(status_code=422, detail="body must be a JSON object")
         return submit_job_payload(body)
 
-    def _jobs_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    def _jobs_summary(rows: list[dict[str, Any]], *, overall_cost: dict[str, Any] | None = None) -> dict[str, Any]:
         running_by_provider: dict[str, int] = {}
         queued = 0
-        total_tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0}
-        total_actual_cost_usd = 0.0
-        total_would_have_cost_usd = 0.0
-        priced_jobs = 0
-        unpriced_jobs = 0
         for row in rows:
             state = row.get("state")
             if state in ("requested", "queued"):
@@ -2508,30 +2579,14 @@ def create_app(
             elif state in ("running", "cancelling", "paused_checking", "starting"):
                 provider = str(row.get("provider") or row.get("model_provider_id") or "unknown")
                 running_by_provider[provider] = running_by_provider.get(provider, 0) + 1
-            tokens = row.get("tokens") or {}
-            for key in ("input", "output", "reasoning", "cache_read", "cache_write", "total"):
-                total_tokens[key] += int(tokens.get(key) or 0)
-            total_actual_cost_usd += float(row.get("actual_cost_usd") or 0.0)
-            would = row.get("would_have_cost_usd")
-            if would is None:
-                # Count as unpriced only when there were tokens to price? If no tokens, it's not "unpriced job".
-                if int((tokens or {}).get("total") or 0) > 0:
-                    unpriced_jobs += 1
-            else:
-                total_would_have_cost_usd += float(would)
-                priced_jobs += 1
+        if overall_cost is None:
+            overall_cost = curator.costs_overall()
         return {
             "running_by_provider": running_by_provider,
             "provider_counts": running_by_provider,
             "queued": queued,
             "running_total": sum(running_by_provider.values()),
-            "cost": {
-                "total_tokens": total_tokens,
-                "total_actual_cost_usd": round(total_actual_cost_usd, 6),
-                "total_would_have_cost_usd": round(total_would_have_cost_usd, 6),
-                "priced_jobs": priced_jobs,
-                "unpriced_jobs": unpriced_jobs,
-            },
+            "cost": overall_cost,
         }
 
     @app.get("/api/jobs", dependencies=auth)
@@ -2577,7 +2632,8 @@ def create_app(
         check_results = row.get("check_results_json")
         if check_results:
             checks = json.loads(check_results) if isinstance(check_results, str) else list(check_results)
-        return {**row, "sessions_used": int(used["n"]) if used else 0, "checks": checks}
+        watch_hints = hints_for_job_page(curator.store, job_id)
+        return {**row, "sessions_used": int(used["n"]) if used else 0, "checks": checks, "watch_hints": watch_hints}
 
     @app.get("/api/jobs/{job_id}/status", dependencies=auth)
     def job_status(job_id: str, log_lines: int = LOG_TAIL_DEFAULT) -> dict[str, Any]:
@@ -2585,6 +2641,7 @@ def create_app(
         row = curator.job_status(job_id, log_lines=log_lines)
         if row is None:
             raise HTTPException(status_code=404, detail="no such job")
+        row["watch_hints"] = hints_for_job_page(curator.store, job_id)
         return row
 
     @app.post("/api/jobs/{job_id}/cancel", dependencies=auth)
@@ -2655,10 +2712,10 @@ def create_app(
         old = curator.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
         if old is None:
             raise HTTPException(status_code=404, detail="no such job")
-        if str(old["state"]) != "rejected":
+        if str(old["state"]) not in ("rejected", "cancelled"):
             raise HTTPException(
                 status_code=409,
-                detail=f"only a rejected job can be continued; job {job_id} is {old['state']}",
+                detail=f"only a rejected or cancelled job can be continued; job {job_id} is {old['state']}",
             )
 
         def linked() -> dict[str, Any] | None:
@@ -2891,6 +2948,11 @@ def create_app(
             reason=body.reason,
             after_restart=body.after_restart,
         )
+
+    @app.get("/api/plan", dependencies=auth)
+    def plan_state() -> dict[str, Any]:
+        """The plan items Curator took by itself, each with its job."""
+        return {"items": planner.state()}
 
     @app.get("/api/maintenance", dependencies=auth)
     def maintenance_status() -> dict[str, Any]:

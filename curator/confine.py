@@ -25,6 +25,7 @@ import ctypes
 import os
 import struct
 import sys
+import zlib
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -180,6 +181,10 @@ def _landlock_confine(job_folder: Path) -> bool:
             # If a rule fails, the confinement is incomplete; bail out.
             os.close(ruleset_fd)
             return False
+    # Pi makes a lock folder beside its keys before it reads them. Folders only: no file there can be
+    # written, replaced or added.
+    if os.environ.get("CURATOR_PI_SESSIONS"):
+        _add_rule(libc, ruleset_fd, Path(os.environ["CURATOR_PI_SESSIONS"]).parent, rights=FOLDER_RIGHTS)
 
     # 3. Set no_new_privs so restrict_self works without CAP_SYS_ADMIN.
     ctypes.set_errno(0)
@@ -194,7 +199,10 @@ def _landlock_confine(job_folder: Path) -> bool:
     return result == 0
 
 
-def _add_rule(libc: ctypes.CDLL, ruleset_fd: int, path: Path) -> bool:
+FOLDER_RIGHTS = (1 << 4) | (1 << 7)  # LANDLOCK_ACCESS_FS_REMOVE_DIR, LANDLOCK_ACCESS_FS_MAKE_DIR
+
+
+def _add_rule(libc: ctypes.CDLL, ruleset_fd: int, path: Path, rights: int = 0) -> bool:
     """Add a path_beneath rule granting all write rights on *path*.
 
     The rule struct is struct.pack("=QI", access, dir_fd): a u64 access
@@ -209,7 +217,7 @@ def _add_rule(libc: ctypes.CDLL, ruleset_fd: int, path: Path) -> bool:
         return True
 
     try:
-        rights = LANDLOCK_ACCESS_RIGHTS if path.is_dir() else FILE_ACCESS_RIGHTS
+        rights = rights or (LANDLOCK_ACCESS_RIGHTS if path.is_dir() else FILE_ACCESS_RIGHTS)
         rule = struct.pack("=QI", rights, dir_fd)
         rule_buf = ctypes.create_string_buffer(rule, len(rule))
         ctypes.set_errno(0)
@@ -250,6 +258,10 @@ def _get_writable_paths(job_folder: Path) -> list[Path]:
     dev_path = Path("/dev")
     if dev_path.is_dir():
         paths.append(dev_path)
+
+    # Pi runs in here as a whole and keeps its sessions; its keys and settings stay read only.
+    if os.environ.get("CURATOR_PI_SESSIONS"):
+        paths.append(Path(os.environ["CURATOR_PI_SESSIONS"]))
 
     # Shared download caches.
     cache_env_vars = [
@@ -351,6 +363,36 @@ def confinement_status() -> dict[str, object]:
 # ---------------------------------------------------------------------------
 
 
+def _note_program(job_folder: Path) -> str:
+    """Write down that this process (soon the shell) belongs to the job; return the folder of these notes.
+
+    A confined command may not look into the folder or environment of other programs, so whose a program is
+    has to be known by its number: what a noted shell started belongs to the job.
+    """
+    import hashlib
+    import time
+
+    notes = Path("/tmp/curator-programs") / hashlib.sha256(str(job_folder).encode()).hexdigest()[:20]
+    try:
+        notes.mkdir(parents=True, exist_ok=True)
+        (notes / str(os.getpid())).touch()
+        for note in notes.iterdir():
+            if time.time() - note.stat().st_mtime > 86400:
+                note.unlink()
+    except OSError:
+        pass
+    return str(notes)
+
+
+def own_test_port(job_folder: Path) -> str:
+    """The port of this job's browser tests, always the same one for a folder.
+
+    With one port for all, a job tested the page another job was serving there, or cleared the port and
+    ended the other's server. Below the ports that Linux hands out by itself.
+    """
+    return str(20000 + zlib.crc32(str(job_folder).encode()) % 12000)
+
+
 def main() -> int:
     """Entry point: confine then exec bash, or --check to report."""
     args = sys.argv[1:]
@@ -384,6 +426,12 @@ def main() -> int:
         # A job on Curator runs Curator's tests, and those must never steer the service that runs the jobs:
         # they interrupted every review at work (Dec 2026). Here for the folders whose tests do not know yet.
         os.environ["OPENCODE_BIN"] = "/nonexistent/opencode"
+        os.environ["CURATOR_CONFINE_SHELL"] = "/tmp/curator-confine-of-a-job"
+        os.environ.setdefault("HERMETIC_PORT", own_test_port(job_folder))
+        # pgrep and pkill see this job's programs only, see own_programs/pgrep.
+        os.environ["CURATOR_JOB_PROGRAMS"] = _note_program(job_folder)
+        own = str(Path(__file__).resolve().with_name("own_programs"))
+        os.environ["PATH"] = own + os.pathsep + os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
 
     # The real bash with all arguments unchanged ("-c", "<command>"); never joined or split again.
     os.execv("/bin/bash", ["/bin/bash", *args])

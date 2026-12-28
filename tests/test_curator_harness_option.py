@@ -203,7 +203,7 @@ def test_cli_run_defaults_to_opencode(store: Store, cli_env, monkeypatch):
         store=store,
     )
     assert code == 0
-    assert captured and captured[0] is opencode
+    assert captured and captured[0].opencode is opencode  # both harnesses, chosen by the model
     job = store.fetchone("SELECT * FROM jobs ORDER BY created_at DESC")
     assert job["harness"] == "opencode"
     assert job["state"] == "awaiting_review"
@@ -257,7 +257,7 @@ def test_cli_harness_names_match_the_api(store: Store):
     parser = curator_main.build_parser()
     args = parser.parse_args(["run", "--brief", "b", "--worktree", "w"])
     assert args.harness == "opencode"
-    assert HARNESS_NAMES == ("opencode", "pi", "claude_code", "codex", "cline", "antigravity")
+    assert HARNESS_NAMES == ("opencode", "pi", "claude_code", "codex", "antigravity")
     # argparse refuses anything else (exercised above); the tuple is the contract.
     assert "pi" in HARNESS_NAMES
 
@@ -425,13 +425,6 @@ def test_dockerfile_pins_pi_and_a_compatible_node():
     assert "/home/alpaca/.pi/agent" in text
 
 
-def test_dockerfile_pins_cline():
-    dockerfile = (REPO_ROOT / "Dockerfile.curator").read_text(encoding="utf-8")
-    assert 'ARG CLINE_VERSION=3.0.77' in dockerfile
-    assert '"cline@${CLINE_VERSION}"' in dockerfile
-    assert '--ignore-scripts' in dockerfile
-
-
 def test_compose_mounts_the_host_pi_directory_read_write():
     text = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     # PI sessions mounted read-write (as brief requires: opencode/pi behaviour must not change)
@@ -444,7 +437,7 @@ def test_compose_has_no_private_history_mounts():
     text = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     # No host history mounts for other tools: confine limits writes only, so
     # mounting histories would let any job read private conversations.
-    for bad in ("/.claude:", "/.codex:", "/.cline:", "/antigravity-cli:"):
+    for bad in ("/.claude:", "/.codex:", "/antigravity-cli:"):
         assert bad not in text, bad
     # PI mount remains read-write.
     assert "/home/jeremiah/.pi:/home/alpaca/.pi:rw" in text

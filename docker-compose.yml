@@ -599,6 +599,9 @@ services:
     # times in a day.
     mem_limit: 24g
     memswap_limit: 24g
+    # Chrome keeps its shared memory in /tmp. On the disk, browser tests took 2 to 3 times as long (2026-12-26).
+    tmpfs:
+      - /tmp:size=8g,mode=1777,exec
     # All jobs together share this many processor cores (0 = no limit), and give way to the other services
     # when the machine is busy. It is not a limit on the number of jobs.
     cpus: "${CURATOR_CPUS:-0}"
@@ -626,7 +629,7 @@ services:
       # the host's PI exactly as configured. curator/pi_setup.py syncs the
       # provider keys into it at start (never printing them).
       - /home/jeremiah/.pi:/home/alpaca/.pi:rw
-      # No host history mounts for Claude Code/Codex/Cline/Antigravity: the
+      # No host history mounts for Claude Code/Codex/Antigravity: the
       # confine lock limits writes only, so mounting private histories would
       # let any job read them. Use `python3 -m curator.history_import` on the
       # host to copy only sessions from a project folder, redacted, into
@@ -670,6 +673,8 @@ services:
       # Approved work merges itself once its checks are green: "owner/name:base, owner/name:base".
       # Empty: a person merges (docs/MODEL_CURATOR.md, "Landing").
       CURATOR_LANDING: "${CURATOR_LANDING:-}"
+      # Optional authenticated gh CLI command for GitHub API reads (e.g. "ssh -o BatchMode=yes user@host gh").
+      CURATOR_GH_CMD: "${CURATOR_GH_CMD:-}"
       LLAMA_SERVER_URL: "http://llama-server:8080"
       PRISM_LLAMA_SERVER_URL: "http://llama-server-prism:8082"
       VISION_LLAMA_SERVER_URL: "http://llama-server-vision:8084"

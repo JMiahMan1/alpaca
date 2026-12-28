@@ -46,8 +46,6 @@ PROVIDER_BY_PREFIX: dict[str, tuple[str, str]] = {
     "google/": ("google_api", "google"),
     "orcarouter/": ("orcarouter_api", "orcarouter"),
     "cohere/": ("cohere_api", "cohere"),
-    "cline-pass/": ("cline_pass_api", "cline_pass"),
-    "cline/": ("cline_pass_api", "cline_pass"),
     "cloudflare-workers-ai/": ("cloudflare_api", "cloudflare"),
     "groq/": ("groq_api", "groq"),
     "huggingface/": ("huggingface_api", "huggingface"),
@@ -143,12 +141,10 @@ def urllib_http_get(url: str, headers: dict[str, str] | None = None, timeout: fl
 def is_paid(native_id: str) -> bool:
     """The reference runner's paid test, kept exactly.
 
-    Cline Pass is paid, a non-``:free`` OpenRouter route is paid, and every
-    other provider route (OpenCode free, NIM free, Google free tier,
-    OrcaRouter free, Cohere trial) is free.
+    A non-``:free`` OpenRouter route is paid, and every other provider route
+    (OpenCode free, NIM free, Google free tier, OrcaRouter free, Cohere trial)
+    is free.
     """
-    if native_id.startswith(("cline-pass/", "cline/")):
-        return True
     if native_id.startswith("openrouter/"):
         return ":free" not in native_id
     return False

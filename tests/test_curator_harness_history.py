@@ -29,7 +29,6 @@ from curator.history_reader import (
     SessionSummary,
     antigravity_list_sessions,
     claude_code_list_sessions,
-    cline_list_sessions,
     codex_list_sessions,
     pi_list_sessions,
     read_harness_messages,
@@ -101,7 +100,7 @@ def test_reminder_harnesses_are_derived_from_the_registry():
 
 def test_harness_names_match_the_registry():
     assert tuple(HARNESS_REGISTRY) == HARNESS_NAMES
-    assert HARNESS_NAMES == ("opencode", "pi", "claude_code", "codex", "cline", "antigravity")
+    assert HARNESS_NAMES == ("opencode", "pi", "claude_code", "codex", "antigravity")
 
 
 def test_subscription_harnesses_need_an_explicit_opt_in(monkeypatch):
@@ -109,7 +108,7 @@ def test_subscription_harnesses_need_an_explicit_opt_in(monkeypatch):
     # Free harnesses are always allowed.
     assert subscription_harness_allowed("opencode") is True
     assert subscription_harness_allowed("pi") is True
-    assert subscription_harness_allowed("cline") is True
+    assert subscription_harness_allowed("antigravity") is True
     # Subscription harnesses are refused until the operator names them.
     assert subscription_harness_allowed("claude_code") is False
     assert subscription_harness_allowed("codex") is False
@@ -290,9 +289,8 @@ def test_codex_session_summary_filters_types_and_reads_cwd(tmp_path, monkeypatch
     assert session.model == "gpt-5-codex"
 
 
-def test_cline_and_antigravity_transports_never_crash(tmp_path, monkeypatch):
+def test_antigravity_transport_never_crashes(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
-    assert cline_list_sessions() == []
     assert antigravity_list_sessions() == []
     (tmp_path / ".gemini" / "antigravity-cli").mkdir(parents=True)
 
@@ -401,9 +399,9 @@ def test_write_history_notes_covers_a_move_between_harnesses(tmp_path, monkeypat
 def test_write_history_notes_skips_harnesses_without_a_verified_format(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     folder = tmp_path / "notes"
-    # Cline's task storage is not verified; nothing may be written, and the
-    # caller must be able to tell (None) instead of getting an empty file.
-    assert write_history_notes(folder, [], [], "cline") is None
+    # An unregistered harness has no verified format; nothing may be written,
+    # and the caller must be able to tell (None) instead of an empty file.
+    assert write_history_notes(folder, [], [], "no_such_harness") is None
     assert not folder.exists() or not any(folder.iterdir())
 
 
@@ -549,7 +547,7 @@ def test_post_jobs_allows_a_subscription_harness_when_named(api, tmp_path, workt
 def test_post_jobs_rejects_non_job_harnesses_even_when_subscription_named(api, tmp_path, worktree, monkeypatch):
     # antigravity still has no job client, so it is rejected even when named.
     monkeypatch.delenv("CURATOR_TOKEN", raising=False)
-    monkeypatch.setenv("CURATOR_SUBSCRIPTION_HARNESSES", "claude_code,codex,cline,antigravity")
+    monkeypatch.setenv("CURATOR_SUBSCRIPTION_HARNESSES", "claude_code,codex,antigravity")
     client = job_client(api, tmp_path, lambda *_a: None)
     for harness in ("antigravity",):
         resp = client.post(

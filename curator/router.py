@@ -173,11 +173,16 @@ class PlanEntry:
     status: str = "pending"  # pending | leased | skipped_capacity | done | fallthrough | stopped
     attempt_numbers: int = 0
     loop_steers: int = 0
+    looping_call: str = ""  #: what it was last warned about
     nudges: int = 0
     # Route health tracking for cooldown and failure classification.
     cooldown_until: float = 0.0
     failure_count: int = 0
     last_failure_class: str = ""
+    # Per-entry session tracking so concurrent jobs sharing a route_id never
+    # quiesce or inherit each other's sessions.
+    last_session_id: str = ""
+    last_worktree: str = ""
 
     @property
     def route_id(self) -> str:
@@ -224,18 +229,47 @@ class JobResult:
         }
 
 
+ACCOUNT_EXHAUSTION_MARKERS: tuple[str, ...] = (
+    "free-models-per-day",
+    "daily free allocation",
+    "10,000 neurons",
+    "trial key, which is limited",
+    "1000 api calls / month",
+    "credit balance is too low",
+    "insufficient balance",
+    "insufficient credit",
+    "insufficient_quota",
+)
+
+
+def is_account_wide_exhaustion(detail: str) -> bool:
+    """True when the provider message proves the whole account group is spent."""
+    low = (detail or "").lower()
+    return any(marker in low for marker in ACCOUNT_EXHAUSTION_MARKERS)
+
+
 def rotate_after_throttle(
     remaining: Sequence[PlanEntry],
     throttled: PlanEntry,
     error_class: str,
+    detail: str = "",
 ) -> tuple[list[PlanEntry], list[PlanEntry]]:
     """Reorder the rest of a plan after a provider throttle.
 
     A refusal says something about the model that gave it and nothing about its neighbours: one model's
     share can be used up while the next one on the same service still works, so every model is asked itself.
-    Only a rejected key (auth_error) is the same for all of its account.
+    When the provider message proves an account-wide daily or balance cap (for example OpenRouter
+    free-models-per-day or Cloudflare daily neurons), or on a rejected key (auth_error), sibling routes
+    sharing that account group are skipped immediately so jobs do not re-test every dead sibling model.
     Returns ``(new_remaining, skipped)``.
     """
+    if error_class in {"quota_exhausted", "credit_error"} and is_account_wide_exhaustion(detail):
+        group = throttled.concurrency_group
+        same = [entry for entry in remaining if entry.concurrency_group == group]
+        other = [entry for entry in remaining if entry.concurrency_group != group]
+        for entry in same:
+            entry.status = "skipped_account_wide"
+        return other, same
     if error_class in {"rate_limited", "capacity_limited", "quota_exhausted", "credit_error"}:
         same = [entry for entry in remaining if entry.route_id == throttled.route_id]
         other = [entry for entry in remaining if entry.route_id != throttled.route_id]
@@ -442,13 +476,15 @@ class Router:
                         )
                     continue
 
-            # Check if this entry's route, quota group, or provider is throttled
+            # Check if this entry's route, quota group, account scope, or provider is throttled
             entry_quota_group = entry.route.get("quota_group") or entry.concurrency_group
             if (entry.route_id in throttled_groups or
                 entry_quota_group in throttled_groups or
+                account_scope(entry) in throttled_groups or
                 entry.provider in throttled_groups):
                 self.sleep(THROTTLE_COOLDOWN_S)
-            if not self.acquire(entry, leases, owner_id):
+            active_leases = leases if leases is not None else self.leases
+            if not self.acquire(entry, active_leases, owner_id):
                 if on_event:
                     on_event(
                         "ROUTE_SKIPPED_CAPACITY",
@@ -572,37 +608,31 @@ class Router:
                             },
                         )
                     if classification in THROTTLE_SCOPE_STATES:
+                        detail = str(outcome.terminal.detail or "")
+                        remaining, skipped = rotate_after_throttle(remaining, entry, classification, detail=detail)
                         # Apply throttle at the narrowest proven scope
                         if classification in {"rate_limited", "capacity_limited"}:
                             # Route/model level: only this specific route is cooled
                             # No need to add to throttled_groups; cooldown handles it
                             # Also record the 429 for capacity recovery tracking
-                            if self.leases is not None:
-                                self.leases.record_429(entry.concurrency_group)
+                            if active_leases is not None:
+                                active_leases.record_429(entry.concurrency_group)
                         elif classification in {"quota_exhausted", "credit_error"}:
-                            throttled_groups.add(entry.route_id)
+                            if is_account_wide_exhaustion(detail):
+                                throttled_groups.add(entry.concurrency_group)
+                            else:
+                                throttled_groups.add(entry.route_id)
                         elif classification == "auth_error":
-                            # A rejected key: the same for the whole account
-                            throttled_groups.add(entry.provider)
+                            # Scope auth_error to the failing account, not unrelated accounts under the same harness.
+                            throttled_groups.add(account_scope(entry))
                         else:
                             # Default to concurrency group for backward compatibility
                             throttled_groups.add(entry.concurrency_group)
-                        remaining, skipped = rotate_after_throttle(remaining, entry, classification)
                         for item in skipped:
                             fallthroughs.append(group_spent_evidence(item, entry, classification))
-                            route_changes += 1
-                            if route_changes >= self.max_route_changes_per_job:
-                                if on_event:
-                                    on_event("MAX_ROUTE_CHANGES_EXCEEDED", {"job_id": owner_id, "max_changes": self.max_route_changes_per_job})
-                                return JobResult(
-                                    status="failed",
-                                    attempts=attempts,
-                                    fallthroughs=fallthroughs,
-                                    reason=f"max route changes per job exceeded ({self.max_route_changes_per_job})",
-                                )
                     break
             finally:
-                self.release(entry)
+                self.release(entry, leases=active_leases)
         return JobResult(
             status="failed",
             attempts=attempts,
@@ -620,9 +650,10 @@ class Router:
         delay = self.backoff_s * retries + min(BACKOFF_JITTER_S, 1.0 * retries)
         self.sleep(delay)
 
-    def release(self, entry: PlanEntry) -> None:
-        if entry.lease is not None and self.leases is not None:
-            self.leases.release(entry.lease)
+    def release(self, entry: PlanEntry, leases: Any | None = None) -> None:
+        active_leases = leases if leases is not None else self.leases
+        if entry.lease is not None and active_leases is not None:
+            active_leases.release(entry.lease)
         entry.lease = None
 
 

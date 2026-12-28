@@ -17,22 +17,50 @@ from pathlib import Path
 Git = Callable[..., "str | None"]
 
 
+_TRUNK_BRANCHES = (
+    "origin/main",
+    "origin/master",
+    "origin/microservices",
+    "origin/develop",
+    "origin/dev",
+)
+_NON_TRUNK_PREFIXES = (
+    "origin/curator/",
+    "origin/feat/",
+    "origin/fix/",
+    "origin/docs/",
+    "origin/chore/",
+    "origin/refactor/",
+    "origin/test/",
+)
+
+
 def upstream_branch(git: Git, head: str) -> str | None:
-    """The remote branch this work goes to: the remote's default, else the nearest."""
+    """The remote branch this work goes to: the remote's default, else the nearest trunk branch."""
     default = (git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD") or "").strip()
     if default and git("rev-parse", "--verify", "--quiet", f"{default}^{{commit}}"):
         return default
     own = (git("rev-parse", "--abbrev-ref", "HEAD") or "").strip()
-    listed = git("for-each-ref", "--format=%(refname:short)", f"--no-contains={head}", "refs/remotes/origin/") or ""
-    nearest: tuple[int, str] | None = None
-    for branch in listed.split():
-        # Other jobs' branches start from the main branch too and are no target.
-        if branch in ("origin", f"origin/{own}") or branch.startswith("origin/curator/"):
-            continue
-        count = (git("rev-list", "--count", f"{branch}..{head}") or "").strip()
-        if count.isdigit() and (nearest is None or (int(count), branch) < nearest):
-            nearest = (int(count), branch)
-    return nearest[1] if nearest else None
+    listed = (git("for-each-ref", "--format=%(refname:short)", f"--no-contains={head}", "refs/remotes/origin/") or "").split()
+
+    def _nearest(candidates: list[str]) -> str | None:
+        nearest: tuple[int, str] | None = None
+        for branch in candidates:
+            count = (git("rev-list", "--count", f"{branch}..{head}") or "").strip()
+            if count.isdigit() and (nearest is None or (int(count), branch) < nearest):
+                nearest = (int(count), branch)
+        return nearest[1] if nearest else None
+
+    skip_self = {"origin", f"origin/{own}"}
+    trunks = [b for b in listed if b in _TRUNK_BRANCHES and b not in skip_self]
+    if trunks:
+        return _nearest(trunks)
+    # No well-known trunk branch found: avoid picking other jobs' or feature branches.
+    others = [b for b in listed if b not in skip_self and not b.startswith(_NON_TRUNK_PREFIXES)]
+    if others:
+        return _nearest(others)
+    legacy = [b for b in listed if b not in skip_self and not b.startswith("origin/curator/")]
+    return _nearest(legacy)
 
 
 def comparison_point(git: Git, base_sha: str, target: str = "HEAD") -> str:
@@ -66,6 +94,23 @@ def own_commits(git: Git, base_sha: str, target: str = "HEAD") -> list[str]:
     if branch and git("merge-base", "--is-ancestor", head, branch) is None:
         args.append(f"^{branch}")
     return (git(*args) or "").split()
+
+
+def branch_has_own_commits_vs_base(git: Git, target: str = "HEAD") -> bool:
+    """True when ``target`` has commits compared with the upstream base branch.
+
+    Used for a job that merged a branch instead of making its own commits on
+    top of ``base_sha``: the work exists, just not as non-merge commits since
+    ``base_sha``.
+    """
+    head = (git("rev-parse", "--verify", "--quiet", f"{target}^{{commit}}") or "").strip()
+    if not head:
+        return False
+    base = upstream_branch(git, head)
+    if not base:
+        return False
+    count = (git("rev-list", "--count", f"{base}..{target}") or "").strip()
+    return count.isdigit() and int(count) > 0
 
 
 def project_from_worktree(worktree: str) -> str | None:

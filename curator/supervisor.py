@@ -21,7 +21,7 @@ import statistics
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -59,7 +59,8 @@ from .harness import session_id as raw_session_id
 from .lessons import job_lessons
 from .look import add_ui_job_instructions, household_chat_models
 from .lost_code import lost_breakpoints, lost_code
-from .own_changes import comparison_point, own_commits, project_from_worktree
+from .own_changes import branch_has_own_commits_vs_base, comparison_point, own_commits, project_from_worktree
+from .pi_first import REFUSES_PI
 from .pricing import calculate_cost_microusd, extract_session_tokens, resolve_commercial_rates
 from .probes import ProbeRunner, classify_output, parse_reset, provider_words, sanitize_error
 from .router import (
@@ -73,10 +74,11 @@ from .router import (
     TerminalResult,
     account_scope,
     group_spent_evidence,
+    is_account_wide_exhaustion,
     rotate_after_throttle,
 )
 from .scheduler import JobView, LaneScheduler, LeaseManager, urgency
-from .scoring import job_track_record, local_is_faster
+from .scoring import job_track_record, local_is_faster, loop_record
 from .self_recovery import restart_sequence
 from .session_notes import NOTES_DIR, notes_reminder, write_session_notes
 from .sessions import interrupt_active_in_worktree, list_sessions, verify_no_writer
@@ -116,6 +118,11 @@ SESSION_ROOM_TOKENS = 30_000
 BROKEN_SESSION_TRIES = 3
 BROKEN_SESSION_S = 90.0
 COMPACT_TRIES = 2
+#: A history this large is handed to another model as a compacted copy (about 30,000 tokens; the full session stays
+#: and can be read). Each new model has to read it all, and only a few models hold it: on 2026-12-26 a history of
+#: 340,000 tokens left a job with nothing but the slowest ones.
+LARGE_SESSION_TOKENS = 150_000
+COMPACTED_TOKENS = 60_000
 NOTES_MAX_SESSIONS = 12
 
 #: A model that said no before it did any work: its quota, its price, its provider or the
@@ -125,6 +132,9 @@ REFUSED_STATES = ROUTE_COOLDOWN_STATES | frozenset({"too_large", "safety_blocked
 # Watchdog defaults from the reference runner: five minutes quiet is a check,
 # a running shell tool is exempt up to 45 minutes.
 STALL_SECS = 300
+# A model that already produced a first token but then went silent is frozen.
+# Give it one minute, not the full stall window, unless a tool is running.
+POST_FIRST_TOKEN_STALL_S = 60
 WATCHDOG_POLL_S = 60
 TOOL_MAX_SECS = 2700
 HEARTBEAT_S = 600
@@ -149,13 +159,21 @@ MAX_VERIFY_FIXUPS = 2
 #: this window is tried after every other route. Some free routes are silent
 #: on every job for days; each one costs a stall window per job.
 SILENT_MEMORY_S = 24 * 3600
+#: A model that made a job wait at its steps (``SLOW_ROUTE``) twice within a day, or once within this time, is
+#: tried after the quick ones. It is never shut out. On 2026-12-26 one model was caught 47 times and chosen again.
+SLOW_MEMORY_S = 3600
 #: A model whose last jobs all failed the finish check this many times in a row,
 #: and that finishes fewer than half of what it starts, is tried last.
 UNFINISHED_STREAK = 3
+#: Consecutive looping fallthroughs within SILENT_MEMORY_S that trigger
+#: immediate runtime demotion behind clean routes.
+LOOP_DEMOTE_STREAK = 2
 #: How often a running attempt's tool calls are checked for a loop.
-LOOP_CHECK_S = 120
+LOOP_CHECK_S = 60
 #: How many times one route is told it is looping before the job moves on.
 MAX_LOOP_STEERS = 2
+#: Commit subject written by maintenance drain when saving dirty worktree edits.
+MAINTENANCE_WIP_SUBJECT = "WIP: maintenance interrupt"
 
 # Post-commit verification failures for the same commit before the job stops
 # routing to more models. A fix-up is only useful when the model can act on the
@@ -208,6 +226,23 @@ def local_last_cooldown_threshold_s() -> int:
     return max(0, value)
 
 
+#: Remote fallthroughs before promoting the warm local household model ahead of
+#: the remaining remote tail. Controlled by CURATOR_LOCAL_FALLBACK_REMOTE_TRIES
+#: (default 4; set to 0 to disable the count cap).
+_DEFAULT_LOCAL_FALLBACK_REMOTE_TRIES = 4
+
+
+def local_fallback_remote_tries() -> int:
+    """Remote fallthrough cap before promoting the warm local household model."""
+    raw = os.environ.get("CURATOR_LOCAL_FALLBACK_REMOTE_TRIES", "").strip()
+    if not raw:
+        return _DEFAULT_LOCAL_FALLBACK_REMOTE_TRIES
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return _DEFAULT_LOCAL_FALLBACK_REMOTE_TRIES
+
+
 def watchdog_config_from_env() -> dict[str, int]:
     """Thresholds for the stuck-job watchdog. Sensible defaults, no hardcoded IDs."""
 
@@ -258,8 +293,8 @@ MAX_NUDGES = 2
 #: Threshold for detecting a slow first word from a provider queue.
 #: When the last two steps each waited longer than this, the route is considered
 #: "queued" (slow first word) and the job is rotated to another free route.
-#: Configurable via CURATOR_SLOW_FIRST_WORD_S. Default 90 seconds.
-SLOW_FIRST_WORD_S = 90
+#: Configurable via CURATOR_SLOW_FIRST_WORD_S. Default 45 seconds (90 until 2026-12-27: two such waits cost three minutes).
+SLOW_FIRST_WORD_S = 45
 #: A model can also be slow at every step without ever being that slow: 60 seconds a step, for hours,
 #: while the same work starts within 3 seconds elsewhere (measured on 2026-12-26). When the usual (median) wait
 #: over this many of its steps is longer than this, the job moves on as well. CURATOR_STEADY_FIRST_WORD_S.
@@ -272,6 +307,13 @@ STEADY_STEPS = 6
 NUDGE_STREAMING_GRACE_S = 20 * 60
 #: Output within this many seconds counts as streaming now.
 STREAMING_RECENT_S = 90
+#: Maximum seconds a single uninterrupted reasoning-only assistant turn (with
+#: zero text or tool calls) may stream before the watchdog treats it as a
+#: reasoning loop and hands off to the next model. Configurable via
+#: CURATOR_MAX_REASONING_ONLY_S.
+MAX_REASONING_ONLY_S = 10 * 60
+#: How often leases are renewed while _terminal_result() runs verification checks.
+VERIFY_LEASE_HEARTBEAT_S = 60.0
 #: For high-priority jobs (lane 0-1 or priority 1-2), wait up to this many
 #: minutes for a strong route before starting on a weaker one. Default 5 minutes.
 #: Configurable via CURATOR_STRONG_ROUTE_WAIT_S.
@@ -708,6 +750,61 @@ def provider_wait(message: dict[str, Any] | None, now: float) -> str:
     return text if max(until, parse_reset(text, now) or 0.0) - now > PROVIDER_WAIT_S else ""
 
 
+def has_first_token(message: dict[str, Any] | None) -> bool:
+    """True when the message has recorded a first token time."""
+    if not isinstance(message, dict):
+        return False
+    time_data = message.get("time")
+    if not isinstance(time_data, dict):
+        return False
+    return isinstance(time_data.get("firstToken"), (int, float))
+
+
+def message_is_complete(message: dict[str, Any] | None) -> bool:
+    """True when the newest message is already complete (not still streaming)."""
+    if not isinstance(message, dict):
+        return False
+    time_data = message.get("time")
+    if isinstance(time_data, dict):
+        completed = time_data.get("completed")
+        if isinstance(completed, (int, float)) and completed > 0:
+            return True
+    finish = message.get("finish")
+    return isinstance(finish, str) and bool(finish.strip())
+
+
+def reasoning_only_secs(message: dict[str, Any] | None, now: float) -> float | None:
+    """Seconds an incomplete assistant turn has streamed only reasoning parts.
+
+    Returns ``None`` when the message is complete, has any non-reasoning part
+    (text or tool call), or lacks a numeric start timestamp (keeping synthetic
+    timestamp-less test stubs untouched).
+    """
+    if not isinstance(message, dict) or message_is_complete(message):
+        return None
+    parts = message_parts(message)
+    if not parts:
+        return None
+    if any(str(part.get("type") or "") != "reasoning" for part in parts):
+        return None
+    newest_time = parts[-1].get("time")
+    if isinstance(newest_time, dict):
+        completed = newest_time.get("completed")
+        if isinstance(completed, (int, float)) and completed > 0:
+            return None
+    start_ms = None
+    first_part_time = parts[0].get("time")
+    if isinstance(first_part_time, dict):
+        start_ms = first_part_time.get("created")
+    if not isinstance(start_ms, (int, float)) or start_ms <= 0:
+        msg_time = message.get("time")
+        if isinstance(msg_time, dict):
+            start_ms = msg_time.get("firstToken") or msg_time.get("created")
+    if not isinstance(start_ms, (int, float)) or start_ms <= 0:
+        return None
+    return max(0.0, now - float(start_ms) / 1000.0)
+
+
 def first_word_wait_s(message: dict[str, Any] | None, now: float) -> float:
     """Calculate the wait time for a model's first word.
 
@@ -790,11 +887,13 @@ class StallWatchdog:
         *,
         stall_secs: int = STALL_SECS,
         tool_max_secs: int = TOOL_MAX_SECS,
+        reasoning_max_secs: int = MAX_REASONING_ONLY_S,
     ) -> None:
         self.client = client
         self.clock = clock
         self.stall_secs = stall_secs
         self.tool_max_secs = tool_max_secs
+        self.reasoning_max_secs = reasoning_max_secs
         self.last_fingerprint = ""
         self.last_change = clock()
         self.checked = False
@@ -805,12 +904,20 @@ class StallWatchdog:
         self.saw_output = False
         #: The last message a continued session already had: not this model's.
         self.baseline = ""
+        #: Set when a model produced a first token but then went silent with no
+        #: tool running. The supervisor treats this as a slow/frozen route.
+        self.frozen_after_first_token = False
+        #: Set when a single reasoning-only turn exceeds ``reasoning_max_secs``
+        #: without emitting any text or tool call (endless thinking spiral).
+        self.reasoning_loop = False
 
     def reset(self) -> None:
         self.last_fingerprint = ""
         self.last_change = self.clock()
         self.checked = False
         self.saw_output = False
+        self.frozen_after_first_token = False
+        self.reasoning_loop = False
 
     def read_message(self, session_id: str, cwd: str) -> dict[str, Any] | None:
         return self.client.last_message(session_id, cwd=cwd)
@@ -840,6 +947,29 @@ class StallWatchdog:
             self.last_change = now
             self.checked = False
             return WatchDecision.PROGRESS
+        reasoning_secs = reasoning_only_secs(message, now)
+        if (
+            self.reasoning_max_secs > 0
+            and self.saw_output
+            and fingerprint != self.baseline
+            and reasoning_secs is not None
+            and reasoning_secs >= self.reasoning_max_secs
+        ):
+            diagnosis = message_diagnosis(message, now)
+            diagnosis["quiet_s"] = now - self.last_change
+            diagnosis["running_shell_tool_secs"] = None
+            diagnosis["reasoning_only_secs"] = round(reasoning_secs, 1)
+            self.reasoning_loop = True
+            self.frozen_after_first_token = False
+            self._last_diagnosis = Diagnosis(
+                session_id=session_id,
+                fingerprint=fingerprint,
+                quiet_s=now - self.last_change,
+                running_shell_tool_secs=None,
+                running_task_age=diagnosis.get("running_task_age"),
+                evidence=diagnosis,
+            )
+            return WatchDecision.STALL
         live = self._live_activity(session_id)
         if live is not None and live > self.last_change:
             # Streaming output the stored message does not show yet (a long
@@ -849,7 +979,14 @@ class StallWatchdog:
             self.saw_output = True
             return WatchDecision.PROGRESS
         quiet = now - self.last_change
-        if quiet < self.stall_secs:
+        frozen_after_first_token = (
+            quiet >= POST_FIRST_TOKEN_STALL_S
+            and self.saw_output
+            and fingerprint != self.baseline
+            and has_first_token(message)
+            and not message_is_complete(message)
+        )
+        if quiet < self.stall_secs and not frozen_after_first_token:
             return WatchDecision.PROGRESS
         diagnosis = message_diagnosis(message, now)
         tool_secs = running_shell_tool_secs(message, now)
@@ -870,6 +1007,8 @@ class StallWatchdog:
                 self.last_background_secs = background
                 return WatchDecision.EXEMPT_TOOL
         # A running subagent stuck on 429s is a stall, not a long task.
+        frozen = frozen_after_first_token and quiet < self.stall_secs
+        self.frozen_after_first_token = frozen
         self._last_diagnosis = Diagnosis(
             session_id=session_id,
             fingerprint=fingerprint,
@@ -878,7 +1017,7 @@ class StallWatchdog:
             running_task_age=diagnosis.get("running_task_age"),
             evidence=diagnosis,
         )
-        if self.checked:
+        if self.checked or frozen:
             return WatchDecision.STALL
         self.checked = True
         return WatchDecision.CHECK
@@ -1308,10 +1447,11 @@ def detect_weak_model_artifacts(diff_text: str, report: WorkerReport | None = No
         if _bracket_balance(code_added) != _bracket_balance(removed):
             findings.append("half_copied_block_unbalanced_brackets")
     if report is not None:
-        only_tests = bool(report.test_counts) and not report.files_changed
+        has_real_diff = bool((diff_text or "").strip()) or bool(files)
+        only_tests = bool(report.test_counts) and not report.files_changed and not has_real_diff
         if only_tests and not report.checklist_accounted():
             findings.append("empty_report_claims_success_after_running_tests")
-        if not report.files_changed and report.ended_because == "complete":
+        if not report.files_changed and not has_real_diff and report.ended_because == "complete":
             findings.append("no_files_changed_claims_complete")
     return findings
 
@@ -1343,6 +1483,8 @@ class SupervisorConfig:
     #: Threshold for detecting slow first word on a queued route (default 90 seconds).
     slow_first_word_s: int = SLOW_FIRST_WORD_S
     steady_first_word_s: int = STEADY_FIRST_WORD_S
+    #: Ceiling on a single reasoning-only turn with zero text or tool calls.
+    max_reasoning_only_s: int = MAX_REASONING_ONLY_S
 
 
 def _env_int(name: str, default: int) -> int:
@@ -1382,6 +1524,7 @@ def supervisor_config_from_env() -> SupervisorConfig:
         subsequent_gap_s=_env_int("CURATOR_SUBSEQUENT_GAP_S", SUBSEQUENT_GAP_S),
         slow_first_word_s=_env_int("CURATOR_SLOW_FIRST_WORD_S", SLOW_FIRST_WORD_S),
         steady_first_word_s=_env_int("CURATOR_STEADY_FIRST_WORD_S", STEADY_FIRST_WORD_S),
+        max_reasoning_only_s=_env_int("CURATOR_MAX_REASONING_ONLY_S", MAX_REASONING_ONLY_S),
     )
 
 
@@ -1412,6 +1555,8 @@ class AttemptState:
     continue_session_id: str = ""
     #: Set when the watch loop stops the attempt for repeating itself.
     loop_note: str = ""
+    #: The attempt was ended by the time cap, not by the model or its provider.
+    hit_runtime_cap: bool = False
     #: Set when the watch loop stops the attempt for making no progress.
     nudge_note: str = ""
     #: Set when the watch loop terminates the attempt for no progress (no file change and no commit).
@@ -1420,6 +1565,8 @@ class AttemptState:
     limit_text: str = ""
     #: Set when the attempt ends due to slow first word on a queued route.
     slow_route: bool = False
+    #: Set when the attempt ended due to an endless reasoning-only turn.
+    reasoning_loop: bool = False
     #: The route is currently queued waiting for first words (suppress nudge).
     queued_first_word: bool = False
     #: The submitter-named model for this job (None means any free route).
@@ -1509,6 +1656,9 @@ class Supervisor:
         #: The client of the job this thread runs; other threads use the default one.
         self._job_client = threading.local()
         self._default_harness = harness
+        # Coalesce server-restart recovery across jobs (one event, one start).
+        self._server_restart_lock = threading.Lock()
+        self._server_restart_noted_at = 0.0
         self.harness_for = harness_for
         self.launcher = launcher
         # Per job: sessions its pre-flight interrupted. They belong to earlier
@@ -1523,8 +1673,11 @@ class Supervisor:
         self._checks_running_lock = threading.Lock()
         # The newest session each route's attempts used, for the router's
         # quiesce on a same-route retry: an interrupted session must not keep
-        # writing while the retry starts beside it.
+        # writing while the retry starts beside it. Keyed per (job_id, route_id)
+        # so concurrent jobs sharing a route never steal or abort each other's
+        # sessions; _last_session stays only as a legacy fallback.
         self._last_session: dict[str, tuple[str, str]] = {}
+        self._last_session_by_job: dict[tuple[str, str], tuple[str, str]] = {}
         #: Each running job's ranked routes: a larger one can compact a session.
         self._plans: dict[str, list[PlanEntry]] = {}
         # Per-job state, because parallel online jobs share one supervisor:
@@ -1568,12 +1721,28 @@ class Supervisor:
     def harness(self, client: HarnessClient) -> None:
         self._default_harness = client
 
+    def _own_last_session(self, job_id: str, entry: PlanEntry, worktree: str) -> str:
+        """Last session id recorded for this job/worktree on this route, never another job's."""
+        if entry.last_session_id and (not entry.last_worktree or entry.last_worktree == worktree):
+            return entry.last_session_id
+        by_job = self._last_session_by_job.get((job_id, entry.route_id))
+        if by_job is not None and (not by_job[1] or by_job[1] == worktree):
+            return str(by_job[0])
+        legacy = self._last_session.get(entry.route_id)
+        if legacy is not None and legacy[1] == worktree:
+            return str(legacy[0])
+        return ""
+
     def interrupt_last_session(self, entry: PlanEntry) -> None:
-        """Interrupt the session a retrying route left behind (router quiesce)."""
-        record = self._last_session.get(entry.route_id)
-        if record is None:
+        """Interrupt the session a retrying route left behind (router quiesce).
+
+        Never falls back to the route-global ``_last_session`` map: when two
+        concurrent jobs share a multi-slot route and Job B fails before opening
+        its own session, interrupting the route-global entry would abort Job A.
+        """
+        if not entry.last_session_id:
             return
-        session_id, worktree = record
+        session_id, worktree = entry.last_session_id, entry.last_worktree
         # Quiesce is best effort: a retry proceeds whether or not the leftover
         # session could be stopped.
         with contextlib.suppress(Exception):
@@ -2147,9 +2316,39 @@ class Supervisor:
             # leave it alone.
             return {"job_id": job_id, "state": state, "wip_commit_sha": None, "interrupted": False}
 
+        # If a user already requested cancellation, finalize it as cancelled
+        # instead of committing a WIP or resurrecting it back to queued.
+        if state == "cancelling":
+            attempt = self.store.fetchone(
+                "SELECT id, process_group, session_id FROM attempts WHERE job_id=? AND ended_at IS NULL"
+                " ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                (job_id,),
+            )
+            session_id = str(attempt["session_id"]) if attempt and attempt.get("session_id") else None
+            pgid = str(attempt["process_group"]) if attempt and attempt.get("process_group") else None
+            self.maintenance_stopping.add(job_id)
+            interrupter = threading.Thread(target=self._interrupt_quietly, args=(session_id, worktree), daemon=True)
+            interrupter.start()
+            self._signal_process_group(pgid, signal.SIGTERM)
+            while pgid and process_group_alive(pgid) and self.clock() < deadline - 2.0:
+                self.sleep(0.2)
+            if pgid and process_group_alive(pgid):
+                self._signal_process_group(pgid, signal.SIGKILL)
+                self.sleep(0.5)
+            interrupter.join(timeout=max(0.0, deadline - 1.0 - self.clock()))
+            self.store.execute(
+                "UPDATE attempts SET ended_at=?, exit_code=-1, error_class='cancelled', result_class='cancelled'"
+                " WHERE job_id=? AND ended_at IS NULL",
+                (now_iso, job_id),
+            )
+            self._set_state(job_id, "cancelled")
+            self.emit(job_id, "CANCELLED", {"job_id": job_id, "reason": "cancelled during maintenance drain"})
+            return {"job_id": job_id, "state": "cancelled", "wip_commit_sha": None, "interrupted": True}
+
         # (a) Mark the running attempt with its own maintenance flag.
         attempt = self.store.fetchone(
-            "SELECT id, process_group, session_id FROM attempts WHERE job_id=? AND ended_at IS NULL ORDER BY attempt_number DESC LIMIT 1",
+            "SELECT id, process_group, session_id FROM attempts WHERE job_id=? AND ended_at IS NULL"
+            " ORDER BY started_at DESC, rowid DESC LIMIT 1",
             (job_id,),
         )
         session_id = str(attempt["session_id"]) if attempt and attempt.get("session_id") else None
@@ -2175,7 +2374,7 @@ class Supervisor:
                 git = self.git(worktree)
                 if git.status_porcelain():
                     wip_commit_sha = git.commit(
-                        "WIP: maintenance interrupt",
+                        MAINTENANCE_WIP_SUBJECT,
                         "Curator <curator@localhost>",
                     )
             except Exception:
@@ -2500,6 +2699,12 @@ class Supervisor:
         """Run the ranked plan until one route finishes, or all fall through."""
         requested = getattr(getattr(selection, "constraints", None), "requested_native_id", None)
         self._requested_native_id_by_job[job_id] = requested
+        demoted_remote_ids = (
+            self._recently_slow()
+            | self._rarely_finishing()
+            | self._recently_looping()
+            | self._recently_silent()
+        ) - {requested}
         remaining = self._demote_silent_routes(job_id, self.router.build_plan(selection), keep=requested)
         fallthroughs: list[dict[str, Any]] = []
         attempts = 0
@@ -2508,6 +2713,9 @@ class Supervisor:
         throttled_groups: set[str] = set()
         carry_fixup: list[str] | None = None
         remaining = self._fitting_first(job, remaining, keep=requested)
+        both = self.harness_for("opencode") if self.harness_for else None
+        if str(job.get("harness") or "") == "pi" and hasattr(both, "takes_pi"):
+            remaining = [entry for entry in remaining if both.takes_pi(entry.native_id)]
         self._plans[job_id] = [*remaining]
         # Capacity/exhaustion tracking for LOCAL_LAST:
         # - EXHAUSTED: quota_exhausted, unavailable, paid_only, too_large, safety_blocked, cooldown > threshold
@@ -2518,6 +2726,9 @@ class Supervisor:
         busy_skips = 0
         exhausted_fallthroughs = 0
         busy_fallthroughs = 0
+        remote_fallthroughs = 0
+        remote_try_limit = local_fallback_remote_tries()
+        local_promoted = False
         soonest_cooldown_s = float("inf")
         local_waits = 0  # local models left alone because another one is in memory
         attempted_routes = 0
@@ -2545,6 +2756,46 @@ class Supervisor:
                 back = self._ask_again(job_id, passed_over)
                 remaining = [*back, *remaining]
                 throttled_groups.clear()
+            if not local_promoted and remaining:
+                # Balanced local fallback: keep healthy remote routes first, but do not
+                # burn 20+ minutes walking through demoted slow/silent remote models or an
+                # endless chain of failing remote routes when the household's warm local
+                # model is already loaded in VRAM.
+                remaining_remotes = [
+                    e for e in remaining if str(e.route.get("privacy_class") or "") != "local"
+                ]
+                if remaining_remotes:
+                    only_demoted_left = all(e.native_id in demoted_remote_ids for e in remaining_remotes)
+                    hit_remote_cap = remote_try_limit > 0 and remote_fallthroughs >= remote_try_limit
+                    if only_demoted_left or hit_remote_cap:
+                        household = household_chat_models()
+                        warm_idx = next(
+                            (
+                                idx
+                                for idx, cand in enumerate(remaining)
+                                if str(cand.route.get("privacy_class") or "") == "local"
+                                and (household is None or cand.native_id.split("/", 1)[-1] in household)
+                            ),
+                            None,
+                        )
+                        if warm_idx is not None:
+                            warm = remaining.pop(warm_idx)
+                            remaining.insert(0, warm)
+                            local_promoted = True
+                            why_local = (
+                                "only demoted remote routes left"
+                                if only_demoted_left
+                                else f"after {remote_fallthroughs} remote fallthroughs"
+                            )
+                            self.emit(
+                                job_id,
+                                "LOCAL_FALLBACK_PROMOTED",
+                                {
+                                    "native_id": warm.native_id,
+                                    "remote_fallthroughs": remote_fallthroughs,
+                                    "reason": why_local,
+                                },
+                            )
             if not remaining:
                 break
             entry = remaining.pop(0)
@@ -2679,17 +2930,29 @@ class Supervisor:
                     if not is_local_route:
                         passed_over.append(entry)
                     continue
-            # LOCAL_LAST: a remote route not tried yet goes first. One that is busy or
+            # LOCAL_LAST: a healthy remote route not tried yet goes first. One that is busy or
             # cooling down is not waited for. Exceptions: a vision question for the
-            # local vision model, and the model the job asks for by name.
+            # local vision model, the model the job asks for by name, or when balanced
+            # local fallback has promoted the warm local model ahead of demoted/failing tail routes.
             named = entry.native_id == requested
             if is_local_route and not named and not (job.get("needs_vision") and entry.route.get("vision")):
                 # A model our own jobs show to be faster than the next online one stays in front.
-                online = next((e for e in remaining if str(e.route.get("privacy_class") or "") != "local"), None)
-                if online is not None and not local_is_faster(track, entry.native_id, online.native_id):
-                    self.router.release(entry)
-                    remaining.append(entry)
-                    continue
+                # Once balanced fallback promoted this warm local model (or only demoted remote
+                # routes remain), do not push it back behind the failing remote tail.
+                if not local_promoted:
+                    online = next(
+                        (
+                            e
+                            for e in remaining
+                            if str(e.route.get("privacy_class") or "") != "local"
+                            and e.native_id not in demoted_remote_ids
+                        ),
+                        None,
+                    )
+                    if online is not None and not local_is_faster(track, entry.native_id, online.native_id):
+                        self.router.release(entry)
+                        remaining.append(entry)
+                        continue
                 # Loading another model would throw out the one the household talks to: its voice
                 # assistant then waits a minute for each answer. Only that one is used.
                 household = household_chat_models()
@@ -2713,6 +2976,13 @@ class Supervisor:
                     # cumulative per route, and adding it again on every retry
                     # counted one attempt several times over.
                     attempts += entry.attempt_numbers - attempts_before
+                    if self._refused_pi(job, entry, outcome):
+                        # Nothing is wrong with the model, only not with Pi: no cooldown, no limit noted.
+                        attempts -= entry.attempt_numbers - attempts_before
+                        entry.attempt_numbers = attempts_before
+                        if getattr(self.harness, "for_model", None):
+                            continue
+                        break
                     directive = self.router.directive(outcome, entry)
                     if directive is Directive.DONE:
                         # Record the success (and clear any stale cooldown) so
@@ -2752,6 +3022,10 @@ class Supervisor:
                                 # between the DB update and the next attempt resumes at this step.
                                 new_step = current_step + 1
                                 commit_sha = str(outcome.terminal.evidence.get("commit_sha") or "")
+                                # Remove the previous step's report.json so the next step
+                                # cannot pass verification by reusing stale completion evidence.
+                                with contextlib.suppress(OSError):
+                                    worker_report_path(job).unlink()
                                 self.store.execute(
                                     "UPDATE jobs SET step=?, updated_at=? WHERE id=? AND step=?",
                                     (new_step, utc_now_iso(), job_id, current_step),
@@ -2767,6 +3041,7 @@ class Supervisor:
                                     "STEP_ADVANCED",
                                     {
                                         "job_id": job_id,
+                                        "native_id": entry.native_id,
                                         "new_step": persisted_step,
                                         "old_step": current_step,
                                         "total_steps": total_steps,
@@ -2779,8 +3054,7 @@ class Supervisor:
                                 # just used and launch the next attempt right here.
                                 carry_session = str(outcome.terminal.evidence.get("session_id") or "")
                                 if not carry_session:
-                                    last = self._last_session.get(entry.route_id)
-                                    carry_session = str(last[0]) if last else ""
+                                    carry_session = self._own_last_session(job_id, entry, worktree)
                                 carry_why = (
                                     f"step {current_step} of {total_steps} is committed"
                                     + (f" ({commit_sha[:12]})" if commit_sha else "")
@@ -2806,6 +3080,23 @@ class Supervisor:
                             "fallthroughs": fallthroughs,
                         }
                     if directive is Directive.RETRY_SAME:
+                        if self._is_server_restart_transport(outcome):
+                            sid = str((outcome.terminal.evidence or {}).get("session_id") or "")
+                            if not sid:
+                                sid = self._own_last_session(job_id, entry, job.get("worktree") or "")
+                            restarted = self._recover_server_restart_once(job_id)
+                            cut = self._cutoff_command_for(sid, job.get("worktree") or "")
+                            carry_why = "the opencode server restarted"
+                            if cut:
+                                carry_why = f"{carry_why}; this command was cut off, run it again: {cut}"
+                            else:
+                                carry_why = f"{carry_why}; this command was cut off, run it again: (unknown - run git status and continue)"
+                            carry_session = sid
+                            self.router.quiesce(entry)
+                            if not restarted:
+                                entry.transport_retries += 1
+                                self.router.pause(entry.transport_retries)
+                            continue
                         # If this job was resumed after a restart and this is the first
                         # transport error, forgive it (don't count towards retry limit).
                         # The OpenCode server may still be starting up.
@@ -2843,6 +3134,8 @@ class Supervisor:
                     # SLOW_FIRST_WORD: rotate to next route without counting against limits.
                     # The route is already cooled with 15-minute cooldown.
                     if outcome.terminal.error_class == "slow_first_word":
+                        if str(entry.route.get("privacy_class") or "") != "local":
+                            remote_fallthroughs += 1
                         attempts -= entry.attempt_numbers - attempts_before
                         entry.attempt_numbers = attempts_before
                         carry_session = str((outcome.terminal.evidence or {}).get("session_id") or "")
@@ -2936,9 +3229,12 @@ class Supervisor:
                                 "verification_reasons": reasons,
                             }
                     if classification in THROTTLE_SCOPE_STATES:
-                        remaining, skipped = rotate_after_throttle(remaining, entry, classification)
+                        detail = str(outcome.terminal.detail or "")
+                        remaining, skipped = rotate_after_throttle(remaining, entry, classification, detail=detail)
                         # Apply throttle at the narrowest proven scope
-                        if classification in {"rate_limited", "capacity_limited", "quota_exhausted", "credit_error"}:
+                        if classification in {"quota_exhausted", "credit_error"} and is_account_wide_exhaustion(detail):
+                            throttled_groups.add(entry.concurrency_group)
+                        elif classification in {"rate_limited", "capacity_limited", "quota_exhausted", "credit_error"}:
                             # Only this model: the others of its service are asked themselves.
                             throttled_groups.add(entry.route_id)
                         elif classification == "auth_error":
@@ -2970,6 +3266,7 @@ class Supervisor:
                     # Track fallthrough classification for LOCAL_LAST
                     is_remote_route = str(entry.route.get("privacy_class") or "") != "local"
                     if is_remote_route:
+                        remote_fallthroughs += 1
                         exhausted_classes = {"quota_exhausted", "unavailable", "paid_only", "too_large", "safety_blocked"}
                         busy_classes = {"capacity_limited", "rate_limited"}
                         if classification in exhausted_classes:
@@ -3042,6 +3339,18 @@ class Supervisor:
             or (job.get("needs_vision") and entry.route.get("vision"))
             for entry in remaining
         )
+
+    def _refused_pi(self, job: dict[str, Any], entry: PlanEntry, outcome: AttemptOutcome) -> bool:
+        """Whether the model does not work with Pi; it is remembered for the next jobs."""
+        both = self.harness_for("opencode") if self.harness_for else None
+        in_pi = str(job.get("harness") or "") == "pi" or (both is self.harness and hasattr(both, "for_model")
+                                                          and both.for_model(entry.native_id) == "pi")
+        detail = outcome.terminal.detail or ""
+        if outcome.terminal.ok or not in_pi or not hasattr(both, "refuse") or not REFUSES_PI.search(detail):
+            return False
+        both.refuse(entry.native_id, detail)
+        self.emit(job["id"], "MODEL_REFUSES_PI", {"native_id": entry.native_id, "detail": detail})
+        return True
 
     def _ask_again(self, job_id: str, entries: list[PlanEntry]) -> list[PlanEntry]:
         """The passed-over models that can take the job after all, in their old order.
@@ -3182,20 +3491,22 @@ class Supervisor:
 
     def _recently_silent(self) -> set[str]:
         """Models that went silent on a job within ``SILENT_MEMORY_S`` and have
-        not finished one since.
+        not finished a job or step since.
 
-        A later finished job (``DONE``) clears the mark: the silence was a bad
-        hour, not the model. Without this a model that finished three jobs in
-        a row was still tried last all day (Dec 2026).
+        A later finished job (``DONE``), completed step (``STEP_ADVANCED``), or
+        verified ``ok`` attempt clears the mark: the silence was a bad hour,
+        not the model. Without this a model that finished three jobs or several
+        multi-step commits in a row was still tried last all day (Dec 2026).
         """
         # Event stamps are wall-clock (Store.append_event), so the window is too.
         since = epoch_to_iso(time.time() - SILENT_MEMORY_S)
         rows = self.store.fetchall(
-            "SELECT type, payload_json FROM job_events WHERE type IN ('SILENT_ROUTE', 'DONE') "
+            "SELECT type, created_at, payload_json FROM job_events "
+            "WHERE type IN ('SILENT_ROUTE', 'DONE', 'STEP_ADVANCED') "
             "AND created_at>=? ORDER BY created_at, rowid",
             (since,),
         )
-        silent: set[str] = set()
+        silent_at: dict[str, str] = {}
         for row in rows:
             try:
                 native_id = json.loads(row["payload_json"] or "{}").get("native_id")
@@ -3203,11 +3514,48 @@ class Supervisor:
                 continue
             if not native_id:
                 continue
+            key = str(native_id)
             if row["type"] == "SILENT_ROUTE":
-                silent.add(str(native_id))
+                silent_at[key] = str(row["created_at"] or "")
             else:
-                silent.discard(str(native_id))
-        return silent
+                silent_at.pop(key, None)
+        if silent_at:
+            marks = ",".join("?" for _ in silent_at)
+            ok_rows = self.store.fetchall(
+                "SELECT r.native_id, MAX(a.ended_at) AS last_ok "
+                "FROM attempts a JOIN routes r ON r.id = a.route_id "
+                f"WHERE a.error_class='ok' AND a.ended_at IS NOT NULL "
+                f"AND a.ended_at>=? AND r.native_id IN ({marks}) "
+                "GROUP BY r.native_id",
+                (since, *sorted(silent_at)),
+            )
+            for row in ok_rows:
+                key = str(row["native_id"] or "")
+                last_ok = str(row["last_ok"] or "")
+                if key in silent_at and last_ok and iso_to_epoch(last_ok) > iso_to_epoch(silent_at[key]):
+                    silent_at.pop(key, None)
+        return set(silent_at)
+
+    def _recently_slow(self) -> set[str]:
+        """Models that made a job wait: twice within a day, or once within ``SLOW_MEMORY_S``.
+
+        A finished job does not clear this, unlike silence: a slow model does finish, hours later.
+        """
+        now = time.time()
+        rows = self.store.fetchall(
+            "SELECT created_at, payload_json FROM job_events WHERE type='SLOW_ROUTE' AND created_at>=?",
+            (epoch_to_iso(now - SILENT_MEMORY_S),),
+        )
+        lately = epoch_to_iso(now - SLOW_MEMORY_S)
+        times: dict[str, int] = {}
+        for row in rows:
+            try:
+                native_id = json.loads(row["payload_json"] or "{}").get("native_id")
+            except (TypeError, ValueError):
+                continue
+            if native_id:
+                times[str(native_id)] = times.get(str(native_id), 0) + (2 if row["created_at"] >= lately else 1)
+        return {native_id for native_id, count in times.items() if count >= 2}
 
     def _rarely_finishing(self) -> set[str]:
         """Models that keep ending a job without finished work.
@@ -3237,6 +3585,48 @@ class Supervisor:
             and sum(ends) * 2 < len(ends)
         }
 
+    def _recently_looping(self) -> set[str]:
+        """Models that keep ending jobs in a tool-call loop.
+
+        Combines live 24h looping fallthrough streaks (for immediate mid-wave
+        protection) with the 7-day scoring ``loop_record`` demotion set so
+        balanced local fallback also treats chronic loopers as demoted tail
+        routes.
+        """
+        demoted: set[str] = set()
+        rows = self.store.fetchall(
+            "SELECT type, payload_json FROM job_events WHERE type IN ('ROUTE_FALLTHROUGH', 'DONE') "
+            "AND created_at>=? ORDER BY created_at, rowid",
+            (epoch_to_iso(time.time() - SILENT_MEMORY_S),),
+        )
+        history: dict[str, list[bool]] = {}
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            finished = row["type"] == "DONE"
+            if payload.get("native_id") and (finished or payload.get("classification") == "looping"):
+                history.setdefault(str(payload["native_id"]), []).append(finished)
+        for native_id, ends in history.items():
+            if (
+                len(ends) >= LOOP_DEMOTE_STREAK
+                and not any(ends[-LOOP_DEMOTE_STREAK:])
+                and sum(ends) * 2 <= len(ends)
+            ):
+                demoted.add(native_id)
+        records = loop_record(self.store)
+        demoted_route_ids = {rid for rid, rec in records.items() if rec.demoted}
+        if demoted_route_ids:
+            marks = ",".join("?" for _ in demoted_route_ids)
+            for row in self.store.fetchall(
+                f"SELECT native_id FROM routes WHERE id IN ({marks})",
+                tuple(sorted(demoted_route_ids)),
+            ):
+                if row["native_id"]:
+                    demoted.add(str(row["native_id"]))
+        return demoted
+
     def _demote_silent_routes(self, job_id: str, plan: list[PlanEntry], keep: str | None = None) -> list[PlanEntry]:
         """The plan with recently silent routes moved last, order otherwise kept.
 
@@ -3246,7 +3636,9 @@ class Supervisor:
         that then sat 30 minutes on a slow one).
         """
         for reason, models in (
+            ("slow at its steps lately", self._recently_slow() - {keep}),
             ("rarely finishes a job", self._rarely_finishing() - {keep}),
+            ("keeps looping on recent jobs", self._recently_looping() - {keep}),
             ("silent on a recent job", self._recently_silent() - {keep}),
         ):
             late = [entry for entry in plan if entry.native_id in models]
@@ -3277,6 +3669,58 @@ class Supervisor:
         )
         return row is not None
 
+    def _is_server_restart_transport(self, outcome: AttemptOutcome) -> bool:
+        """True when the opencode server process is gone (a restart incident)."""
+        detail = str(getattr(outcome.terminal, "detail", "") or "")
+        lowered = detail.lower()
+        if "background service is unresponsive" in lowered:
+            return True
+        try:
+            from .harness import _process_alive, _read_service_json, _service_pid
+
+            service = _read_service_json()
+            pid = _service_pid(service) if service else None
+            return service is not None and not _process_alive(pid)
+        except Exception:
+            return False
+
+    def _recover_server_restart_once(self, job_id: str) -> bool:
+        """Bring the server back and emit one SERVER_RESTARTED event for the incident.
+
+        Returns True only when the server was actually restarted and came back
+        healthy; False when the PID was already alive-but-unresponsive or restart
+        failed so the caller bounds retries and pauses instead of spinning at 0ms.
+        """
+        from .harness import _process_alive, _read_service_json, _service_pid, ensure_opencode_server
+
+        with self._server_restart_lock:
+            service = _read_service_json()
+            pid = _service_pid(service) if service else None
+            if service and _process_alive(pid):
+                return False
+            now = self.clock()
+            if now - self._server_restart_noted_at < 30.0:
+                return bool(ensure_opencode_server(timeout_s=15.0))
+            rows = self.store.fetchall(
+                "SELECT COUNT(*) AS n FROM jobs WHERE state IN ('running','dispatching','awaiting_review')"
+            )
+            affected = int((rows[0]["n"] if rows else 0) or 0)
+            ok = bool(ensure_opencode_server(timeout_s=15.0))
+            self._server_restart_noted_at = self.clock()
+            self.emit(job_id, "SERVER_RESTARTED", {"jobs": affected})
+            return ok
+
+    def _cutoff_command_for(self, session_id: str, worktree: str) -> str:
+        if not session_id:
+            return ""
+        getter = getattr(self.harness, "last_cutoff_command", None)
+        if getter is None:
+            return ""
+        try:
+            return str(getter(session_id, cwd=worktree) or "")
+        except Exception:
+            return ""
+
     def _supervise_attempt(
         self,
         job: dict[str, Any],
@@ -3301,6 +3745,7 @@ class Supervisor:
             self.clock,
             stall_secs=self.config.stall_secs,
             tool_max_secs=self.config.tool_max_secs,
+            reasoning_max_secs=self.config.max_reasoning_only_s,
         )
         verify_fixups = 0
         clarify_fixups = 0
@@ -3408,12 +3853,22 @@ class Supervisor:
                     )
             if state.session_id:
                 # The session a same-route retry must quiesce before relaunching.
+                entry.last_session_id = state.session_id
+                entry.last_worktree = job["worktree"]
+                self._last_session_by_job[(str(job["id"]), entry.route_id)] = (state.session_id, job["worktree"])
                 self._last_session[entry.route_id] = (state.session_id, job["worktree"])
             exit_code = self._exit_code(handle)
-            outcome = self._terminal_result(job, state, exit_code, report_path)
+            with self._keep_leases_alive(job["id"], entry.lease):
+                outcome = self._terminal_result(job, state, exit_code, report_path)
             error_class = outcome.terminal.error_class or ("ok" if outcome.terminal.ok else "unknown")
             if stall_exhausted and state.slow_route:
                 error_class = "slow_first_word"
+            elif stall_exhausted and state.reasoning_loop:
+                error_class = "reasoning_loop"
+            elif restart and state.loop_note:
+                error_class = "looping"
+            elif state.hit_runtime_cap:
+                error_class = "runtime_cap"
             self._close_attempt(job, state, exit_code, error_class)
             if restart and state.nudge_note:
                 entry.nudges += 1
@@ -3424,7 +3879,11 @@ class Supervisor:
                 watchdog.reset()
                 continue
             if restart and state.loop_note:
-                if entry.loop_steers < MAX_LOOP_STEERS:
+                looping_call = state.loop_note.rsplit(" (run ", 1)[0]
+                # Told once and doing the very same thing again: another warning only costs
+                # more time (Dec 2026: 56 loops, nine hours), the next model goes on.
+                if entry.loop_steers < MAX_LOOP_STEERS and looping_call != entry.looping_call:
+                    entry.looping_call = looping_call
                     # Tell the same session what it keeps doing, and go on there.
                     entry.loop_steers += 1
                     self.emit(job["id"], "LOOP_STEERED",
@@ -3438,7 +3897,7 @@ class Supervisor:
                     terminal=TerminalResult(
                         ok=False,
                         error_class="looping",
-                        detail=f"still looping after {MAX_LOOP_STEERS} warnings: {state.loop_note}",
+                        detail=f"still looping after {entry.loop_steers} warnings: {state.loop_note}",
                         evidence={"session_id": state.session_id},
                     ),
                 )
@@ -3674,6 +4133,7 @@ class Supervisor:
                     last_progress_at=last_progress,
                     now=now,
                 )
+                state.hit_runtime_cap = True
                 if not self._halt_attempt(job, state, handle):
                     raise WriterSurvived(job_id)
                 return False, True
@@ -3719,7 +4179,9 @@ class Supervisor:
                         if slow_count == 2 or usual > self.config.steady_first_word_s:
                             plan = self._plans.get(job_id, [])
                             has_other = any(
-                                other.route_id != state.entry.route_id and not other.is_cooling(now)
+                                other.route_id != state.entry.route_id
+                                and other.status == "pending"
+                                and not other.is_cooling(now)
                                 for other in plan
                             )
                             if has_other:
@@ -3826,6 +4288,40 @@ class Supervisor:
                     # killing the client alone leaves the server session alive.
                     if not self._halt_attempt(job, state, handle):
                         raise WriterSurvived(job_id)
+                    if watchdog.reasoning_loop:
+                        # A single uninterrupted reasoning-only turn exceeded its
+                        # ceiling without emitting text or a tool call. Move on
+                        # to the next model instead of burning restarts on the loop.
+                        state.reasoning_loop = True
+                        ev = diagnosis.evidence if diagnosis else {}
+                        self.emit(
+                            job_id,
+                            "REASONING_LOOP",
+                            {
+                                "native_id": state.entry.native_id,
+                                "session_id": state.session_id,
+                                "reasoning_only_secs": ev.get("reasoning_only_secs", self.config.max_reasoning_only_s),
+                            },
+                        )
+                        return False, True
+                    if watchdog.frozen_after_first_token:
+                        # The model started answering but then went silent with no
+                        # tool running. Count it as slow for this model and move on
+                        # to the next model in the same session. No 900s cool-down:
+                        # one frozen answer is counted as slow; repeated slowness is
+                        # what puts a model behind the quick ones.
+                        state.slow_route = True
+                        self.emit(
+                            job_id,
+                            "SLOW_ROUTE",
+                            {
+                                "native_id": state.entry.native_id,
+                                "session_id": state.session_id,
+                                "reason": "frozen_after_first_token",
+                                "quiet_s": round(diagnosis.quiet_s, 1) if diagnosis else 0,
+                            },
+                        )
+                        return False, True
                     if not watchdog.saw_output:
                         # The model never produced a word: a provider that
                         # accepts the request and never streams. A restart
@@ -3965,17 +4461,38 @@ class Supervisor:
             # file change AND no commit, terminate the attempt and fall through to a
             # stronger route. The work on disk is preserved for the next attempt.
             # Skip for exempt job kinds.
+            last_change_at = max(
+                (t for t in (last_commit_at, last_worktree_edit_at) if t is not None),
+                default=None,
+            )
+            still_streaming_grace = (
+                self._streaming(state, now)
+                and now - started < self.config.first_edit_grace_s + NUDGE_STREAMING_GRACE_S
+            )
+            stalled_after_change = (
+                last_change_at is not None
+                and now - last_change_at >= self.config.no_progress_terminate_s
+            )
+            stalled_without_change = (
+                last_change_at is None
+                and not still_streaming_grace
+                and (
+                    now - started >= self.config.first_edit_grace_s + self.config.no_progress_terminate_s
+                    or (
+                        state.entry.nudges >= MAX_NUDGES
+                        and now - last_progress >= self.config.no_progress_terminate_s
+                    )
+                )
+            )
             if (
                 not is_exempt_kind
                 and state.session_id
                 and not state.queued_first_word
-                and last_commit_at is not None
-                and last_worktree_edit_at is not None
-                and now - last_commit_at >= self.config.no_progress_terminate_s
-                and now - last_worktree_edit_at >= self.config.no_progress_terminate_s
+                and (stalled_after_change or stalled_without_change)
                 and not self._busy_with_tool(job_id, state, now)
             ):
-                minutes = int((now - max(last_commit_at, last_worktree_edit_at)) // 60)
+                ref_at = last_change_at if last_change_at is not None else started
+                minutes = int((now - ref_at) // 60)
                 self.emit(
                     job_id,
                     "NO_PROGRESS_TERMINATE",
@@ -3983,8 +4500,10 @@ class Supervisor:
                         "native_id": state.entry.native_id,
                         "session_id": state.session_id,
                         "minutes": minutes,
-                        "last_commit_at": epoch_to_iso(last_commit_at),
-                        "last_worktree_edit_at": epoch_to_iso(last_worktree_edit_at),
+                        "last_commit_at": epoch_to_iso(last_commit_at) if last_commit_at is not None else None,
+                        "last_worktree_edit_at": (
+                            epoch_to_iso(last_worktree_edit_at) if last_worktree_edit_at is not None else None
+                        ),
                         "job_kind": job_kind,
                     },
                 )
@@ -4020,6 +4539,10 @@ class Supervisor:
                 # Keep this job's worktree lease alive while its attempt is
                 # watched; a dead process lets it expire for the next job.
                 self.leases.heartbeat(worktree_lease)
+            if state.entry.lease is not None and self.leases is not None:
+                # Also renew the provider / local:single-gpu slot lease so long
+                # attempts (> LEASE_TTL_S) do not lose their slot to another job.
+                self.leases.heartbeat(state.entry.lease)
             if (now - last_heartbeat) >= self.config.heartbeat_s:
                 self.emit(
                     job_id,
@@ -4031,6 +4554,49 @@ class Supervisor:
                 )
                 last_heartbeat = now
             self._until_next_look(handle)
+
+    @contextlib.contextmanager
+    def _keep_leases_alive(
+        self,
+        job_id: str,
+        route_lease: Any,
+        *,
+        interval_s: float = VERIFY_LEASE_HEARTBEAT_S,
+    ) -> Iterator[None]:
+        """Keep worktree and route leases renewed while verification checks run.
+
+        Long Playwright / build verification checks can run for 10+ minutes
+        after the worker process exits; without periodic heartbeats the leases
+        would silently expire mid-check.
+        """
+        if self.leases is None:
+            yield
+            return
+        active = [lease for lease in (self._worktree_leases.get(job_id), route_lease) if lease is not None]
+        if not active:
+            yield
+            return
+
+        def _beat() -> None:
+            for lease in active:
+                with contextlib.suppress(Exception):
+                    self.leases.heartbeat(lease)
+
+        _beat()
+        stop = threading.Event()
+        wait_s = max(0.05, float(interval_s))
+
+        def _loop() -> None:
+            while not stop.wait(wait_s):
+                _beat()
+
+        thread = threading.Thread(target=_loop, name="verify-lease-heartbeat", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join(timeout=2.0)
 
     def _until_next_look(self, handle: Any) -> None:
         """Wait for the next look at a run, but no longer than it lasts: the next model starts at once."""
@@ -4280,11 +4846,21 @@ class Supervisor:
                 ),
                 log_tail=log_tail,
             )
+        head_sha = ""
+        try:
+            head_sha = str(self.git(job["worktree"]).head() or "")
+        except Exception:
+            head_sha = ""
         return AttemptOutcome(
             exit_code=exit_code,
             terminal=TerminalResult(
                 ok=True,
-                evidence={"report": report.as_dict() if report else {}, "worktree": job["worktree"]},
+                evidence={
+                    "report": report.as_dict() if report else {},
+                    "worktree": job["worktree"],
+                    "commit_sha": head_sha,
+                    "session_id": state.session_id,
+                },
             ),
             log_tail=log_tail,
         )
@@ -4377,14 +4953,38 @@ class Supervisor:
 
         commits = git.commits_since(base_sha)
         head = git.head()
+        # The folder's cleanliness is needed both for the commits decision below
+        # and for the later dirty-tree rejection; compute it once.
+        dirty = git.status_porcelain()
         if not commits:
-            reasons.append("no new commit since base_sha: exit zero without a commit is not done")
-        elif report is not None and report.commit_sha and not any(
-            sha.startswith(report.commit_sha) or report.commit_sha.startswith(sha) for sha in [str(head), *commits]
-        ):
-            # An earlier commit of this job is fine: Curator itself commits on top when it
-            # restarts, and HEAD is what gets checked and reviewed.
-            reasons.append(f"reported commit {report.commit_sha[:12]} is not HEAD {str(head)[:12]}")
+            # Point 11: accept a job without own commits vs base_sha when the
+            # report accounts for every brief item and names passed test counts,
+            # the folder is clean, the branch has its own work vs the base
+            # BRANCH, and Curator's own checks pass on HEAD (checked below).
+            # A job that did nothing on a branch without own work is still refused.
+            if dirty or not branch_has_own_commits_vs_base(git._git_or_none):
+                reasons.append("no new commit since base_sha: exit zero without a commit is not done")
+        elif report is not None and report.commit_sha:
+            head_str = str(head) if head else ""
+            matches = any(
+                sha.startswith(report.commit_sha) or report.commit_sha.startswith(sha)
+                for sha in [head_str, *commits]
+            )
+            # A mistyped hash tail is not a reason when the first 7 chars
+            # agree with HEAD, and a hash that is not a real commit in this
+            # repository at all is not a reason either. A commit that HEAD
+            # contains (it is part of this job's history) is not a reason
+            # either. HEAD is what gets checked and reviewed. Only a
+            # reported hash that IS another real commit which HEAD does not
+            # contain is still a reason.
+            if not matches and not (
+                head_str and report.commit_sha[:7] == head_str[:7]
+            ) and git._git_or_none("cat-file", "-t", report.commit_sha) is not None and not (
+                head_str and git._git_or_none("merge-base", "--is-ancestor", report.commit_sha, head_str) is not None
+            ):
+                reasons.append(
+                    f"reported commit {report.commit_sha[:12]} is not HEAD {head_str[:12]}"
+                )
 
         judged = self._commit_sent_back(str(job["id"]))
         if commits and judged and judged == str(head):
@@ -4394,7 +4994,24 @@ class Supervisor:
                 " commit a test that shows it"
             )
 
-        dirty = git.status_porcelain()
+        if commits and head and self._head_subject(worktree).strip() == MAINTENANCE_WIP_SUBJECT:
+            reasons.append(
+                "HEAD is still a 'WIP: maintenance interrupt' commit from a curator restart:"
+                " finish the work and replace or follow it with a real commit"
+            )
+
+        if commits and head and int(job.get("step") or 1) > 1:
+            last_step_row = self.store.fetchone(
+                "SELECT json_extract(payload_json, '$.commit_sha') AS sha FROM job_events"
+                " WHERE job_id=? AND type='STEP_ADVANCED' ORDER BY sequence DESC LIMIT 1",
+                (str(job["id"]),),
+            )
+            prev_step_sha = str((last_step_row or {}).get("sha") or "")
+            if prev_step_sha and prev_step_sha == str(head):
+                reasons.append(
+                    "nothing was committed since the previous step completed: commit the changes for this step"
+                )
+
         if dirty:
             reasons.append(f"worktree is not clean: {len(dirty)} changed paths (explain or commit them)")
 
@@ -4424,7 +5041,11 @@ class Supervisor:
         # A log tail that stopped on a context limit or a failed compaction.
         # Matched precisely: a healthy log that merely mentions compressing
         # something is not evidence of a context failure.
-        if CONTEXT_LIMIT_RE.search(log_tail or ""):
+        # Dec 2026: 35 finished jobs were sent back because a tool or a changed
+        # file merely spoke of compression. A worker that committed and reported
+        # its end was not stopped by its context.
+        ended_well = bool(commits) and report is not None and report.ended_because == "complete"
+        if not ended_well and CONTEXT_LIMIT_RE.search(log_tail or ""):
             reasons.append("worker stopped on a context limit or compression")
 
         # Run project-defined checks from .curator/checks.json at BASE commit
@@ -4595,6 +5216,12 @@ class Supervisor:
     def _session_for(self, job: dict[str, Any], entry: PlanEntry, wanted: str) -> tuple[str, str]:
         """The session this launch continues, or "" and the reason for a new one."""
         session = wanted or self._resumable_session(job)
+        chooser = getattr(self.harness, "for_model", None)
+        if session and chooser and self.harness.holder(session) != chooser(entry.native_id):
+            # Neither harness can open a session of the other: on in the newest one of its own, with the notes.
+            session = self._resumable_session(job, held_by=chooser(entry.native_id))
+            if not session:
+                return "", f"{entry.native_id} runs in another harness, which cannot open the earlier session"
         if not session:
             return "", "there is no earlier session that can still be opened"
         tries = self.store.fetchall(
@@ -4616,6 +5243,10 @@ class Supervisor:
         size = self._session_size(job, session)
         said_too_large = bool(tries) and tries[0]["error_class"] == "too_large"
         if not said_too_large and self._holds(entry, size):
+            changed_hands = bool(tries) and tries[0]["route_id"] != entry.route_id
+            if changed_hands and size and size > LARGE_SESSION_TOKENS:
+                copy, _why = self._smaller_copy(job, entry, session, size)
+                return copy or session, ""
             return session, ""
         return self._smaller_copy(job, entry, session, size)
 
@@ -4634,10 +5265,13 @@ class Supervisor:
 
         The session itself has no limit: a small model waits its turn instead
         of shrinking it. The model the job names and the local ones keep their place.
+        A history over ``LARGE_SESSION_TOKENS`` is compacted on the way and does not count.
         """
         size = self._session_size(job, self._resumable_session(job))
         if not size:
             return plan
+        if size > LARGE_SESSION_TOKENS:
+            size = COMPACTED_TOKENS  # it changes hands as a compacted copy, so its size must not choose the model
         movable = [
             index for index, entry in enumerate(plan)
             if entry.native_id != keep and str(entry.route.get("privacy_class") or "") != "local"
@@ -4647,6 +5281,10 @@ class Supervisor:
         for index, entry in zip(movable, ordered, strict=True):
             result[index] = entry
         return result
+
+    def _same_harness(self, entry: PlanEntry, session: str) -> bool:
+        chooser = getattr(self.harness, "for_model", None)
+        return chooser is None or self.harness.holder(session) == chooser(entry.native_id)
 
     def _smaller_copy(
         self, job: dict[str, Any], entry: PlanEntry, session: str, size: int | None
@@ -4658,9 +5296,21 @@ class Supervisor:
         now = self.clock()
         able = [
             other for other in self._plans.get(str(job["id"]), [])
-            if self._holds(other, size) and not other.is_cooling(now) and other.route_id != entry.route_id
+            if self._holds(other, size)
+            and not other.is_cooling(now)
+            and not is_route_cooling(self.store, other.route_id, now)
+            and other.route_id != entry.route_id
             and str(other.route.get("privacy_class") or "") != "local"
+            and self._same_harness(other, session)
         ]
+        if self.leases is not None and able:
+            def _group_busy(candidate: PlanEntry) -> bool:
+                group = candidate.concurrency_group
+                if not group:
+                    return False
+                return len(self.leases.live_leases(group, now_epoch=now)) >= self.leases.capacity(group)
+
+            able.sort(key=_group_busy)
         if self._holds(entry, size):
             able.append(entry)
         for helper in able[:COMPACT_TRIES]:
@@ -4712,12 +5362,15 @@ class Supervisor:
             log.warning("could not write the earlier sessions of job %s: %s", job["id"], exc)
             return None
 
-    def _resumable_session(self, job: dict[str, Any]) -> str:
+    def _resumable_session(self, job: dict[str, Any], held_by: str = "") -> str:
         """The newest session of this job that is still in the worktree.
 
         A job that has none yet goes on in the session of the job before it in
         the same worktree: a sent-back or follow-up job knows the code already.
+        ``held_by`` asks for the newest one of that harness.
         """
+        if held_by:
+            return self._newest_session_of(job, held_by)
         row = self.store.fetchone(
             "SELECT session_id FROM attempts WHERE job_id=? AND session_id IS NOT NULL"
             " ORDER BY started_at DESC LIMIT 1",
@@ -4738,6 +5391,18 @@ class Supervisor:
         except Exception:  # a session we cannot see is one we cannot continue
             return ""
         return session if session in alive else ""
+
+    def _newest_session_of(self, job: dict[str, Any], held_by: str) -> str:
+        rows = self.store.fetchall(
+            "SELECT session_id FROM attempts WHERE job_id=? AND session_id IS NOT NULL ORDER BY started_at DESC", (job["id"],)
+        )
+        mine = [str(row["session_id"]) for row in rows if self.harness.holder(str(row["session_id"])) == held_by]
+        try:
+            alive = {raw_session_id(raw) for raw in self.harness.list_sessions(cwd=job["worktree"])
+                     if session_directory(raw) == canonical(job["worktree"])}
+        except Exception:  # a session we cannot see is one we cannot continue
+            return ""
+        return next((session for session in mine if session in alive), "")
 
     def _job_session_ids(self, job: dict[str, Any], extra: str = "") -> list[str]:
         """Session IDs this job's own attempts used, never counted as writers."""

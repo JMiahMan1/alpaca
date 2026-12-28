@@ -91,13 +91,18 @@ def failing_reviewers(store: Any) -> set[str]:
 
     They stay usable, behind the others. A launch fault (``OSError``) is ours, not the model's, and a
     full provider says nothing about the model either: its route rests as long as it said.
+    Repeated silent hangs (``no word from it``) DO count so chronically stalling routes drop behind
+    responsive ones instead of burning 3 minutes at the front of every review.
     """
     rows = store.fetchall(
         "SELECT json_extract(payload_json, '$.reviewer_model') AS model,"
         " SUM(type='AI_REVIEW_FALLBACK') AS failed, SUM(type<>'AI_REVIEW_FALLBACK') AS answered FROM job_events"
         " WHERE type IN ('AI_REVIEW_FALLBACK', 'AI_REVIEW_APPROVED', 'AI_REVIEW_FINDINGS', 'AI_REVIEW_WEAK')"
-        " AND created_at>=? AND COALESCE(json_extract(payload_json, '$.reason'), '')"
-        " NOT IN ('OSError', 'rate_limited', 'capacity_limited', 'quota_exhausted') GROUP BY model",
+        " AND created_at>=?"
+        " AND (COALESCE(json_extract(payload_json, '$.reason'), '')"
+        "      NOT IN ('OSError', 'rate_limited', 'capacity_limited', 'quota_exhausted')"
+        "      OR LOWER(COALESCE(json_extract(payload_json, '$.detail'), '')) LIKE '%no word from it%')"
+        " GROUP BY model",
         (epoch_to_iso(time.time() - 86400),),
     )
     return {str(r["model"]) for r in rows if r["failed"] >= REVIEWER_FAILS_MIN and r["failed"] > r["answered"]}
@@ -308,8 +313,34 @@ def author_models(curator: Any, job: dict[str, Any]) -> set[str]:
     return models or {_author_model(curator, job)} - {""}
 
 
+def _finishing_author_models(curator: Any, job: dict[str, Any]) -> set[str]:
+    """Models that actually reached DONE since the last review.
+
+    Used only as a deadlock-breaker when every non-author reviewer has already
+    been tried or is cooling: a model that only emitted a HEARTBEAT before
+    falling through can still provide an independent review, while the model
+    that actually finished the work never reviews itself.
+    """
+    store = getattr(curator, "store", None)
+    if store is not None and job.get("id"):
+        rows = store.fetchall(
+            "SELECT DISTINCT json_extract(payload_json, '$.native_id') AS native_id FROM job_events"
+            " WHERE job_id=? AND type='DONE' AND sequence > COALESCE((SELECT MAX(sequence)"
+            " FROM job_events WHERE job_id=? AND type='AI_REVIEW_FINDINGS'), 0)",
+            (job["id"], job["id"]),
+        )
+        done_models = {str(row["native_id"]) for row in rows if row["native_id"]}
+        if done_models:
+            return done_models
+    return {_author_model(curator, job)} - {""}
+
+
 def rank_reviewer_routes(
-    curator: Any, job: dict[str, Any], *, limit: int = MAX_REVIEWER_ATTEMPTS
+    curator: Any,
+    job: dict[str, Any],
+    *,
+    limit: int = MAX_REVIEWER_ATTEMPTS,
+    exclude_route_ids: set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Rank independent reviewer candidates for one job by review rating.
 
@@ -360,6 +391,9 @@ def rank_reviewer_routes(
 
     # One cooling query for the whole set, not one per route.
     cooling_route_ids = set(get_cooling_routes(curator.store))
+    excluded_ids = {str(rid) for rid in (exclude_route_ids or ()) if rid}
+    if excluded_ids:
+        cooling_route_ids |= excluded_ids
 
     try:
         selection = select(
@@ -399,9 +433,14 @@ def rank_reviewer_routes(
 
     # Last-resort scan so a test-only catalog still gets reviewers when the
     # full policy chain returned nothing. When the job is private, never return
-    # a hosted route.
+    # a hosted route. Respect cooling/excluded and disabled routes so cooling
+    # providers are not hammered every recovery tick.
     if not candidates:
         for route in routes:
+            if route.get("enabled") is False:
+                continue
+            if str(route.get("id") or "") in cooling_route_ids:
+                continue
             if privacy == "private" and str(route.get("privacy_class") or "") != "local":
                 continue
             if not bool(route.get("free")):
@@ -503,6 +542,22 @@ def rank_reviewer_routes(
             _native_id(r) in failing,
             -_get_review_rating(by_route, str(r.get("id") or "")),
         ))
+    if not result and exclude_route_ids:
+        # Every independent non-author reviewer was already tried or is cooling.
+        # On jobs that fell through many routes before finishing, relax the
+        # block from HEARTBEAT+DONE to DONE-only so a responsive model that
+        # never finished the job can break the deadlock (never the finishing author).
+        finishing_authors = _finishing_author_models(curator, job)
+        if finishing_authors < authors:
+            result = _filter_independent_candidates(
+                routes, finishing_authors, privacy, is_healthy_probe, curator.store,
+                cooling_route_ids=cooling_route_ids,
+            )
+            result.sort(key=lambda r: (
+                str(r.get("privacy_class") or "") == "local",
+                _native_id(r) in failing,
+                -_get_review_rating(by_route, str(r.get("id") or "")),
+            ))
     result = _dedupe_by_native_id(result)
     if limit is None:
         return result
@@ -512,11 +567,22 @@ def rank_reviewer_routes(
         return result[:MAX_REVIEWER_ATTEMPTS]
 
 
+#: Capable flagship families whose approvals may settle a job even when not
+#: listed in STRENGTH_ORDER above. Small/fast models (nano, lightning, mini)
+#: stay excluded so they cannot settle or override reviews on their own.
+_EXTRA_STRONG_REVIEW_FAMILIES = (
+    "nemotron-3.5-super",
+    "gpt-6-luna",
+    "laguna-xs",
+    "qwen4-35b",
+    "qwen3-6-35b",
+)
+
 #: Families whose approval may finish a job. A weaker model may still report
 #: faults, but its "looks fine" decides nothing (Dec 2026: a very small model
 #: approved work that was missing the screen it was asked for).
 STRONG_REVIEW_FAMILIES = tuple(dict.fromkeys(
-    (*STRENGTH_ORDER["reasoning_planning"], *STRENGTH_ORDER["backend_agentic"][:4])
+    (*STRENGTH_ORDER["reasoning_planning"], *STRENGTH_ORDER["backend_agentic"][:4], *_EXTRA_STRONG_REVIEW_FAMILIES)
 ))
 
 
@@ -555,9 +621,9 @@ def approval_counts(curator: Any, job: dict[str, Any], route: dict[str, Any]) ->
     """Whether this reviewer's approval may finish the job.
 
     A strong reviewer with measured reviews always counts. A weaker or unproven
-    one counts only when waiting is pointless: no other model that could review
-    this job is both strong and proven. A private job knows local models only,
-    so there strength is not asked for.
+    one counts only when waiting is pointless: no other eligible, healthy model
+    that could review this job is both strong and proven. A private job knows
+    local models only, so there strength is not asked for.
     """
     private = str(job.get("privacy") or "private") == "private"
 
@@ -567,13 +633,33 @@ def approval_counts(curator: Any, job: dict[str, Any], route: dict[str, Any]) ->
     if settles(route):
         return True
     authors = author_models(curator, job)
-    return not any(
-        bool(other.get("free"))
-        and _native_id(other) not in authors
-        and (not private or str(other.get("privacy_class") or "") == "local")
-        and settles(other)
-        for other in curator.catalog.routes()
-    )
+    all_routes = list(curator.catalog.routes())
+    household = household_chat_models()
+    store = getattr(curator, "store", None)
+    useless = useless_reviewers(store) if (not private and store is not None) else set()
+    probe_states = curator._probe_states(all_routes) if hasattr(curator, "_probe_states") else {}
+
+    def _is_eligible_other(other: dict[str, Any]) -> bool:
+        if not bool(other.get("free")) or other.get("enabled") is False:
+            return False
+        native = _native_id(other)
+        if not native or native in authors:
+            return False
+        is_local = str(other.get("privacy_class") or "") == "local"
+        if private and not is_local:
+            return False
+        if is_local and household is not None and native.split("/", 1)[-1] not in household:
+            return False
+        if not private and not is_local and native in useless:
+            return False
+        state = probe_states.get(str(other.get("id") or ""))
+        if state is not None:
+            state_name = str(state.tool_state or state.text_state or "unknown")
+            if state_name in _UNHEALTHY_PROBE_STATES:
+                return False
+        return settles(other)
+
+    return not any(_is_eligible_other(other) for other in all_routes)
 
 
 def select_reviewer_route(curator: Any, job: dict[str, Any]) -> dict[str, Any] | None:
@@ -816,6 +902,60 @@ def split_for_review(diff: str, base: str, target: str, limit: int = DIFF_MAX_CH
     return parts if len(parts) > 1 else []
 
 
+def _norm_issue_path(path: str) -> str:
+    """Normalize a file path from an AI review issue for part matching."""
+    cleaned = str(path or "").strip().strip("`'\"").replace("\\", "/")
+    if cleaned.startswith(("a/", "b/")):
+        cleaned = cleaned[2:]
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return re.sub(r":\d+(?::\d+)?$", "", cleaned)
+
+
+def filter_part_issues(verdict: dict[str, Any], part: dict[str, Any] | None) -> dict[str, Any]:
+    """Drop split-review issues targeting files reviewed in other parts.
+
+    When a large diff is split into parts, each reviewer sees the full brief
+    but only one slice of the diff. Reviewers sometimes report requirements
+    for files in ``other_files`` as missing or unfixed because those files are
+    not in this part. Discard those out-of-part issues; if none remain on a
+    ``needs_fixes`` or ``rejected`` verdict (and no lessons were broken),
+    treat this part as approved.
+    """
+    if not part:
+        return verdict
+    issues = verdict.get("issues") or []
+    if not issues:
+        return verdict
+    part_files = {_norm_issue_path(p) for p in (part.get("files") or []) if p}
+    other_files = {_norm_issue_path(p) for p in (part.get("other_files") or []) if p} - part_files
+    if not other_files:
+        return verdict
+
+    def _belongs_to_other_part(raw_file: str) -> bool:
+        norm = _norm_issue_path(raw_file)
+        if not norm or norm in part_files:
+            return False
+        if norm in other_files:
+            return True
+        if any(p.endswith("/" + norm) for p in part_files):
+            return False
+        return any(o.endswith("/" + norm) for o in other_files)
+
+    kept = [issue for issue in issues if not _belongs_to_other_part(str(issue.get("file") or ""))]
+    dropped = len(issues) - len(kept)
+    if dropped == 0:
+        return verdict
+    updated = dict(verdict)
+    updated["issues"] = kept
+    if not kept and updated.get("verdict") in ("needs_fixes", "rejected") and not (updated.get("lessons_broken") or []):
+        updated["verdict"] = "approved"
+        note = f"(Dropped {dropped} out-of-part finding(s) targeting files reviewed in other parts.)"
+        prev = str(updated.get("summary") or "").strip()
+        updated["summary"] = f"{prev} {note}".strip()
+    return updated
+
+
 def lost_in_part(lost: Sequence[str], diff: str, files: Sequence[str]) -> list[str]:
     """The lost entries that the changes to these files took away."""
     blocks = [b for b in re.split(r"(?m)^(?=diff --git )", diff) if (files_in_diff(b) or [""])[0] in files]
@@ -938,12 +1078,16 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
     part = ctx.get("part")
     part_block = ""
     if part:
-        listing = "\n".join(f"- {name}" for name in part["other_files"][:60])
+        own_listing = "\n".join(f"- {name}" for name in (part.get("files") or [])[:60])
+        other_listing = "\n".join(f"- {name}" for name in (part.get("other_files") or [])[:60])
         part_block = (
             "## Only a part of a larger change\n"
-            "The change is too large for one review. Judge only the files in the diff below. Others review the rest, so"
-            " nothing is missing because it is not shown. These files changed as well; read them in the folder when"
-            f" the part depends on them:\n{listing}\n\n"
+            "The change is too large for one review and was split into parts. Judge ONLY the files shown in the diff"
+            " below. Other reviewers are reviewing the remaining files in separate parts, so NEVER report an issue for"
+            " any file in the other-parts list below, and NEVER claim a brief requirement for those other files is"
+            " missing or unfixed.\n"
+            f"Files in THIS part:\n{own_listing}\n\n"
+            f"Files in OTHER parts (do NOT report issues against these):\n{other_listing}\n\n"
         )
 
     # Build lost tests warning block
@@ -969,6 +1113,7 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
         " to put them back as they were.\n"
         "A branch that is behind the main branch is not an issue: it is merged with the newest one and tested again"
         " before it lands. Name a fault only when you have seen it in the files, never as something to confirm.\n\n"
+        f"{part_block}"
         f"{TESTS_BLOCK if _TEST_PATH.search(ctx.get('diff') or '') else ''}"
         f"## Brief (truncated to {BRIEF_MAX_CHARS} chars)\n{ctx.get('brief', '')}\n\n"
         f"## Git diff {ctx.get('base_sha', '')}..{ctx.get('commit_sha', 'HEAD')}\n{ctx.get('diff', '')}\n\n"
@@ -976,7 +1121,6 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
         f"## Test-failure signals from the worker report\n{flags_block}\n\n"
         f"{checks_block}"
         f"{lost_block}"
-        f"{part_block}"
         f"## Worker report\n{json.dumps(ctx.get('report', {}), sort_keys=True)}\n"
     )
     # Before the brief: a long diff cuts the end of the prompt off.

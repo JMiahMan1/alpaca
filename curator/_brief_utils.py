@@ -23,13 +23,56 @@ def _is_cutoff_line(line: str) -> bool:
     return bool(stripped.startswith(CONTINUE_MARK))
 
 
+_EXTRA_INSTRUCTIONS_HEADER = "Extra instructions from the person who sent it back:"
+_EXTRA_INSTRUCTIONS_STOPS = (
+    "Commits so far",
+    "Changed but not committed",
+    "Go on from here",
+    "## ",
+    "# ",
+)
+
+
+def _extract_continue_instruction_points(lines: list[str]) -> list[str]:
+    """Extract top-level numbered points from human override instructions below CONTINUE_MARK."""
+    after_mark = False
+    in_instructions = False
+    points: list[str] = []
+    for line in lines:
+        stripped = line.lstrip()
+        if not after_mark:
+            if stripped.startswith(CONTINUE_MARK):
+                after_mark = True
+            continue
+        if not in_instructions:
+            if stripped.startswith(_EXTRA_INSTRUCTIONS_HEADER):
+                in_instructions = True
+            continue
+        if any(stripped.startswith(stop) for stop in _EXTRA_INSTRUCTIONS_STOPS):
+            break
+        m = re.match(r"^(\d+)\.\s(.*)", line)
+        if m and not line.startswith("  ") and not line.startswith("\t"):
+            points.append(m.group(2).strip())
+    return points
+
+
 def _iter_numbered_points(brief_path: str) -> list[str]:
-    """Return top-level numbered point texts above any original/continue marker."""
+    """Return top-level numbered point texts for the active checklist.
+
+    When a continued brief includes explicit numbered human instructions under
+    ``CONTINUE_MARK`` (``Extra instructions from the person who sent it back:``),
+    those numbered points supersede any older numbered points above the marker.
+    Otherwise, return top-level numbered points above any original/continue marker.
+    """
     try:
         with open(brief_path, encoding="utf-8") as f:
             lines = f.readlines()
     except OSError:
         return []
+
+    override_points = _extract_continue_instruction_points(lines)
+    if override_points:
+        return override_points
 
     points: list[str] = []
     for line in lines:

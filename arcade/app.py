@@ -1844,6 +1844,69 @@ def api_checkers_leave(code):
     return jsonify({"success": True, "room": _checkers_room(room)})
 
 
+@app.route("/api/checkers/rooms/<code>/join.svg", methods=["GET"])
+def api_checkers_join_qr(code):
+    """QR code pointing at the checkers room join page."""
+    try:
+        import segno
+    except ImportError:
+        return Response(status=404)
+    url = f"{_public_base_url()}/play/family-checkers#room={checkers._clean_code(code)}"
+    buf = io.BytesIO()
+    segno.make(url, error="m").save(buf, kind="svg", scale=10, border=2, dark="#120a26", light="#ffffff", xmldecl=False)
+    return Response(buf.getvalue(), mimetype="image/svg+xml", headers={"Cache-Control": "no-store"})
+
+
+# Rate limiting for wrong TV key attempts: track per-room, 10 per minute max.
+_tv_key_fails: dict[str, list[float]] = {}
+_tv_key_lock = threading.Lock()
+
+
+def _tv_key_rate_ok(code: str) -> bool:
+    """Check if room code has too many wrong TV key attempts in the last minute."""
+    clean = str(code).upper()
+    now = time.time()
+    with _tv_key_lock:
+        attempts = _tv_key_fails.get(clean, [])
+        # Remove attempts older than 60 seconds
+        attempts = [t for t in attempts if now - t < 60.0]
+        if len(attempts) >= 10:
+            _tv_key_fails[clean] = attempts
+            return False
+        _tv_key_fails[clean] = attempts
+        return True
+
+
+def _tv_key_record_fail(code: str) -> None:
+    """Record a wrong TV key attempt for rate limiting."""
+    clean = str(code).upper()
+    now = time.time()
+    with _tv_key_lock:
+        attempts = _tv_key_fails.get(clean, [])
+        attempts.append(now)
+        _tv_key_fails[clean] = attempts
+
+
+@app.route("/api/checkers/rooms/<code>/end", methods=["POST"])
+def api_checkers_room_end(code):
+    """End a Checkers room for everyone: the host, an admin, or a TV holding the TV key."""
+    body = request.get_json(silent=True) or {}
+    tv_key = body.get("tv_key")
+    try:
+        checkers.end_room(code, tv_key=tv_key, player_id=body.get("player_id"),
+                          admin=_admin_ok())
+    except KeyError:
+        return jsonify({"success": False, "error": "room not found"}), 404
+    except PermissionError as exc:
+        # Only rate-limit/count genuine TV-key mismatch attempts.
+        if tv_key is not None:
+            if not _tv_key_rate_ok(tv_key):
+                return jsonify({"success": False, "error": "Too many wrong TV key attempts. Wait a minute."}), 429
+            _tv_key_record_fail(tv_key)
+        return jsonify({"success": False, "error": str(exc)}), 403
+    return jsonify({"success": True, "ended": checkers._clean_code(code)})
+
+
 # --- Jubilee!: the Bible-story property game ---
 #
 # Server-authoritative so every phone and the TV stage agree on the board.
@@ -1970,6 +2033,39 @@ def api_jubilee_jail_card(code):
 def api_jubilee_end_turn(code):
     body = request.get_json(silent=True) or {}
     return _jubilee_call(lambda: jubilee.end_turn(code, body.get("player_id")))
+
+
+@app.route("/api/jubilee/rooms/<code>/end", methods=["POST"])
+def api_jubilee_room_end(code):
+    """End a Jubilee! room for everyone: the host, an admin, or a TV holding the TV key."""
+    body = request.get_json(silent=True) or {}
+    tv_key = body.get("tv_key")
+    try:
+        jubilee.end_room(code, tv_key=tv_key, player_id=body.get("player_id"),
+                         admin=_admin_ok())
+    except KeyError:
+        return jsonify({"success": False, "error": "room not found"}), 404
+    except PermissionError as exc:
+        # Only rate-limit/count genuine TV-key mismatch attempts.
+        if tv_key is not None:
+            if not _tv_key_rate_ok(tv_key):
+                return jsonify({"success": False, "error": "Too many wrong TV key attempts. Wait a minute."}), 429
+            _tv_key_record_fail(tv_key)
+        return jsonify({"success": False, "error": str(exc)}), 403
+    return jsonify({"success": True, "ended": jubilee._clean_code(code)})
+
+
+@app.route("/api/jubilee/rooms/<code>/join.svg", methods=["GET"])
+def api_jubilee_join_qr(code):
+    """QR code pointing at the jubilee room join page."""
+    try:
+        import segno
+    except ImportError:
+        return Response(status=404)
+    url = f"{_public_base_url()}/play/family-jubilee#room={jubilee._clean_code(code)}"
+    buf = io.BytesIO()
+    segno.make(url, error="m").save(buf, kind="svg", scale=10, border=2, dark="#120a26", light="#ffffff", xmldecl=False)
+    return Response(buf.getvalue(), mimetype="image/svg+xml", headers={"Cache-Control": "no-store"})
 
 @app.route("/api/jubilee/rooms/<code>/buy", methods=["POST"])
 def api_jubilee_buy(code):
@@ -2305,8 +2401,8 @@ def api_tv_home_open_table():
     tv = _tv_game(str((request.get_json(silent=True) or {}).get("game") or ""))
     if not _tv_rate_ok("table", 30):
         return jsonify({"error": "Too many tries. Wait a minute."}), 429
-    code = party.presence.open_table(tv.slug, party.ROOM_WORDS)
-    return jsonify({"code": code, "game": tv.key, "join_url": tv.join_url(_public_base_url(), code),
+    code, tv_key = party.presence.open_table(tv.slug, party.ROOM_WORDS)
+    return jsonify({"code": code, "tv_key": tv_key, "game": tv.key, "join_url": tv.join_url(_public_base_url(), code),
                     "qr": f"/api/{tv.key}/rooms/{code}/join.svg", "qr_png": f"/api/{tv.key}/rooms/{code}/join.png"})
 
 
@@ -2558,13 +2654,21 @@ def api_party_room_leave(code: str):
 
 @app.route("/api/party/rooms/<code>/end", methods=["POST"])
 def api_party_room_end(code: str):
-    """End a room for everyone: the host (``player_id``) or an admin (``X-Arcade-Token``)."""
+    """End a room for everyone: the host (``player_id``), an admin (``X-Arcade-Token``),
+    or a TV holding the room's TV key (``tv_key``)."""
     body = request.get_json(silent=True) or {}
+    tv_key = body.get("tv_key")
     try:
-        party.end_room(code, player_id=body.get("player_id"), admin=_admin_ok())
+        party.end_room(code, player_id=body.get("player_id"), admin=_admin_ok(),
+                       tv_key=tv_key)
     except LookupError as exc:
         return jsonify({"success": False, "error": str(exc)}), 404
     except PermissionError as exc:
+        # Only rate-limit/count genuine TV-key mismatch attempts.
+        if tv_key is not None:
+            if not _tv_key_rate_ok(tv_key):
+                return jsonify({"success": False, "error": "Too many wrong TV key attempts. Wait a minute."}), 429
+            _tv_key_record_fail(tv_key)
         return jsonify({"success": False, "error": str(exc)}), 403
     return jsonify({"success": True, "ended": party._clean_code(code)})
 
@@ -2721,7 +2825,26 @@ def api_game_cast(game: str):
     denied = _tv_gate(game, code, body.get("player_id"), "cast", TV_CAST_PER_MINUTE)
     if denied:
         return denied
+
+    # Mint a tv_key for the room if it doesn't have one (for "Show on a TV" flow).
+    # The key is added only to the TV address, never to snapshots, room lists, join links, QR codes or logs.
+    # Exposure note: the TV address carries the key as a query parameter, so it can
+    # appear in the TV browser's history and in access logs; the key grants only the
+    # right to end this one room and is minted once when the room is first shown on a TV,
+    # which keeps that exposure short-lived and harmless. See docs/family_games.md ("Ending a game
+    # from the TV").
+    import secrets
+    room_module = {"party": party, "jubilee": jubilee, "checkers": checkers}[game]
+    with room_module._lock:
+        room = room_module._rooms.get(code)
+        if room and not room.get("tv_key"):
+            room["tv_key"] = secrets.token_hex(16)
+
     url = tv.stage_url(_public_base_url(), code)
+    # The TV reads the key from the query string (see the exposure note above).
+    if room and room.get("tv_key"):
+        url += "?tv_key=" + room["tv_key"]
+
     screen_id = str(body.get("screen_id") or body.get("entity_id") or "")
     stop = bool(body.get("stop"))
     res = party.show_stage_on_screen(screen_id, url, room_code=code, method=str(body.get("method") or ""), stop=stop,

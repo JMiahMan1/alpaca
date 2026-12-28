@@ -600,6 +600,7 @@ class ModelRoster:
             "finished": 0,
             "failed": 0,
             "stalled": 0,
+            "looping": 0,
             "provider_failure": 0,
             "review_sent_back": 0,
             "review_accepted": 0,
@@ -622,7 +623,10 @@ class ModelRoster:
                 stat["samples"] += 1
                 if error_class == "ok":
                     stat["finished"] += 1
-                elif error_class in ("stalled", "looping", "timeout"):
+                elif error_class == "looping":
+                    stat["stalled"] += 1
+                    stat["looping"] += 1
+                elif error_class in ("stalled", "timeout"):
                     stat["stalled"] += 1
                 else:
                     stat["failed"] += 1
@@ -715,6 +719,7 @@ class ModelRoster:
                         "finished": stat["finished"],
                         "failed": stat["failed"],
                         "stalled": stat["stalled"],
+                        "looping": stat["looping"],
                         "provider_failure": stat["provider_failure"],
                         "review_sent_back": stat["review_sent_back"],
                         "review_accepted": stat["review_accepted"],
@@ -730,6 +735,7 @@ class ModelRoster:
                         "finished": stat["finished"],
                         "failed": stat["failed"],
                         "stalled": stat["stalled"],
+                        "looping": stat["looping"],
                         "provider_failure": stat["provider_failure"],
                         "review_sent_back": stat["review_sent_back"],
                         "review_accepted": stat["review_accepted"],
@@ -752,6 +758,7 @@ class ModelRoster:
                         "jobs": record.jobs,
                         "finished": record.finished,
                         "fallthroughs": record.fallthroughs,
+                        "loops": record.loops,
                         "expected_minutes_per_finished_job": record.expected_minutes(reference),
                         "points": track_points(record, reference),
                         "source": "track_record",

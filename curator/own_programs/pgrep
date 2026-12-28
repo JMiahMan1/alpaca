@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""pgrep and pkill for the commands of a job: they see the programs of this job only.
+
+All jobs share one machine. ``pkill -f playwright`` of one job ended the browser tests of the others, and
+``while pgrep -f "playwright test"; do sleep 15; done`` found its own shell and never ended (Dec 2026).
+So a program counts when a command of this job started it, and never when it is this command or one above it.
+"""
+import os
+import re
+import signal
+import subprocess
+import sys
+
+REAL = "/usr/bin/pgrep"
+
+
+def status(pid):
+    """Parent, process group and session of a program."""
+    try:
+        with open("/proc/%d/stat" % pid) as handle:
+            fields = handle.read().rsplit(")", 1)[1].split()
+        return int(fields[1]), int(fields[2]), int(fields[3])
+    except (OSError, ValueError, IndexError):
+        return 0, 0, 0
+
+
+def above(pid):
+    """This program and every one it was started by."""
+    seen = []
+    while pid > 1 and pid not in seen:
+        seen.append(pid)
+        pid = status(pid)[0]
+    return seen
+
+
+def ours(pid, noted):
+    """Started by a command of this job; one left behind in the background is known by its group or session."""
+    return any(one in noted for one in [*above(pid), *status(pid)[1:]])
+
+
+def main():
+    kill = os.path.basename(sys.argv[0]) == "pkill"
+    try:
+        noted = {int(name) for name in os.listdir(os.environ["CURATOR_JOB_PROGRAMS"]) if name.isdigit()}
+    except (KeyError, OSError):
+        sys.stderr.write("curator: the programs of this job are not known\n")
+        return 3
+    args, number, rest = sys.argv[1:], signal.SIGTERM, []
+    if any(arg in ("-h", "--help", "-V", "--version") for arg in args):
+        os.execv(REAL, [REAL, *args])
+    count = quiet = names = full = False
+    between = "\n"
+    while args:
+        arg = args.pop(0)
+        named = re.fullmatch(r"-(?:SIG)?([A-Z][A-Z0-9]*|\d+)", arg)
+        if kill and named and (named[1].isdigit() or hasattr(signal, "SIG" + named[1])):  # -P and -U are no signals
+            number = named[1]
+        elif kill and arg.startswith("--signal"):
+            number = arg.split("=", 1)[1] if "=" in arg else args.pop(0)
+        elif arg in ("-c", "--count"):
+            count = True
+        elif arg in ("-q", "--quiet"):
+            quiet = True
+        elif not kill and arg in ("-d", "--delimiter") and args:
+            between = args.pop(0)
+        elif re.fullmatch(r"-[a-zA-Z]{2,}", arg):
+            args[:0] = ["-" + letter for letter in arg[1:]]  # -af is -a -f
+        elif not kill and arg in ("-l", "--list-name"):
+            names = True
+        elif not kill and arg in ("-a", "--list-full"):
+            full = True
+        else:
+            rest.append(arg)
+            if arg == "--":
+                rest += args
+                break
+    if isinstance(number, str):
+        number = number[3:] if number.startswith("SIG") else number
+        number = int(number) if number.isdigit() else getattr(signal, "SIG" + number)
+    shown = ["-a"] if full else ["-l"] if names else []
+    said = subprocess.run([REAL, *shown, *rest], capture_output=True, text=True, errors="replace")
+    if said.returncode > 1:
+        sys.stderr.write(said.stderr)
+        return said.returncode
+    mine = above(os.getpid())
+    lines = [line for line in said.stdout.splitlines()
+             if line.split(" ", 1)[0].isdigit() and int(line.split(" ", 1)[0]) not in mine
+             and ours(int(line.split(" ", 1)[0]), noted)]
+    if kill:
+        for line in lines:
+            try:
+                os.kill(int(line.split(" ", 1)[0]), number)
+            except OSError:
+                pass
+    if count:
+        print(len(lines))
+    elif lines and not kill and not quiet:
+        print(between.join(lines))
+    return 0 if lines else 1
+
+
+sys.exit(main())
