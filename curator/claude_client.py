@@ -414,11 +414,11 @@ class ClaudeCodeClient:
         if not items:
             return []
         start = max(0, len(items) - limit)
-        return [_message_to_parts(item) for item in items[start:]]
+        return [m for m in (_message_to_parts(item) for item in items[start:]) if m is not None]
 
     def all_messages(self, session_id: str, *, cwd: str = "") -> list[dict[str, Any]]:
         _ = cwd
-        return [_message_to_parts(item) for item in _read_session_file(session_id)]
+        return [m for m in (_message_to_parts(item) for item in _read_session_file(session_id)) if m is not None]
 
     def session_tokens(self, session_id: str, *, cwd: str = "") -> int | None:
         _ = cwd
@@ -571,9 +571,18 @@ class ClaudeCodeClient:
         ]
 
 
-def _message_to_parts(item: dict[str, Any]) -> dict[str, Any]:
-    role = str(item.get("role") or "assistant")
-    content = item.get("content")
+def _message_to_parts(item: dict[str, Any]) -> dict[str, Any] | None:
+    # Sidechain rows are not conversation messages.
+    if item.get("isSidechain"):
+        return None
+    # Real session format: type == user|assistant with a nested message dict.
+    msg = item.get("message")
+    if isinstance(msg, dict):
+        role = str(msg.get("role") or item.get("type") or "assistant")
+        content = msg.get("content")
+    else:
+        role = str(item.get("role") or "assistant")
+        content = item.get("content")
     parts: list[dict[str, Any]] = []
     if isinstance(content, str):
         if content.strip():
@@ -584,6 +593,8 @@ def _message_to_parts(item: dict[str, Any]) -> dict[str, Any]:
                 text = chunk.get("text") or chunk.get("content")
                 if isinstance(text, str) and text.strip():
                     parts.append({"type": "text", "text": text.strip()})
+    if not parts:
+        return None
     message: dict[str, Any] = {"id": item.get("id"), "role": role, "parts": parts}
     for key in ("timestamp", "ts", "time"):
         raw = item.get(key)

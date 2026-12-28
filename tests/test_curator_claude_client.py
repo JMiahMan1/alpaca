@@ -469,6 +469,36 @@ def test_claude_session_ignores_sidechain_rows(monkeypatch, tmp_path):
     assert sessions[0]["model"] == "claude-sonnet-4"
 
 
+def test_claude_all_messages_reads_recorded_format(monkeypatch, tmp_path):
+    """all_messages/recent_messages surface real question/answer rows with correct roles from a recorded session file."""
+    sessions_dir = tmp_path / "claude-projects"
+    sessions_dir.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_SESSIONS_DIR", str(sessions_dir))
+    rows = [
+        {"type": "assistant", "sessionId": "claude-msg-1", "timestamp": "2026-12-01T10:06:00Z", "cwd": str(tmp_path), "isSidechain": True,
+         "message": {"role": "assistant", "model": "sidechain-model", "content": [{"type": "text", "text": "sidechain noise"}]}},
+        {"type": "user", "sessionId": "claude-msg-1", "timestamp": "2026-12-01T10:00:00Z", "cwd": str(tmp_path), "isSidechain": False,
+         "message": {"role": "user", "content": "do thing"}},
+        {"type": "assistant", "sessionId": "claude-msg-1", "timestamp": "2026-12-01T10:05:00Z", "cwd": str(tmp_path), "isSidechain": False,
+         "message": {"role": "assistant", "model": "claude-sonnet-4", "content": [{"type": "text", "text": "done"}]}},
+    ]
+    project_folder = str(tmp_path).replace("/", "-")
+    session_file = sessions_dir / project_folder / "claude-msg-1.jsonl"
+    session_file.parent.mkdir(parents=True, exist_ok=True)
+    session_file.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+    client = ClaudeCodeClient()
+    messages = client.all_messages("claude-msg-1", cwd=str(tmp_path))
+    texts = [p.get("text", "") for m in messages for p in m["parts"]]
+    assert "do thing" in texts
+    assert "done" in texts
+    assert "sidechain noise" not in texts
+    roles = [m["role"] for m in messages]
+    assert roles == ["user", "assistant"]
+    recent = client.recent_messages("claude-msg-1", cwd=str(tmp_path), limit=1)
+    assert recent[0]["role"] == "assistant"
+    assert recent[0]["parts"][0]["text"] == "done"
+
+
 def test_delete_session_removes_file(monkeypatch, tmp_path):
     _setup_fake(monkeypatch, tmp_path, "good")
     client = ClaudeCodeClient()
