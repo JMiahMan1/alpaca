@@ -374,11 +374,16 @@ def test_generate_video_forwards_payload_and_format(proxy_client, proxy, monkeyp
     # The native sd.cpp job endpoint; sd-server has no OpenAI-shaped video route.
     assert call.args[0].endswith("/sdcpp/v1/vid_gen")
     forwarded = call.kwargs["json"]
-    assert forwarded["output_format"] == output_format
-    assert forwarded["model"] == "ltx-2"
-    # Quality fields travel inside the prompt's native block sd-server reads.
+    # sd-server rejects string "model" with 400 invalid_model_config; model is already loaded.
+    assert "model" not in forwarded
+    assert "output_format" not in forwarded
+    assert forwarded["width"] == 512
+    assert forwarded["height"] == 512
+    assert forwarded["video_frames"] == 30
+    assert forwarded["fps"] == 8
+    # Quality fields travel inside the prompt's native block sd-server reads (applied once).
     assert forwarded["prompt"].startswith("a person walking")
-    assert "<sd_cpp_extra_args>" in forwarded["prompt"]
+    assert forwarded["prompt"].count("<sd_cpp_extra_args>") == 1
     block = json.loads(forwarded["prompt"].split("<sd_cpp_extra_args>")[1].split("</sd_cpp_extra_args>")[0])
     assert block["seed"] == 1337
     assert block["frames"] == 30
@@ -686,7 +691,7 @@ def test_generate_video_keyframes_gif_stitches_end_to_end(proxy_client, proxy, m
 
 
 def test_generate_video_forwards_size_to_vid_gen_body(proxy_client, proxy, monkeypatch, stub_sd_load):
-    """Point 1: the web bridge sends 'size'; the proxy must forward it to sd-server."""
+    """Point 1: the web bridge sends 'size'; the proxy converts it to native width/height for sd-server."""
     client = _mock_sd_client(
         proxy,
         monkeypatch,
@@ -698,7 +703,67 @@ def test_generate_video_forwards_size_to_vid_gen_body(proxy_client, proxy, monke
     )
     assert resp.status_code == 200
     posted = client.post.call_args.kwargs["json"]
-    assert posted["size"] == "768x512"
+    assert posted["width"] == 768
+    assert posted["height"] == 512
+    assert "size" not in posted
+    assert "model" not in posted
+
+
+def test_default_video_model_prefers_ltx_over_image_models(proxy, monkeypatch):
+    """When callers omit model, /v1/videos/generations picks the installed video model, not flux."""
+    monkeypatch.delenv("DEFAULT_VIDEO_MODEL", raising=False)
+    monkeypatch.setattr(
+        proxy,
+        "iter_all_sd_models",
+        lambda: [
+            ("flux3-image-klein:q8_0", "/b/1", {}),
+            ("qwen-image-edit-rapid-aio:q4_k", "/b/2", {}),
+            ("ltx-2.5-22b-distilled--q4_k_m", "/b/3", {}),
+        ],
+    )
+    assert proxy.default_video_model() == "ltx-2.5-22b-distilled--q4_k_m"
+
+
+def test_generate_video_normalizes_raw_base64_and_single_keyframe_without_string_model(proxy_client, proxy, monkeypatch):
+    """Beloved Gallery sends raw base64 keyframes without model; proxy must load LTX and send native vid_gen fields."""
+    loaded: list[str] = []
+
+    async def _fake_load(model_name):
+        loaded.append(model_name)
+
+    monkeypatch.setattr(proxy, "ensure_sd_model_loaded", _fake_load)
+    monkeypatch.setattr(proxy, "let_people_go_first", AsyncMock())
+    monkeypatch.setattr(proxy, "get_sd_video_capabilities", AsyncMock(return_value={"supported": True}))
+    monkeypatch.setattr(
+        proxy,
+        "iter_all_sd_models",
+        lambda: [
+            ("flux3-image-klein:q8_0", "/b/1", {}),
+            ("ltx-2.5-22b-distilled--q4_k_m", "/b/2", {}),
+        ],
+    )
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-99", "status": "completed", "data": [{"b64_json": "AAAA"}]},
+    )
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "mode": "keyframes",
+            "prompt": "gentle motion",
+            "keyframes": ["/9j/rawjpegbytes"],
+            "duration_seconds": 5.0,
+        },
+    )
+    assert resp.status_code == 200
+    assert loaded == ["ltx-2.5-22b-distilled--q4_k_m"]
+    posted = client.post.call_args.kwargs["json"]
+    assert "model" not in posted
+    assert posted["init_image"] == "data:image/jpeg;base64,/9j/rawjpegbytes"
+    assert posted["video_frames"] == 41
+    assert posted["fps"] == 8
+    assert posted["prompt"].count("<sd_cpp_extra_args>") <= 1
 
 
 def test_generate_video_single_take_persists_clip(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
@@ -732,6 +797,46 @@ def test_generate_video_single_take_persists_clip(proxy_client, proxy, monkeypat
     saved = tmp_path / "video_clips" / item["filename"]
     assert saved.is_file()
     assert saved.read_bytes().startswith(b"\x89PNG")
+
+
+def test_guess_container_recognizes_avi_and_webp(proxy):
+    assert proxy._guess_container(b"RIFF\x00\x00\x00\x00AVI list") == (".avi", "video/x-msvideo")
+    assert proxy._guess_container(b"RIFF\x00\x00\x00\x00WEBPVP8 ") == (".webp", "image/webp")
+
+
+def test_job_media_reads_sd_server_result_media_list(proxy):
+    items = proxy._job_media(
+        {
+            "status": "completed",
+            "result": {
+                "media": [
+                    {"name": "video", "mime_type": "video/x-msvideo", "b64_json": "QUFB"},
+                ]
+            },
+        }
+    )
+    assert len(items) == 1
+    assert items[0]["b64_json"] == "QUFB"
+    assert items[0]["mime"] == "video/x-msvideo"
+
+
+def test_persist_take_items_transcodes_avi_to_mp4(proxy, tmp_path, monkeypatch):
+    import base64
+
+    monkeypatch.setenv("ALPACA_VIDEO_CLIPS_DIR", str(tmp_path / "video_clips"))
+    avi_bytes = b"RIFF\x10\x00\x00\x00AVI fake-avi"
+    mp4_bytes = b"\x00\x00\x00\x18ftypmp42fake-mp4"
+    monkeypatch.setattr(proxy, "_transcode_video_to_mp4", lambda raw, suffix: mp4_bytes if suffix == ".avi" else None)
+
+    items = proxy._persist_take_items(
+        [{"b64_json": base64.b64encode(avi_bytes).decode("ascii")}],
+        "ltx-2.5-22b-distilled--q4_k_m",
+        "video",
+    )
+    assert len(items) == 1
+    assert items[0]["mime"] == "video/mp4"
+    assert items[0]["filename"].endswith(".mp4")
+    assert base64.b64decode(items[0]["b64_json"]) == mp4_bytes
 
 
 # ---------------------------------------------------------------------------
