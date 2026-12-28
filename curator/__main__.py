@@ -415,14 +415,16 @@ def cmd_sweep(args: argparse.Namespace, store: Store) -> int:
     from .sessions import cleanup_sweep, record_sweep
 
     job_dirs = [job["worktree"] for job in api.jobs() if job.get("worktree")]
-    # Every registered harness is swept: a PI job's sessions live in PI's
-    # session directory, an OpenCode job's behind the OpenCode API.
-    harnesses = dict(api.harnesses)
-    if not harnesses and api.harness is not None:
-        harnesses = {"opencode": api.harness}
-    for name in sorted(harnesses):
+    # Sweep the fixed job-capable set (opencode, pi) so the output is
+    # deterministic regardless of CURATOR_SUBSCRIPTION_HARNESSES. Subscription
+    # harnesses (claude_code, codex) are opt-in and not swept by default.
+    sweep_names = ("opencode", "pi")
+    for name in sweep_names:
+        harness = api.harnesses.get(name) or (api.harness if name == "opencode" else None)
+        if harness is None:
+            continue
         result = cleanup_sweep(
-            harnesses[name], job_dirs=job_dirs, dry_run=args.dry_run, keep=store.sessions_in_use()
+            harness, job_dirs=job_dirs, dry_run=args.dry_run, keep=store.sessions_in_use()
         )
         # A standalone sweep has no job to attach to: it lands in sweep_log,
         # not in a job's event list.

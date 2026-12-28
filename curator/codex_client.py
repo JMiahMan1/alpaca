@@ -83,12 +83,12 @@ def codex_command(
     model: str = "",
     session_id: str = "",
     cwd: str = "",
-    timeout_s: int | None = None,
     resume: bool = False,
 ) -> list[str]:
     """Build the argv for one Codex headless run.
 
-    The prompt is passed on stdin so it never appears in argv.
+    The prompt is passed on stdin so it never appears in argv. The caller
+    enforces the timeout (via subprocess_runner), so no timeout flag is emitted.
     """
     raw = (os.environ.get("CODEX_BIN") or "").strip()
     bin_name = raw or "codex"
@@ -528,7 +528,7 @@ class CodexClient:
         available, message = _check_codex_availability()
         if not available:
             return CommandResult([], 1, "", message)
-        argv = codex_command(model=model, session_id=session_id, cwd=cwd, timeout_s=int(timeout), resume=bool(session_id))
+        argv = codex_command(model=model, session_id=session_id, cwd=cwd, resume=bool(session_id))
         return subprocess_runner(
             argv,
             cwd=cwd,
