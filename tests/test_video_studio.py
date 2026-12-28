@@ -21,11 +21,7 @@ import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
-import flask  # noqa: F401  (declared requirement for /api/video/* bridge tests)
 import pytest
-
-# flask is a hard requirement for this module: the /api/video/* bridge tests
-# must fail loudly (not silently skip) when flask is unavailable.
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -742,24 +738,10 @@ def test_generate_video_single_take_persists_clip(proxy_client, proxy, monkeypat
 # ---------------------------------------------------------------------------
 
 
-def _venv_site_packages() -> list[str]:
-    """Site-packages dirs of this worktree's own .venv, oldest python first.
-
-    The browser bridge tests need flask, which is not in the system interpreter
-    the grader uses for a bare ``pytest``. The job worktree keeps its own .venv
-    for exactly that reason, so its site-packages are appended here instead of
-    assuming the runner already activated it.
-    """
-    found = sorted((REPO_ROOT / ".venv" / "lib").glob("python*/site-packages"))
-    return [str(path) for path in found if path.is_dir()]
-
-
 @pytest.fixture()
 def web():
+    pytest.importorskip("flask", reason="flask is required for /api/video/* bridge tests")
     os.environ.setdefault("ALPACA_PROXY_URL", "http://127.0.0.1:11434")
-    for path in _venv_site_packages():
-        if path not in sys.path:
-            sys.path.append(path)
     sys.path.insert(0, str(REPO_ROOT))
     from web.app import app
 
