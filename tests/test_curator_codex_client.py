@@ -543,8 +543,30 @@ def test_interrupt_unknown_session_returns_false(monkeypatch, tmp_path):
 def test_sessions_in_worktree_filters_by_directory(monkeypatch, tmp_path):
     _setup_fake(monkeypatch, tmp_path, "good")
     client = CodexClient()
+    # Run the fake so a real session file is written for this worktree.
+    handle = client.run("gpt-5", "hello", cwd=str(tmp_path))
+    handle.proc.wait(timeout=5)
+    assert handle.proc.returncode == 0
+    # Manually record a second session whose directory differs.
+    sessions_dir = Path(os.environ["CODEX_SESSIONS_DIR"])
+    other = sessions_dir / "2026" / "12" / "26" / "rollout-other-sess.jsonl"
+    other.parent.mkdir(parents=True, exist_ok=True)
+    other.write_text(
+        "\n".join(
+            json.dumps(row)
+            for row in [
+                {"type": "session_meta", "payload": {"id": "other-sess", "timestamp": "2026-12-23T09:00:00Z", "cwd": "/somewhere/else", "model_provider": "openai"}},
+                {"type": "turn_context", "payload": {"model": "gpt-5"}},
+                {"type": "response_item", "timestamp": "2026-12-23T09:01:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}},
+            ]
+        ),
+        encoding="utf-8",
+    )
     matches = client.sessions_in_worktree(str(tmp_path), cwd=str(tmp_path))
-    assert isinstance(matches, list)
+    ids = {m["id"] for m in matches}
+    assert "sess_test_1" in ids
+    assert "other-sess" not in ids
+    assert all(os.path.normpath(m.get("directory") or "") == os.path.normpath(str(tmp_path)) for m in matches)
 
 
 def test_auth_file_constant_points_at_codex_auth_json():
