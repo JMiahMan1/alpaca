@@ -1251,6 +1251,64 @@ def test_a_route_that_finished_a_job_after_going_silent_is_not_demoted(store, wo
     assert supervisor._recently_silent() == {MODEL}
 
 
+def test_a_route_that_completed_a_step_or_ok_attempt_clears_recent_silence(
+    store, worktree, harness, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+
+    # A STEP_ADVANCED event for the same model clears a prior SILENT_ROUTE.
+    supervisor.emit(job_id, "SILENT_ROUTE", {"native_id": MODEL, "session_id": "ses_1"})
+    assert supervisor._recently_silent() == {MODEL}
+    supervisor.emit(job_id, "STEP_ADVANCED", {"job_id": job_id, "native_id": MODEL, "new_step": 2})
+    assert supervisor._recently_silent() == set()
+
+    # An older SILENT_ROUTE is also cleared by a newer verified ok attempt
+    # (covering historical steps emitted without native_id).
+    other = "other-model"
+    silent_ts = datetime.fromtimestamp(time.time() - 120, UTC).isoformat()
+    ok_ts = datetime.fromtimestamp(time.time() - 60, UTC).isoformat()
+    later_silent_ts = datetime.fromtimestamp(time.time() - 10, UTC).isoformat()
+
+    supervisor.emit(job_id, "SILENT_ROUTE", {"native_id": other, "session_id": "ses_2"})
+    store.execute(
+        "UPDATE job_events SET created_at=? WHERE rowid=(SELECT MAX(rowid) FROM job_events)",
+        (silent_ts,),
+    )
+    assert supervisor._recently_silent() == {other}
+
+    route_id = f"route-{other}"
+    store.execute(
+        "INSERT OR IGNORE INTO providers (id, adapter, created_at) VALUES ('prov', 'openai', ?)",
+        (silent_ts,),
+    )
+    store.execute(
+        "INSERT OR IGNORE INTO models (id, created_at) VALUES (?, ?)",
+        (other, silent_ts),
+    )
+    store.execute(
+        "INSERT OR IGNORE INTO routes (id, provider_id, model_id, native_id, enabled, first_seen_at, last_seen_at) "
+        "VALUES (?, 'prov', ?, ?, 1, ?, ?)",
+        (route_id, other, other, silent_ts, silent_ts),
+    )
+    store.execute(
+        "INSERT INTO attempts (id, job_id, route_id, attempt_number, started_at, ended_at, exit_code, error_class, result_class) "
+        "VALUES (?, ?, ?, 1, ?, ?, 0, 'ok', 'finished')",
+        ("att-ok-1", job_id, route_id, silent_ts, ok_ts),
+    )
+    assert supervisor._recently_silent() == set()
+
+    # Going silent again after that ok attempt re-demotes the model.
+    supervisor.emit(job_id, "SILENT_ROUTE", {"native_id": other, "session_id": "ses_3"})
+    store.execute(
+        "UPDATE job_events SET created_at=? WHERE rowid=(SELECT MAX(rowid) FROM job_events)",
+        (later_silent_ts,),
+    )
+    assert supervisor._recently_silent() == {other}
+
+
 def test_a_model_that_lately_made_jobs_wait_is_tried_after_the_quick_ones(store, worktree, harness, tmp_path,
                                                                            monkeypatch):
     monkeypatch.chdir(tmp_path)
