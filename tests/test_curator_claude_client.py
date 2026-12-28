@@ -427,6 +427,7 @@ def test_claude_session_summary_reads_real_format(monkeypatch, tmp_path):
     assert len(sessions) == 1
     session = sessions[0]
     assert session["id"] == "claude-sess-1"
+    # list_sessions stores canonical (realpath) directories.
     assert session["directory"] == os.path.realpath(str(tmp_path))
     assert session["model"] == "claude-sonnet-4"
     detail = client.session_detail("claude-sess-1", cwd=str(tmp_path))
