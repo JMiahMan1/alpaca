@@ -1110,7 +1110,10 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
         "  \"issues\": [{\"severity\": \"high\"|\"medium\"|\"low\", \"file\": \"<path>\", \"detail\": \"<exact bug and required fix>\"}]\n"
         "}\n"
         "Lines that differ only in layout, in files the brief does not ask to reformat, are a medium issue: the fix is"
-        " to put them back as they were.\n"
+        " to put them back as they were. Exception: NEVER demand reverting a font-size, wrapping, or responsive"
+        " visibility/layout change that is required to pass a project or browser/layout check (such as a 12px"
+        " minimum label size, preventing clipped text, or preventing overlapping controls); check the git log and"
+        " test assertions before flagging any UI class change as unrequested.\n"
         "A branch that is behind the main branch is not an issue: it is merged with the newest one and tested again"
         " before it lands. Name a fault only when you have seen it in the files, never as something to confirm.\n\n"
         f"{part_block}"
@@ -1293,6 +1296,20 @@ def _sort_findings_by_severity(issues: list[dict[str, Any]]) -> list[dict[str, A
     return sorted(issues, key=severity_key)
 
 
+def _unwrap_original_brief(text: str) -> str:
+    """Strip nested '# AI fixup brief' wrappers so fixup rounds do not stack stale demands."""
+    current = text.strip()
+    marker = "\n## Original brief\n"
+    tail_marker = "\n## Instructions\n"
+    while current.startswith("# AI fixup brief") and marker in current:
+        after = current.split(marker, 1)[1]
+        if tail_marker in after:
+            # Strip the trailing Instructions block belonging to this wrapper.
+            after = after.rsplit(tail_marker, 1)[0]
+        current = after.strip()
+    return current
+
+
 def build_fixup_brief(job: dict[str, Any], reviewer_model: str, verdict: dict[str, Any]) -> str:
     """Write a crisp ASCII markdown fixup brief citing the original brief and every issue.
 
@@ -1332,14 +1349,16 @@ def build_fixup_brief(job: dict[str, Any], reviewer_model: str, verdict: dict[st
         brief_path = job.get("brief_path") or ""
         if brief_path:
             try:
-                brief = Path(brief_path).read_text(encoding="utf-8")[:BRIEF_MAX_CHARS]
+                brief = Path(brief_path).read_text(encoding="utf-8")
             except OSError:
                 brief = ""
+    brief = _unwrap_original_brief(brief)
     lines.append(brief[:BRIEF_MAX_CHARS])
     lines.append("")
     lines.append("## Instructions")
     lines.append("- Keep all prior commits; do not rewrite history.")
     lines.append("- Fix ONLY the issues listed above.")
+    lines.append("- If a finding contradicts a passing project or browser/layout check, keep the fix that passes the check and explain the conflict in your report instead of ping-ponging.")
     lines.append("- Re-run the project's tests after each fix.")
     lines.append("- Commit the fixes on this worktree and push to its branch.")
     lines.append("")
