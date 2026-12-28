@@ -97,21 +97,21 @@ def test_where_both_spellings_are_present_they_agree(services):
         )
 
 
-#: Measured on this host, Qwen-Image-2.1 loaded and idle: anon 4.6 GB with
-#: 13.5 GB of page cache on top of it, cgroup current 18.2 GB. The peak the
-#: cgroup actually reached during a 640x768 reference edit was 20.7 GB. A cap
-#: below that does not "save" memory, it kills the model mid-render.
-SD_SERVER_OBSERVED_PEAK_BYTES = int(20.7 * 1024**3)
+#: Measured on this host: Qwen-Image-2.1 reached 20.7 GB during a 640x768
+#: reference edit, and LTX-2.5 22B + Gemma4 12B text encoder reaches ~30.5 GB
+#: during consecutive/multi-keyframe image-to-video runs (triggering exit-137
+#: OOM under the old 24g cap). A cap below that kills the model mid-render.
+SD_SERVER_OBSERVED_PEAK_BYTES = int(30.5 * 1024**3)
 
 
 def test_sd_server_cap_leaves_room_for_the_rest_of_the_stack(services):
     """sd-server is the single biggest consumer; the cap is a blast radius, not a squeeze.
 
-    The bound that matters is the *peak*, not the steady state. Measured on this
-    host: 4.6 GB anonymous with the model loaded and 13.5 GB of reclaimable page
-    cache over it, and a cgroup peak of 20.7 GB during a reference edit. So the
-    cap has to clear the peak with margin, while still leaving the rest of the
-    stack somewhere to live on a 30 GiB box.
+    The bound that matters is the *peak*, not the steady state. LTX-2.5 22B with
+    its Gemma4 12B text encoder reaches ~30.5 GiB of RSS + page cache across
+    multi-keyframe video renders. So the cap has to clear that peak with margin,
+    while still leaving the rest of the stack plenty of headroom on this 62 GiB
+    usable host.
 
     The proxy makes sd-server and llama-server mutually exclusive by design
     (`ensure_sd_unloaded` before an LLM loads, and the reverse for SD), so the two
@@ -123,7 +123,7 @@ def test_sd_server_cap_leaves_room_for_the_rest_of_the_stack(services):
         f"observed on this host ({SD_SERVER_OBSERVED_PEAK_BYTES / 1024**3:.1f} GiB), so it "
         "would OOM-kill the model during a render rather than bound it"
     )
-    assert cap <= 28 * 1024**3, "sd-server's cap leaves too little headroom for the rest of the stack"
+    assert cap <= 44 * 1024**3, "sd-server's cap leaves too little headroom for the rest of the stack"
 
 
 def test_curator_cap_has_headroom_for_parallel_jobs_without_container_swap(services):
