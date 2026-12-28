@@ -31,7 +31,15 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from . import __version__
-from .api import HARNESS_NAMES, HARNESS_REGISTRY, CuratorAPI, RunRequest, job_artifact_dir, make_harness_launcher, subscription_harness_allowed
+from .api import (
+    HARNESS_NAMES,
+    HARNESS_REGISTRY,
+    CuratorAPI,
+    RunRequest,
+    job_artifact_dir,
+    make_harness_launcher,
+    subscription_harness_allowed,
+)
 from .claude_client import ClaudeCodeClient
 from .codex_client import CodexClient
 from .events import event_line, event_payload
