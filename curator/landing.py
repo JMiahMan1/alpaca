@@ -126,12 +126,18 @@ class Landing:
 
     def approve(self, job_id: str, sha: str) -> None:
         """Queue exactly this commit. The same commit is never queued twice."""
-        self.store.execute(
-            "INSERT INTO landings (job_id, sha, state, queued_at, updated_at) VALUES (?,?,'waiting',?,?)"
-            " ON CONFLICT(job_id) DO UPDATE SET sha=excluded.sha, state='waiting', detail='', tries=0,"
-            " queued_at=excluded.queued_at, updated_at=excluded.updated_at WHERE landings.sha<>excluded.sha",
-            (job_id, sha, utc_now_iso(), utc_now_iso()),
-        )
+        with self._busy:
+            existing = self.store.fetchone("SELECT * FROM landings WHERE job_id=?", (job_id,))
+            if existing and existing["state"] == "checks" and str(existing["sha"] or "") != sha:
+                self._apart(existing, self._together(existing))
+            now_iso = utc_now_iso()
+            self.store.execute(
+                "INSERT INTO landings (job_id, sha, state, queued_at, updated_at) VALUES (?,?,'waiting',?,?)"
+                " ON CONFLICT(job_id) DO UPDATE SET sha=excluded.sha, state='waiting', detail='', tries=0,"
+                " merged_sha=NULL, base_sha=NULL, pushed_at=NULL, looked_at=NULL,"
+                " queued_at=excluded.queued_at, updated_at=excluded.updated_at WHERE landings.sha<>excluded.sha",
+                (job_id, sha, now_iso, now_iso),
+            )
 
     def on_the_way(self, job_id: str) -> str:
         """In which state the approved work waits to be merged; empty when it is merged or was never queued."""
@@ -373,7 +379,10 @@ class Landing:
                 return self._each(rows, lambda one: self._stop(one, "no checks started for it, twice"))
             return self._each(rows, lambda one: self._set(one, "waiting", _SENT_AGAIN))
         if not runs or any(run.get("status") != "completed" for run in runs):
-            return self._each(rows, lambda one: self._stop(one, "its checks do not finish")) if age > TOO_LONG_S else None
+            if age > TOO_LONG_S:
+                self._remove_branch(row, self._folder(row))
+                return self._each(rows, lambda one: self._stop(one, "its checks do not finish"))
+            return None
         if age < SETTLE_S:
             return None
         self._push(rows, merge_note, left_out)
@@ -685,7 +694,11 @@ def _said(note: dict[str, Any]) -> str:
 
 
 def _repository(folder: str) -> str:
-    """owner/name of the folder's origin."""
-    found = re.search(r"[:/]([^/:]+/[^/]+?)(?:\.git)?/?$", git(folder, "remote", "get-url", "origin"))
+    """owner/name of the folder's origin, or '' if git cannot read it."""
+    try:
+        remote = git(folder, "remote", "get-url", "origin")
+    except (GitError, OSError):
+        return ""
+    found = re.search(r"[:/]([^/:]+/[^/]+?)(?:\.git)?/?$", remote)
     return found.group(1) if found else ""
 

@@ -15,6 +15,7 @@ import re
 import subprocess
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -386,11 +387,14 @@ def run_check(
 
     env = _sanitized_check_env(root, cwd)
 
-    output_chunks: list[str] = []
+    output_chunks: deque[str] = deque(maxlen=2000)
+    proc: subprocess.Popen[str] | None = None
+    reader: threading.Thread | None = None
     try:
         proc = subprocess.Popen(
             cmd,
             cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True, errors="replace",
@@ -402,7 +406,7 @@ def run_check(
 
         def _drain_output() -> None:
             try:
-                assert proc.stdout is not None
+                assert proc is not None and proc.stdout is not None
                 for line in proc.stdout:
                     output_chunks.append(line)
             except Exception:
@@ -455,6 +459,17 @@ def run_check(
     except OSError as e:
         error = f"failed to start: {e}"
         passed = None
+    finally:
+        if proc is not None:
+            # Clean up any orphaned child processes in the check's process group
+            # (e.g. a dev server spawned by Playwright) so ports and FDs never leak.
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            if proc.stdout is not None:
+                with contextlib.suppress(Exception):
+                    proc.stdout.close()
+        if reader is not None and reader.is_alive():
+            reader.join(timeout=2.0)
 
     elapsed = clock() - start
 
@@ -539,27 +554,34 @@ def detect_test_failure_in_report(report: Any) -> list[str]:
     if not report:
         return flags
 
-    # Check test_counts for 0 passed
-    test_counts = _report_field(report, "test_counts", {}) or {}
-    for cmd, count in test_counts.items():
-        # A command that runs no tests has none that passed: `git diff --check` is not a failure.
-        if count == 0 and not isinstance(count, bool) and _RUNS_TESTS.search(str(cmd)) and not _RUNS_NONE.search(str(cmd)):
-            flags.append(f"test_counts.{cmd}: 0 passed")
+    # Check test_counts for 0 passed (defensive against malformed LLM types)
+    test_counts = _report_field(report, "test_counts", {})
+    if isinstance(test_counts, dict):
+        for cmd, count in test_counts.items():
+            cmd_str = str(cmd)
+            if re.search(r"(?:^|[\s_./-])(?:fail|failed|error|errors|skip|skipped)(?:$|[\s_./-])", cmd_str, re.IGNORECASE):
+                continue
+            # A command that runs no tests has none that passed: `git diff --check` is not a failure.
+            if count == 0 and not isinstance(count, bool) and _RUNS_TESTS.search(cmd_str) and not _RUNS_NONE.search(cmd_str):
+                flags.append(f"test_counts.{cmd_str}: 0 passed")
 
     # Check remaining_issues for failure phrases (only the explicit ones)
-    remaining = _report_field(report, "remaining_issues", []) or []
-    for issue in remaining:
-        text = str(issue)
-        lower = text.lower()
-        if "not executed" in lower or "could not be executed" in lower:
-            flags.append(f"remaining_issues: {text[:200]}")
-            continue
-        if re.search(r"\b0\s+passed\b", lower):
-            flags.append(f"remaining_issues: {text[:200]}")
-            continue
-        # "<number above 0> failed" - match a positive integer followed by "failed"
-        if re.search(r"(?<!\d)([1-9]\d*)\s+failed\b", lower):
-            flags.append(f"remaining_issues: {text[:200]}")
+    remaining = _report_field(report, "remaining_issues", [])
+    if isinstance(remaining, str):
+        remaining = [remaining]
+    if isinstance(remaining, list):
+        for issue in remaining:
+            text = str(issue)
+            lower = text.lower()
+            if "not executed" in lower or "could not be executed" in lower:
+                flags.append(f"remaining_issues: {text[:200]}")
+                continue
+            if re.search(r"\b0\s+passed\b", lower):
+                flags.append(f"remaining_issues: {text[:200]}")
+                continue
+            # "<number above 0> failed" - match a positive integer followed by "failed"
+            if re.search(r"(?<!\d)([1-9]\d*)\s+failed\b", lower):
+                flags.append(f"remaining_issues: {text[:200]}")
 
     # ended_because: missing or empty is NOT a failure (per brief)
     return flags

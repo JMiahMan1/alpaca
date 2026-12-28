@@ -39,7 +39,7 @@ NEW_FAULTS = 3
 REPAIRS = 2
 #: Checks that have no result after this long are told to a person.
 TOO_LONG_S = 4 * 3600.0
-_RED = ("failure", "timed_out", "startup_failure", "action_required")
+_RED = ("failure", "timed_out", "startup_failure", "action_required", "stale")
 _OVER = ("done", "cancelled", "failed", "rejected")
 
 Run = Callable[[list[str], float], tuple[int, str]]
@@ -77,12 +77,14 @@ def judge(runs: list[dict[str, Any]], base: str, head: str) -> tuple[str, list[d
     own: dict[str, list[dict[str, Any]]] = dict()
     newest: dict[str, dict[str, Any]] = dict()
     for run in sorted(runs, key=lambda one: str(one.get("created_at") or ""), reverse=True):
-        if run.get("event") == "pull_request":
+        if run.get("event") in ("pull_request", "workflow_dispatch"):
             continue
         name = str(run.get("name") or "")
         if run.get("head_sha") == head:
             own.setdefault(name, []).append(run)
-        if run.get("head_branch") == base:
+        if run.get("head_branch") == base and (
+            run.get("head_sha") == head or run.get("conclusion") != "cancelled"
+        ):
             newest.setdefault(name, run)
     if not own:
         return "pending", []
@@ -158,18 +160,21 @@ class GoingLive:
         return self._parts[run["id"]]
 
     def _deploy(self, repo: str, base: str, head: str, command: list[str], seen: dict[str, Any]) -> None:
-        jobs = [str(row["job_id"]) for row in self.store.fetchall(
-            "SELECT l.job_id FROM landings l LEFT JOIN going_live g ON g.job_id=l.job_id"
-            " WHERE l.state='merged' AND l.repo=? AND g.job_id IS NULL", (repo,))]
-        # Counted first: the deploy of Curator itself may end this process.
-        seen["tries"] = int(seen["tries"]) + 1
-        self._remember(repo, seen)
-        log.info("going live of %s: %s, try %d", repo, head[:9], seen["tries"])
+        # Hold busy before snapshotting merged jobs so Landing._push cannot
+        # merge a newer job into the list that was not yet included in head.
         self.busy = repo
         try:
-            code, said = self.run([*command, head], DEPLOY_TIMEOUT_S)
-        except Exception as exc:
-            code, said = 1, str(exc)
+            jobs = [str(row["job_id"]) for row in self.store.fetchall(
+                "SELECT l.job_id FROM landings l LEFT JOIN going_live g ON g.job_id=l.job_id"
+                " WHERE l.state='merged' AND l.repo=? AND g.job_id IS NULL", (repo,))]
+            # Counted first: the deploy of Curator itself may end this process.
+            seen["tries"] = int(seen["tries"]) + 1
+            self._remember(repo, seen)
+            log.info("going live of %s: %s, try %d", repo, head[:9], seen["tries"])
+            try:
+                code, said = self.run([*command, head], DEPLOY_TIMEOUT_S)
+            except Exception as exc:
+                code, said = 1, str(exc)
         finally:
             self.busy = ""
         lines = [_clean(line) for line in said.splitlines() if line.strip()]
@@ -202,13 +207,15 @@ class GoingLive:
     # Repairs ------------------------------------------------------------------
 
     def _repair_once(self, repo: str, base: str, head: str, seen: dict[str, Any], kind: str, title: str, points: list[str]) -> None:
-        if seen.get("repaired") == head:
+        repaired_key = f"repaired_{kind}"
+        if seen.get(repaired_key) == head:
             return
         open_one = self.store.fetchone("SELECT state FROM jobs WHERE id=?", (seen.get("repair_job") or "",))
         if open_one and (open_one["state"] not in _OVER or self._lands(str(seen["repair_job"]))):
             return
         done = int(seen.get("repairs_" + kind) or 0)
         if done >= REPAIRS:
+            seen[repaired_key] = head
             seen["repaired"] = head
             self._remember(repo, seen)
             if done == REPAIRS:
@@ -223,6 +230,7 @@ class GoingLive:
             + "\n\nFind the cause in the code, see the named test fail, repair the cause and see it pass on every screen size it"
             " names. Never remove, skip or loosen a test or a feature to make it green. Commit on this branch.\n")
         seen["repair_job"] = self.repair(repo, base, head, title, brief)
+        seen[repaired_key] = head
         seen["repaired"] = head
         self._remember(repo, seen)
 
