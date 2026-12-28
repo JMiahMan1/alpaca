@@ -3189,18 +3189,36 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                     continue
             return None
 
-        def _equivalent_patch_in_base(cwd: str | None, sha: str, base_ref: str) -> bool:
-            """True when base_ref holds a commit with the same change as sha (rebased or cherry-picked).
+        def _equivalent_patch_in_base(
+            cwd: str | None, sha: str, base_ref: str, base_sha: str = ""
+        ) -> bool:
+            """True when base_ref holds equivalent patches for all commits in the job range.
 
-            ``git cherry <upstream> <head> <limit>`` prints ``- <sha>`` when the change is upstream
-            and ``+ <sha>`` when it is not. Never compare with ``base_ref..HEAD``: those are the
-            job's own unmerged commits, so every unpushed job would count as pushed.
+            ``git cherry <upstream> <head> <limit>`` prints ``- <sha>`` for commits whose
+            patch is upstream and ``+ <sha>`` for commits still missing upstream. When
+            ``base_sha`` is an ancestor of ``sha``, check the full ``base_sha..sha`` range
+            so a multi-commit branch is only reconciled when every commit's patch landed;
+            otherwise fall back to ``sha~1..sha``.
             """
             if cwd is None:
                 return False
+            limit = f"{sha}~1"
+            if base_sha and base_sha != sha:
+                try:
+                    anc = subprocess.run(
+                        ["git", "merge-base", "--is-ancestor", base_sha, sha],
+                        cwd=cwd,
+                        capture_output=True,
+                        text=True, errors="replace",
+                        timeout=30,
+                    )
+                    if anc.returncode == 0:
+                        limit = base_sha
+                except (OSError, subprocess.SubprocessError):
+                    pass
             try:
                 result = subprocess.run(
-                    ["git", "cherry", base_ref, sha, f"{sha}~1"],
+                    ["git", "cherry", base_ref, sha, limit],
                     cwd=cwd,
                     capture_output=True,
                     text=True, errors="replace",
@@ -3208,8 +3226,11 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 )
             except (OSError, subprocess.SubprocessError):
                 return False
-            return result.returncode == 0 and any(
-                line.startswith("- ") for line in result.stdout.splitlines()
+            if result.returncode != 0:
+                return False
+            lines = result.stdout.splitlines()
+            return any(line.startswith("- ") for line in lines) and not any(
+                line.startswith("+ ") for line in lines
             )
 
         reconciled = 0
@@ -3277,14 +3298,11 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             worktree = job.get("worktree") or ""
             base_sha = job.get("base_sha") or ""
             sha: str | None = None
-            # Prefer a persisted COMMIT event payload SHA.
-            for event in self.store.events(job_id):
-                if event["type"] == "COMMIT":
-                    payload = event.get("payload") or event.get("payload_json") or {}
-                    sha = str(payload.get("sha") or "").strip() or None
-                    if sha:
-                        break
-            if not sha and worktree and Path(worktree).is_dir():
+            # Prefer the live worktree HEAD (the actual branch tip) when the
+            # worktree still exists; fall back to the *latest* persisted COMMIT
+            # event so an earlier base-sync or pre-fixup commit already on the
+            # base branch never hides newer unmerged commits on the job.
+            if worktree and Path(worktree).is_dir():
                 try:
                     result = subprocess.run(
                         ["git", "rev-parse", "HEAD"],
@@ -3299,6 +3317,14 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                             sha = head
                 except (OSError, subprocess.SubprocessError):
                     pass
+            if not sha:
+                for event in reversed(self.store.events(job_id)):
+                    if event["type"] == "COMMIT":
+                        payload = event.get("payload") or event.get("payload_json") or {}
+                        candidate = str(payload.get("sha") or "").strip() or None
+                        if candidate and (not base_sha or candidate != base_sha):
+                            sha = candidate
+                            break
             if not sha:
                 continue
 
@@ -3359,7 +3385,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             equivalent_base: str | None = None
             if worktree and Path(worktree).is_dir():
                 for br in BASE_REFS:
-                    if _equivalent_patch_in_base(worktree, sha, br):
+                    if _equivalent_patch_in_base(worktree, sha, br, base_sha):
                         equivalent_base = br
                         break
             if equivalent_base is None:
@@ -3367,7 +3393,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                     if worktree and Path(worktree).is_dir() and Path(worktree).resolve() == repo.resolve():
                         continue
                     for br in BASE_REFS:
-                        if _equivalent_patch_in_base(str(repo), sha, br):
+                        if _equivalent_patch_in_base(str(repo), sha, br, base_sha):
                             equivalent_base = br
                             break
                     if equivalent_base:
