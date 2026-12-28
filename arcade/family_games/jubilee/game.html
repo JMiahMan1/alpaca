@@ -1835,9 +1835,19 @@ $('jb-exit').innerHTML = ui('close');
 
   function house3dSvg(x, y) {
     return '<g transform="translate(' + x + ',' + y + ')">' +
-      '<polygon points="0,-6 7,-1 7,6 -7,6 -7,-1" fill="#16a34a" stroke="#052e16" stroke-width="1.2"/>' +
-      '<polygon points="0,-6 7,-1 -7,-1" fill="#4ade80" stroke="#052e16" stroke-width="1"/>' +
-      '<rect x="-2" y="1" width="4" height="5" fill="#fef08a"/>' +
+      '<polygon points="0,-8 9,-2 9,8 -9,8 -9,-2" fill="#16a34a" stroke="#0f172a" stroke-width="1.5"/>' +
+      '<polygon points="0,-8 9,-2 -9,-2" fill="#3b82f6" stroke="#0f172a" stroke-width="1"/>' +
+      '<path d="M-8 2 Q0 4 8 2" fill="#fbbf24" stroke="#b45309" stroke-width="1"/>' +
+      '<line x1="-8" y1="2" x2="-8" y2="-2" stroke="#6b7280" stroke-width="1"/>' +
+      '<line x1="8" y1="2" x2="8" y2="-2" stroke="#6b7280" stroke-width="1"/>' +
+      '<circle cx="0" cy="-1" r="1.5" fill="#fbbf24"/>' +
+      '<line x1="-7" y1="-3" x2="-3" y2="-3" stroke="#6b7280" stroke-width="0.8"/>' +
+      '<line x1="7" y1="-3" x2="3" y2="-3" stroke="#6b7280" stroke-width="0.8"/>' +
+      '<line x1="-4" y1="-1" x2="-4" y2="1" stroke="#6b7280" stroke-width="0.8"/>' +
+      '<line x1="4" y1="-1" x2="4" y2="1" stroke="#6b7280" stroke-width="0.8"/>' +
+      '<line x1="-3" y1="1" x2="-1" y2="1" stroke="#6b7280" stroke-width="0.8"/>' +
+      '<line x1="3" y1="1" x2="1" y2="1" stroke="#6b7280" stroke-width="0.8"/>' +
+      '<path d="M-2 -4 Q2 -2 2 -6" stroke="#6b7280" stroke-width="1" fill="none"/>' +
       '</g>';
   }
 
