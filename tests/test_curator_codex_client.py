@@ -588,6 +588,28 @@ def test_sessions_in_worktree_matches_symlinked_worktree_path(monkeypatch, tmp_p
     assert "sess_test_1" in ids
 
 
+def test_sessions_in_worktree_skips_session_with_empty_directory(monkeypatch, tmp_path):
+    """A session with no cwd must not match the process cwd via canonical('')."""
+    sessions_dir = tmp_path / "codex-sessions"
+    sessions_dir.mkdir(parents=True)
+    monkeypatch.setenv("CODEX_SESSIONS_DIR", str(sessions_dir))
+    # Session meta has no cwd.
+    rows = [
+        {"type": "session_meta", "payload": {"id": "no-cwd-sess", "timestamp": "2026-12-23T09:00:00Z", "model_provider": "openai"}},
+        {"type": "turn_context", "payload": {"model": "gpt-5"}},
+        {"type": "response_item", "timestamp": "2026-12-23T09:01:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}},
+    ]
+    path = sessions_dir / "2026" / "12" / "26" / "rollout-no-cwd-sess.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+
+    client = CodexClient()
+    # Without the guard, canonical('') resolves to the process cwd and would match.
+    matches = client.sessions_in_worktree(os.getcwd(), cwd=str(tmp_path))
+    ids = {m["id"] for m in matches}
+    assert "no-cwd-sess" not in ids
+
+
 def test_auth_file_constant_points_at_codex_auth_json():
     assert str(DEFAULT_AUTH_FILE).endswith("/.codex/auth.json")
     assert str(DEFAULT_SESSIONS_DIR).endswith("/.codex/sessions")
