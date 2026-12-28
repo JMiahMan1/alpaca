@@ -848,6 +848,7 @@ def _is_over(room: dict[str, Any]) -> bool:
     alive = [i for i, p in enumerate(room["players"]) if not p["bankrupt"]]
     n = len(alive)
     rules = room["rules"]
+    round_limit = rules.get("round_limit")
     if n <= 1:
         room["status"] = "finished"
         room["phase"] = "finished"
@@ -877,6 +878,24 @@ def _is_over(room: dict[str, Any]) -> bool:
         room["winner"] = max(alive, key=lambda s: _net_worth(room, s))
         room["result"] = "no-players-left"
         return True
+    # Check round_limit enforcement: if round_limit is set (> 0), the match ends
+    # once every alive player has completed at least round_limit full turns.
+    if round_limit is not None and round_limit > 0:
+        counts = room.get("turn_counts", [0] * len(room["players"]))
+        if min(counts[s] for s in alive) >= round_limit:
+            # round_limit reached: finish with highest net worth winning
+            if rules["ruleset"] == "familyfun" and round_limit == JUBILEE_ROUND_LIMIT:
+                room["status"] = "finished"
+                room["phase"] = "finished"
+                room["winner"] = max(alive, key=lambda s: _net_worth(room, s))
+                room["result"] = "family-fun-full-rounds"
+            else:
+                room["status"] = "finished"
+                room["phase"] = "finished"
+                room["winner"] = max(alive, key=lambda s: _net_worth(room, s))
+                room["result"] = "round-limit"
+            return True
+    # Deadlocked board safety cap: after MAX_ROUNDS the highest net worth wins.
     counts = room.get("turn_counts", [0] * len(room["players"]))
     if min(counts[s] for s in alive) >= MAX_ROUNDS:
         # A deadlocked board (every group split, nobody can build) would never
@@ -1674,6 +1693,45 @@ def _shuffled_deck(full: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [dict(full[i]) for i in order]
 
 
+DEFAULT_ROUND_LIMIT = 25
+JUBILEE_ROUND_LIMIT = 12
+
+def _build_round_limit(payload: dict[str, Any] | None) -> int | None:
+    """Return the round limit from payload, or a preset default, or None for unlimited.
+
+    Presets: 12 (familyfun default), 25 (classic/quick default), 50, 0 / None / "unlimited" means unlimited.
+    Arbitrary positive integers are accepted but clamped to sensible bounds.
+    """
+    payload = payload or {}
+    raw = payload.get("round_limit")
+    if raw is None:
+        # No explicit round_limit supplied: use preset per ruleset
+        ruleset = str(payload.get("ruleset") or "classic").lower()
+        if ruleset == "familyfun":
+            return JUBILEE_ROUND_LIMIT  # 12
+        else:  # classic or quick
+            return DEFAULT_ROUND_LIMIT  # 25
+    # Normalise known unlimited signals
+    raw_str = str(raw).strip().lower()
+    if raw_str in ("0", "none", "unlimited", ""):
+        return None
+    # Try to parse as integer
+    try:
+        val = int(raw)
+    except (ValueError, TypeError):
+        # Fallback: treat as unlimited
+        return None
+    if val < 0:
+        return None
+    if val == 0:
+        return None
+    # Clamp to sensible bounds: 1..MAX_ROUNDS (100), but allow 50 as max preset
+    # The actual cap is MAX_ROUNDS = 100 in _is_over
+    if val > 100:
+        val = 100
+    return val
+
+
 def _build_rules(payload: dict[str, Any] | None) -> dict[str, Any]:
     payload = payload or {}
     ruleset = str(payload.get("ruleset") or "classic").lower()
@@ -1701,6 +1759,7 @@ def _build_rules(payload: dict[str, Any] | None) -> dict[str, Any]:
         "feast": flag("feast", family),
         "sword_drill": flag("sword_drill", family),
         "kingdom_win": flag("kingdom_win", quick),
+        "round_limit": _build_round_limit(payload),
     }
     if ruleset == "familyfun":
         rules["jackpot"] = True
