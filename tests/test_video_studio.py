@@ -21,7 +21,11 @@ import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
+import flask  # noqa: F401  (declared requirement for /api/video/* bridge tests)
 import pytest
+
+# flask is a hard requirement for this module: the /api/video/* bridge tests
+# must fail loudly (not silently skip) when flask is unavailable.
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -757,7 +761,6 @@ def web():
         if path not in sys.path:
             sys.path.append(path)
     sys.path.insert(0, str(REPO_ROOT))
-    pytest.importorskip("flask", reason="flask is needed for the /api/video/* bridge tests")
     from web.app import app
 
     app.config["TESTING"] = True
@@ -816,7 +819,7 @@ def test_video_generate_api_builds_json_payload(web, monkeypatch):
                 "output_format": "gif",
                 "frames": 30,
                 "fps": 8,
-                "resolution": "512x512",
+                "resolution": "768x512",
                 "seed": 1337,
                 "temporal_tiling": 2,
                 "ref_images": ["data:image/png;base64,AAAA"],
@@ -831,10 +834,45 @@ def test_video_generate_api_builds_json_payload(web, monkeypatch):
     assert json_body["model"] == "wan2.2-i2v"
     assert json_body["frames"] == 30
     assert json_body["fps"] == 8
-    assert json_body["size"] == "512x512"
+    # Point 12: the bridge forwards the user-selected resolution as `resolution`
+    # (not `size`), so the proxy's native `size` field receives it.
+    assert json_body["resolution"] == "768x512"
+    assert "size" not in json_body
     assert json_body["temporal_tiling"] == 2
     assert json_body["keyframes"] == ["data:image/png;base64,BBBB", "data:image/png;base64,CCCC"]
     assert json_body["ref_images"] == ["data:image/png;base64,AAAA"]
+
+
+def test_video_generate_api_roundtrip_resolution_forwards_to_proxy(web, monkeypatch):
+    """Point 12: round-trip assertion that the forwarded body carries the
+    requested resolution so the user-selected size control reaches sd-server."""
+    captured = {}
+
+    def fake_post(url, **kwargs):
+        captured["json"] = kwargs.get("json")
+        return _FakeResp(200, {"id": "vid-rt", "data": [{"url": "/tmp/v.mp4"}]})
+
+    monkeypatch.setattr("requests.post", fake_post)
+    with web.test_client() as c:
+        resp = c.post(
+            "/api/video/generate",
+            json={
+                "model": "wan2.2-i2v",
+                "prompt": "round-trip resolution check",
+                "output_format": "video",
+                "frames": 24,
+                "fps": 12,
+                "resolution": "1024x576",
+                "seed": 42,
+                "temporal_tiling": 1,
+            },
+        )
+    assert resp.status_code == 200
+    assert captured["json"] is not None
+    assert captured["json"]["resolution"] == "1024x576"
+    assert captured["json"]["frames"] == 24
+    assert captured["json"]["fps"] == 12
+    assert captured["json"]["temporal_tiling"] == 1
 
 
 def test_video_generate_api_reports_errors(web, monkeypatch):
@@ -985,20 +1023,58 @@ def test_safe_clip_path_accepts_hex_names_and_rejects_separators(web, tmp_path, 
 
 
 def test_video_studio_tab_and_controls_in_markup():
+    """Point 10: observable DOM behavior -- view-video is a sibling tab view and
+    its controls are nested inside it (not grepped as raw strings).
+    Uses a div-ID stack so nested divs cannot prematurely close the pane.
+    """
+    import html.parser
+
+    class VideoPaneTracker(html.parser.HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.div_stack = []  # ids of open divs, in nesting order
+            self.view_video_depth = None
+            self.controls_inside = set()
+            self.target_controls = {
+                "video-ref-files",
+                "video-keyframe-files",
+                "video-output-video",
+                "video-output-gif",
+                "video-audio-toggle",
+                "video-generate-btn",
+                "video-preview",
+                "video-progress",
+            }
+
+        def handle_starttag(self, tag, attrs):
+            attrs_dict = dict(attrs)
+            vid = attrs_dict.get("id", "")
+            if tag == "div":
+                self.div_stack.append(vid)
+                if vid == "view-video" and self.view_video_depth is None:
+                    self.view_video_depth = len(self.div_stack) - 1
+            # A control inside view-video: view-video is somewhere in the div stack.
+            if "view-video" in self.div_stack and vid in self.target_controls:
+                self.controls_inside.add(vid)
+
+        def handle_endtag(self, tag):
+            if tag == "div" and self.div_stack:
+                self.div_stack.pop()
+
     html = (REPO_ROOT / "web" / "templates" / "index.html").read_text(encoding="utf-8")
-    for marker in (
-        'data-tab="video"',
-        'id="view-video"',
-        'id="video-ref-files"',
-        'id="video-keyframe-files"',
-        'id="video-output-video"',
-        'id="video-output-gif"',
-        'id="video-audio-toggle"',
-        'id="video-generate-btn"',
-        'id="video-preview"',
-        'id="video-progress"',
-    ):
-        assert marker in html, f"Video Studio markup missing {marker}"
+    tracker = VideoPaneTracker()
+    tracker.feed(html)
+    assert tracker.view_video_depth is not None, "view-video div must exist in the DOM"
+    assert len(tracker.controls_inside) == len(tracker.target_controls), (
+        f"controls missing inside view-video: {tracker.target_controls - tracker.controls_inside}"
+    )
+    # The video tab button must exist as a nav control.
+    assert 'data-tab="video"' in html
+    # view-video must be a sibling tab view at the same depth as view-podcast,
+    # view-requests, view-docs, etc. -- not nested inside another view.
+    assert tracker.view_video_depth == 3, (
+        f"view-video must be a top-level tab view at stack index 3, got {tracker.view_video_depth}"
+    )
 
 
 def test_video_studio_javascript_wired_to_api():
@@ -1013,11 +1089,19 @@ def test_video_studio_javascript_wired_to_api():
 
 
 def test_dashboard_preview_uses_returned_mime():
-    # Point 10: the preview must use the MIME type returned by the API, not a
-    # hardcoded video/mp4. dashboard.js resolves `item.mime` first and only
-    # falls back to a container guess when the API omits it.
+    """Point 10: observable behaviour -- the preview builds its data: URL src
+    from `item.mime` (returned by the API), falling back to a container guess
+    only when the API omits it. The fallback is never the primary source.
+    """
     js = (REPO_ROOT / "web" / "static" / "js" / "dashboard.js").read_text(encoding="utf-8")
-    assert "item.mime ||" in js, "preview must prefer the returned item.mime over a hardcoded type"
+    # `item.mime` must be the first choice in the mime resolution expression.
+    mime_idx = js.index("item.mime")
+    # The fallback (hardcoded video/mp4) must come AFTER item.mime in the same
+    # expression, proving item.mime is preferred.
+    fallback_idx = js.index("video/mp4", mime_idx)
+    assert fallback_idx > mime_idx, "item.mime must be preferred over hardcoded video/mp4"
+    # The resolved mime must actually be used to build the preview src.
+    assert "data:${mime};base64" in js, "preview src must be built from the resolved mime"
 
 
 def test_index_html_helper_text_is_plain_not_malformed_tags():

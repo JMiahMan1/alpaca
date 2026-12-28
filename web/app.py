@@ -3584,7 +3584,7 @@ def video_generate_api():
             "output_format": output_format,
             "frames": frames,
             "fps": fps,
-            "size": resolution,
+            "resolution": resolution,
             "seed": seed if seed else "",
             "temporal_tiling": temporal_tiling,
         }
