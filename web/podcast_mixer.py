@@ -125,36 +125,73 @@ BED_PRESETS: dict[str, dict[str, Any]] = {
 #: filled in by the caller from a saved voice profile; the mixer warns rather
 #: than silently applying a cross-gender tone colour, which is the one thing
 #: OpenVoice does badly.
+#:
+#: Each host also carries ``how``: the natural-language description Breeze TTS
+#: 2 (talk_voices.py) turns into a lifelike voice. ``voice`` stays as the
+#: Kokoro fallback for the fast path, so a pair always has both a described
+#: voice and a quick one. ``ref``/``ref_text`` are optional: a saved voice
+#: recording the pair should imitate instead of a description.
 HOST_PAIRS: list[dict[str, Any]] = [
     {
         "id": "duo_warm",
         "label": "Warm & Measured",
-        "a": {"name": "Ada", "voice": "af_nicole", "role": "host", "gender": "f"},
-        "b": {"name": "Rowan", "voice": "am_michael", "role": "cohost", "gender": "m"},
+        "a": {
+            "name": "Ada", "voice": "af_nicole", "role": "host", "gender": "f",
+            "how": "A warm, calm woman in her early thirties with a soft, friendly voice; she speaks unhurriedly and clearly, with a gentle reassuring tone.",
+        },
+        "b": {
+            "name": "Rowan", "voice": "am_michael", "role": "cohost", "gender": "m",
+            "how": "A steady, thoughtful man in his forties with a low, mellow voice; he speaks measuredly and calmly, like a patient radio host.",
+        },
         "description": "A calm, unhurried pair that suits explainers and interviews.",
     },
     {
         "id": "duo_bright",
         "label": "Bright & Quick",
-        "a": {"name": "Juno", "voice": "af_sky", "role": "host", "gender": "f"},
-        "b": {"name": "Kit", "voice": "am_fenrir", "role": "cohost", "gender": "m"},
+        "a": {
+            "name": "Juno", "voice": "af_sky", "role": "host", "gender": "f",
+            "how": "A bright, energetic woman in her late twenties with a light, lively voice; she speaks quickly and clearly with a smile in her tone.",
+        },
+        "b": {
+            "name": "Kit", "voice": "am_fenrir", "role": "cohost", "gender": "m",
+            "how": "A youthful, upbeat man in his mid twenties with a crisp, animated voice; he speaks fast and clearly, with playful energy.",
+        },
         "description": "Fast, energetic pairing for news, reviews and game shows.",
     },
     {
         "id": "duo_deep",
         "label": "Low & Gravelled",
-        "a": {"name": "Vera", "voice": "af_heart", "role": "host", "gender": "f"},
-        "b": {"name": "Omar", "voice": "am_adam", "role": "cohost", "gender": "m"},
+        "a": {
+            "name": "Vera", "voice": "af_heart", "role": "host", "gender": "f",
+            "how": "A deep, composed woman in her forties with a rich, lower-register voice; she speaks steadily and seriously, like a documentary narrator.",
+        },
+        "b": {
+            "name": "Omar", "voice": "am_adam", "role": "cohost", "gender": "m",
+            "how": "A deep, gravelled man in his fifties with a slow, resonant voice; he speaks with weight and patience, like a seasoned storyteller.",
+        },
         "description": "Lower, steadier timbres for documentary and narrative work.",
     },
     {
         "id": "duo_witty",
         "label": "Witty & Loose",
-        "a": {"name": "Pip", "voice": "af_bella", "role": "host", "gender": "f"},
-        "b": {"name": "Des", "voice": "am_puck", "role": "cohost", "gender": "m"},
+        "a": {
+            "name": "Pip", "voice": "af_bella", "role": "host", "gender": "f",
+            "how": "A light, witty woman in her mid twenties with a bright, conversational voice; she speaks casually with quick asides and a hint of a smile.",
+        },
+        "b": {
+            "name": "Des", "voice": "am_puck", "role": "cohost", "gender": "m",
+            "how": "A relaxed, mischievous man in his thirties with an easy, informal voice; he speaks loosely and naturally, like a friend chatting.",
+        },
         "description": "Lighter, more conversational pairing for chat formats.",
     },
 ]
+
+#: Breeze TTS 2 (talk_voices.py) caps: at most this many lines per order and
+#: this many characters per line. The podcast render path chunks turns to fit
+#: the per-line cap and refuses an episode that would exceed the line cap,
+#: because the engine would refuse the whole order instead.
+BREEZE_MAX_LINES = 200
+BREEZE_MAX_CHARS = 900
 
 # Two accepted tag shapes, and the difference is not cosmetic:
 #
@@ -907,6 +944,14 @@ class HostSpec:
     #: Sentences of wiggle room the pace gets, so a host is not metronomic.
     speed_jitter: float = 0.04
     pause_after_s: float = 0.35
+    #: Breeze TTS 2 voice description: the natural-language ``how`` that
+    #: talk_voices.py turns into a lifelike voice. Empty means the host has no
+    #: described voice and the Kokoro ``voice`` is the only option.
+    how: str = ""
+    #: Optional saved voice reference for Breeze TTS 2: a base64 WAV (with its
+    #: ``ref_text``) the engine imitates instead of synthesizing from ``how``.
+    breeze_ref: str | None = None
+    breeze_ref_text: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -920,6 +965,9 @@ class HostSpec:
             "speed": self.speed,
             "speed_jitter": self.speed_jitter,
             "pause_after_s": self.pause_after_s,
+            "how": self.how,
+            "breeze_ref": self.breeze_ref,
+            "breeze_ref_text": self.breeze_ref_text,
         }
 
 
@@ -1091,13 +1139,22 @@ def mix_podcast(
     )
 
 
-def host_roster(pair_id: str, voice_profiles: dict[str, str] | None = None) -> list[HostSpec]:
+def host_roster(
+    pair_id: str,
+    voice_profiles: dict[str, str] | None = None,
+    voice_refs: dict[str, dict[str, Any]] | None = None,
+) -> list[HostSpec]:
     """Build the two :class:`HostSpec` for a curated pair, wiring in clones.
 
     ``voice_profiles`` maps ``host_clone_<pair>_<slot>`` to a saved voice-profile id. A
     profile is only attached to a host when the ``host_clone_<pair>_<slot>``
     key asks for it -- attaching every available clone by default would
     silently replace a curated voice with a stranger's.
+
+    ``voice_refs`` maps ``host_ref_<pair>_<slot>`` to a Breeze TTS 2 reference
+    ``{"ref_b64": ..., "ref_text": ...}`` (a saved voice recording). It is only
+    attached when the key asks for it; without one the host speaks its curated
+    ``how`` description.
     """
     pair = next((p for p in HOST_PAIRS if p["id"] == pair_id), None)
     if pair is None:
@@ -1112,14 +1169,77 @@ def host_roster(pair_id: str, voice_profiles: dict[str, str] | None = None) -> l
                 key=slot,
                 role=raw.get("role", "host"),
                 gender=raw.get("gender", ""),
+                how=str(raw.get("how") or ""),
             )
         )
     for i in range(len(out)):
-        key = f"host_clone_{pair['id']}_{'ab'[i]}"
+        suffix = "ab"[i]
+        key = f"host_clone_{pair['id']}_{suffix}"
         pid = (voice_profiles or {}).get(key) or None
         if pid:
             out[i].clone = pid
+        ref_key = f"host_ref_{pair['id']}_{suffix}"
+        ref = (voice_refs or {}).get(ref_key)
+        if isinstance(ref, dict) and str(ref.get("ref_b64") or "").strip():
+            out[i].breeze_ref = str(ref["ref_b64"])
+            out[i].breeze_ref_text = str(ref.get("ref_text") or "")
     return out
+
+
+def apply_voice_overrides(
+    hosts: list[HostSpec],
+    pair_id: str,
+    voice_overrides: dict[str, str] | None = None,
+    voice_hows: dict[str, str] | None = None,
+) -> list[HostSpec]:
+    """Apply the per-host Kokoro voice and Breeze ``how`` the panel edited.
+
+    ``voice_overrides`` maps ``host_voice_<pair>_<slot>`` to a Kokoro voice id
+    (the fast fallback). ``voice_hows`` maps ``host_how_<pair>_<slot>`` to a
+    Breeze TTS 2 voice description. A key that is absent, blank, or not a
+    string leaves the curated value alone, so a half-filled form never wipes a
+    host's voice. Returns the same list, mutated in place for chaining.
+    """
+    for host in hosts:
+        slot = host.key or host.name
+        hval = (voice_hows or {}).get(f"host_how_{pair_id}_{slot}")
+        if isinstance(hval, str) and hval.strip():
+            host.how = hval.strip()
+        vval = (voice_overrides or {}).get(f"host_voice_{pair_id}_{slot}")
+        if isinstance(vval, str) and vval.strip():
+            host.voice = vval.strip()
+    return hosts
+
+
+def breeze_talk_order(hosts: Sequence[HostSpec], segments: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Build the Breeze TTS 2 ``{speakers, lines}`` order for a set of segments.
+
+    Each segment is one line; ``speaker`` is the host's name, which must be
+    unique within a pair (the curated pairs are). A host with a saved voice
+    reference speaks with ``ref`` + ``ref_text``; otherwise it speaks with its
+    ``how`` description. A host with neither is an error the caller must catch
+    before the engine does, because talk_voices refuses a speaker with no way
+    to sound.
+    """
+    speakers: dict[str, dict[str, Any]] = {}
+    lines: list[dict[str, Any]] = []
+    for seg in segments:
+        text = str(seg.get("text") or "").strip()
+        if not text:
+            continue
+        idx = seg.get("host_index")
+        host = hosts[idx] if isinstance(idx, int) and 0 <= idx < len(hosts) else hosts[0]
+        name = host.name
+        if name not in speakers:
+            entry: dict[str, Any] = {}
+            if host.breeze_ref:
+                entry["ref_b64"] = host.breeze_ref
+                entry["ref_text"] = host.breeze_ref_text
+            elif host.how:
+                entry["how"] = host.how
+            speakers[name] = entry
+        lines.append({"speaker": name, "text": text})
+    return {"speakers": speakers, "lines": lines}
 
 
 def curate_voice_pair(candidates: Sequence[str]) -> str:

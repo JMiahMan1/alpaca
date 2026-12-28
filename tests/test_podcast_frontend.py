@@ -125,6 +125,8 @@ def test_the_ids_check_actually_found_something():
 
 # A minimal DOM stand-in. happy-dom/jsdom are not dependencies, and pulling one
 # in to assert a dozen ids would be a heavier test than the code it covers.
+# QUERY_MAP maps a selector to the elements querySelectorAll should return; an
+# absent selector yields [] (the panel treats that as "no such controls").
 _DOM = """
 const _els = {};
 const mk = (id) => ({ id, value: '', textContent: '', style: {}, dataset: {}, classList: { contains: () => false },
@@ -134,18 +136,18 @@ const mk = (id) => ({ id, value: '', textContent: '', style: {}, dataset: {}, cl
     addEventListener() {} });
 const IDS = %s;
 for (const id of IDS) _els[id] = mk(id);
-const CLONE_SELECTS = %s;
+const QUERY_MAP = %s;
 globalThis.document = {
     hidden: false,
     getElementById: id => _els[id] || null,
     querySelector: () => _els['view-podcast'],
-    querySelectorAll: sel => (sel === '#podcast-hosts select.js-podcast-clone' ? CLONE_SELECTS : []),
+    querySelectorAll: sel => (QUERY_MAP[sel] || []),
     createElement: () => mk('tmp'),
 };
 """
 
 _PODCAST_IDS = [
-    "podcast-status-chip", "podcast-pair", "podcast-bed", "podcast-duck", "podcast-duck-val",
+    "podcast-status-chip", "podcast-pair", "podcast-engine", "podcast-bed", "podcast-duck", "podcast-duck-val",
     "podcast-hosts", "podcast-hosts-meta", "podcast-sting", "podcast-topic", "podcast-words",
     "podcast-script", "podcast-script-meta", "podcast-player", "podcast-download",
     "podcast-player-box", "podcast-output-empty", "podcast-render-meta", "podcast-warnings",
@@ -153,20 +155,23 @@ _PODCAST_IDS = [
 ]
 
 
-def podcast_js(body: str, clone_selects: list[dict] | None = None) -> str:
+def podcast_js(body: str, query_map: dict[str, list[dict]] | None = None) -> str:
     """The shipped podcast source over a scripted DOM, then `body`."""
-    return SLICE_PODCAST + (_DOM % (json.dumps(_PODCAST_IDS), json.dumps(clone_selects or []))) + body
+    return SLICE_PODCAST + (_DOM % (json.dumps(_PODCAST_IDS), json.dumps(query_map or {}))) + body
 
 
 def _collect(*scripted) -> str:
     """Run collectPodcastRequest() and return its payload as JSON text.
 
-    Accepts either ``_collect(clones, body)`` or the same two as one tuple.
+    Accepts either ``_collect(query_map, body)`` or the same two as one tuple.
+    ``query_map`` maps the selectors collectPodcastRequest reads to the
+    elements they should find (clone/voice selects, how textareas, ref
+    selects); an omitted map means the panel finds none of them.
     """
     if len(scripted) == 1 and isinstance(scripted[0], tuple):
         scripted = scripted[0]
-    clone_selects, body = scripted
-    return run_js(podcast_js(body, clone_selects) + "\nlog.push(JSON.stringify(__RESULT__));\n")
+    query_map, body = scripted
+    return run_js(podcast_js(body, query_map) + "\nlog.push(JSON.stringify(__RESULT__));\n")
 
 
 def _render_hosts(body: str) -> str:
@@ -175,10 +180,12 @@ def _render_hosts(body: str) -> str:
 
 def test_the_request_carries_the_script_the_pair_and_the_bed():
     out = _collect((
-            [
-                {"dataset": {"slot": "a"}, "value": ""},
-                {"dataset": {"slot": "b"}, "value": ""},
-            ],
+            {
+                "#podcast-hosts select.js-podcast-clone": [
+                    {"dataset": {"slot": "a"}, "value": ""},
+                    {"dataset": {"slot": "b"}, "value": ""},
+                ],
+            },
             """
 _els['podcast-script'].value = 'ADA: hi\\nROWAN: hello';
 _els['podcast-pair'].value = 'duo_warm';
@@ -193,9 +200,11 @@ const __RESULT__ = collectPodcastRequest();
     assert body == {
         "script": "ADA: hi\nROWAN: hello",
         "pair_id": "duo_warm",
+        "tts_engine": "kokoro",
         "bed_preset": "lofi_calm",
         "duck_db": 18,
         "voice_profiles": {},
+        "voice_overrides": {},
         "return_data_uri": True,
     }
 
@@ -205,10 +214,12 @@ def test_a_chosen_clone_is_keyed_the_way_host_roster_reads_it():
     "b". Sending an index, or a bare profile id, attaches no clone at all --
     silently, because the host still speaks, just in the wrong voice."""
     out = _collect((
-            [
-                {"dataset": {"slot": "a"}, "value": "ada-a1b2c3"},
-                {"dataset": {"slot": "b"}, "value": "rowan-d4e5f6"},
-            ],
+            {
+                "#podcast-hosts select.js-podcast-clone": [
+                    {"dataset": {"slot": "a"}, "value": "ada-a1b2c3"},
+                    {"dataset": {"slot": "b"}, "value": "rowan-d4e5f6"},
+                ],
+            },
             """
 _els['podcast-script'].value = 'x';
 _els['podcast-pair'].value = 'duo_bright';
@@ -224,7 +235,12 @@ const __RESULT__ = collectPodcastRequest();
 
 def test_an_empty_clone_select_sends_nothing_rather_than_an_empty_id():
     out = _collect((
-            [{"dataset": {"slot": "a"}, "value": ""}, {"dataset": {"slot": "b"}, "value": "only-b"}],
+            {
+                "#podcast-hosts select.js-podcast-clone": [
+                    {"dataset": {"slot": "a"}, "value": ""},
+                    {"dataset": {"slot": "b"}, "value": "only-b"},
+                ],
+            },
             "_els['podcast-script'].value='x';_els['podcast-pair'].value='duo_deep';const __RESULT__=collectPodcastRequest();",
         )
     )
@@ -233,14 +249,14 @@ def test_an_empty_clone_select_sends_nothing_rather_than_an_empty_id():
 
 def test_a_sting_prompt_is_included_only_when_typed():
     blank = _collect((
-            [],
+            {},
             "_els['podcast-script'].value='x';_els['podcast-sting'].value='   ';const __RESULT__=collectPodcastRequest();",
         )
     )
     assert "sting_prompt" not in json.loads(blank)
 
     typed = _collect((
-            [],
+            {},
             "_els['podcast-script'].value='x';_els['podcast-sting'].value=' warm motif ';"
             "const __RESULT__=collectPodcastRequest();",
         )
@@ -249,7 +265,7 @@ def test_a_sting_prompt_is_included_only_when_typed():
 
 
 def test_the_panel_asks_for_a_data_uri_so_the_player_never_carries_a_megabyte_of_base64_in_json():
-    out = _collect([], "_els['podcast-script'].value='x';const __RESULT__=collectPodcastRequest();")
+    out = _collect(({}, "_els['podcast-script'].value='x';const __RESULT__=collectPodcastRequest();"))
     assert json.loads(out)["return_data_uri"] is True
 
 
@@ -257,7 +273,7 @@ def test_the_duck_depth_is_a_number_not_a_string():
     """Flask does not coerce a form field here; a string would reach
     float() fine but would also make duck_db=0 indistinguishable from
     duck_db="" in the JSON the route stores."""
-    out = _collect(([], "_els['podcast-script'].value='x';_els['podcast-duck'].value='7';const __RESULT__=collectPodcastRequest();"))
+    out = _collect(({}, "_els['podcast-script'].value='x';_els['podcast-duck'].value='7';const __RESULT__=collectPodcastRequest();"))
     assert json.loads(out)["duck_db"] == 7
 
 
@@ -537,3 +553,161 @@ def test_the_status_handler_never_disables_draft_while_claiming_success():
     assert "audio ✓ · proxy ✓ ·" not in out["chip"], (
         "the ok chip must not claim everything works while drafting is impossible"
     )
+
+
+# --------------------------------------------------------------------------
+# Breeze TTS 2 engine controls - the panel must offer them without breaking
+# the Kokoro path, and must not hardcode Kokoro-only wording
+# --------------------------------------------------------------------------
+
+
+def test_the_engine_selector_offers_breeze_and_kokoro_and_defaults_to_breeze_when_online():
+    out = run_js(
+        podcast_js(
+            """
+_podcastStatus = { breeze: { online: true } };
+fillPodcastEngineSelect();
+const sel = _els['podcast-engine'];
+log.push(JSON.stringify({
+    options: sel.children.map(o => ({ value: o.value, disabled: o.disabled })),
+    selected: sel.value,
+}));
+"""
+        )
+    )
+    data = json.loads(out)
+    assert [o["value"] for o in data["options"]] == ["breeze", "kokoro"]
+    assert data["options"][0]["disabled"] is False, "Breeze is online, so it must be selectable"
+    assert data["selected"] == "breeze", "Breeze is the default when it is available"
+
+
+def test_the_engine_selector_disables_breeze_and_defaults_to_kokoro_when_offline():
+    out = run_js(
+        podcast_js(
+            """
+_podcastStatus = { breeze: { online: false } };
+fillPodcastEngineSelect();
+const sel = _els['podcast-engine'];
+log.push(JSON.stringify({
+    breeze_disabled: sel.children[0].disabled,
+    selected: sel.value,
+}));
+"""
+        )
+    )
+    data = json.loads(out)
+    assert data["breeze_disabled"] is True, "an unavailable Breeze must not be selectable"
+    assert data["selected"] == "kokoro", "Kokoro is the fallback default"
+
+
+def test_render_hosts_shows_breeze_controls_when_breeze_is_selected():
+    out = _render_hosts(
+        """
+_podcastVoices = { saved_profiles: [{ id: 'p1', name: 'Mira', ref_b64: 'ZmFrZQ==' }, { id: 'p2', name: 'NoRef' }],
+                   roster: [
+    { pair_id: 'duo_warm', slot: 'a', name: 'Ada', voice: 'af_nicole', role: 'host', how: 'A warm woman' },
+] };
+_podcastStatus = { audio: { voices: ['af_nicole'] } };
+_els['podcast-pair'].value = 'duo_warm';
+_els['podcast-engine'].value = 'breeze';
+_els['podcast-duck'].value = '20';
+renderPodcastHosts();
+const __OUT__ = {
+    classes: _els['podcast-hosts'].children[0].children.map(c => c.className),
+    how_value: _els['podcast-hosts'].children[0].children[1].value,
+    ref_options: _els['podcast-hosts'].children[0].children[2].children.map(o => o.value),
+};
+"""
+    )
+    data = json.loads(out)
+    assert "js-podcast-how" in data["classes"], "Breeze needs an editable how description"
+    assert "js-podcast-ref" in data["classes"], "Breeze needs a saved voice reference picker"
+    assert "js-podcast-voice" not in data["classes"], "the Kokoro voice select belongs to fast mode"
+    assert data["how_value"] == "A warm woman", "the curated description pre-fills the editor"
+    assert data["ref_options"] == ["", "p1"], "only saved voices that carry reference audio are offered"
+
+
+def test_render_hosts_shows_kokoro_controls_when_kokoro_is_selected():
+    out = _render_hosts(
+        """
+_podcastVoices = { saved_profiles: [], roster: [
+    { pair_id: 'duo_warm', slot: 'a', name: 'Ada', voice: 'af_nicole', role: 'host' },
+] };
+_podcastStatus = { audio: { voices: ['af_nicole'] } };
+_els['podcast-pair'].value = 'duo_warm';
+_els['podcast-engine'].value = 'kokoro';
+_els['podcast-duck'].value = '20';
+renderPodcastHosts();
+const __OUT__ = _els['podcast-hosts'].children[0].children.map(c => c.className);
+"""
+    )
+    classes = json.loads(out)
+    assert "js-podcast-voice" in classes, "Kokoro fast mode keeps the voice picker"
+    assert "js-podcast-clone" in classes, "Kokoro fast mode keeps the OpenVoice clone picker"
+    assert "js-podcast-how" not in classes, "the Breeze description belongs to the lifelike engine"
+
+
+def test_collect_sends_the_engine_and_the_kokoro_voice_overrides():
+    """The brief is explicit: the selected Kokoro voice must actually ride in
+    the request, not just the clone profiles."""
+    out = _collect((
+            {
+                "#podcast-hosts select.js-podcast-voice": [
+                    {"dataset": {"slot": "a"}, "value": "af_heart"},
+                    {"dataset": {"slot": "b"}, "value": "am_adam"},
+                ],
+            },
+            """
+_els['podcast-script'].value = 'x';
+_els['podcast-pair'].value = 'duo_deep';
+_els['podcast-engine'].value = 'kokoro';
+const __RESULT__ = collectPodcastRequest();
+""",
+        )
+    )
+    body = json.loads(out)
+    assert body["tts_engine"] == "kokoro"
+    assert body["voice_overrides"] == {
+        "host_voice_duo_deep_a": "af_heart",
+        "host_voice_duo_deep_b": "am_adam",
+    }
+    assert "voice_hows" not in body, "the Breeze description only rides with Breeze"
+    assert "voice_refs" not in body
+
+
+def test_collect_sends_breeze_hows_and_refs_when_breeze_is_selected():
+    out = _collect((
+            {
+                "#podcast-hosts textarea.js-podcast-how": [
+                    {"dataset": {"slot": "a"}, "value": "A brisk, cheerful woman"},
+                ],
+                "#podcast-hosts select.js-podcast-ref": [
+                    {"dataset": {"slot": "b"}, "value": "p1"},
+                ],
+            },
+            """
+_els['podcast-script'].value = 'x';
+_els['podcast-pair'].value = 'duo_warm';
+_els['podcast-engine'].value = 'breeze';
+const __RESULT__ = collectPodcastRequest();
+""",
+        )
+    )
+    body = json.loads(out)
+    assert body["tts_engine"] == "breeze"
+    assert body["voice_hows"] == {"host_how_duo_warm_a": "A brisk, cheerful woman"}
+    assert body["voice_refs"] == {"host_ref_duo_warm_b": {"profile_id": "p1"}}
+
+
+def test_the_panel_wording_does_not_hardcode_kokoro_as_the_only_voice():
+    """The header and the bed meta used to say 'Kokoro' as if it were the only
+    engine; with Breeze present the wording must not exclude it."""
+    panel = HTML[HTML.index('id="view-podcast"') : HTML.index('id="view-requests"')]
+    assert "Breeze" in panel, "the panel should mention Breeze TTS 2"
+    # The bed meta text is built in JS; it must not claim the bed matches
+    # Kokoro specifically any more.
+    assert "to match Kokoro" not in JS
+
+
+def test_the_engine_selector_id_is_declared_in_the_template():
+    assert 'id="podcast-engine"' in HTML

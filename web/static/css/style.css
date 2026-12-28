@@ -4564,12 +4564,33 @@ a.badge {
     #view-audio input[type="range"],
     #view-podcast input[type="range"] {
         width: 100% !important;
-        min-height: 28px;
+        min-height: 44px;
     }
     #podcast-sting,
     #podcast-topic {
         flex: 1 1 100% !important;
         min-width: 0 !important;
+        min-height: 44px;
+        padding-top: 0.55rem !important;
+        padding-bottom: 0.55rem !important;
+    }
+    #podcast-words {
+        min-height: 44px;
+        padding-top: 0.55rem !important;
+        padding-bottom: 0.55rem !important;
+    }
+    #view-podcast .btn {
+        min-height: 44px;
+    }
+    /* Podcast Studio: engine picker, per-host voice/how/ref controls and the
+       host selects all get a 44px touch target and readable labels on mobile. */
+    #view-podcast select,
+    #view-podcast textarea {
+        min-height: 44px;
+        font-size: 0.8rem;
+    }
+    #view-podcast .podcast-host-label {
+        font-size: 0.8rem;
     }
     /* Mobile Sheet quick actions footer */
     .mobile-sheet-quick-actions {

@@ -15,6 +15,15 @@ This document covers Podcast Studio, Piper voices, OpenVoice cloning, speaker id
 - `mix_podcast` warns on a **cross-gender clone** - OpenVoice transfers timbre badly across gender, so the roster carries `source_gender` and the panel labels such an option rather than silently offering it.
 - **The MusicGen 1500-token clamp is silent.** `max_new_tokens = min(duration_s*50, 1500)`, so a 180 s request returns 200 with 30 s of audio. The only tell is `meta.duration_s < meta.requested_duration_s`; the render route warns when it sees that.
 
+### Breeze TTS 2 voice controls in the Podcast Studio
+
+- Every curated host carries a default `how` description (the natural-language voice preset Breeze TTS 2 turns into a lifelike voice) plus its Kokoro fallback voice, so the pair always has both a described voice and a quick one.
+- `GET /api/podcast/voices` returns the roster with each host's Kokoro `voice`, Breeze `how`, optional `breeze_ref`/`breeze_ref_text`, and the saved voice profiles.
+- `GET /api/podcast/status` reports `breeze` (online, `via`, `max_lines`, `max_chars`) alongside the audio and proxy state; `online` is true only when the audio-server health body is real and the proxy is reachable, because the talk call goes through the proxy.
+- `POST /api/podcast/render` takes `tts_engine`: `"breeze"` (the default when the stack can serve it) sends one order to the proxy `/v1/audio/talk`, with one line per chunk (Breeze caps a line at 900 characters and an order at 200 lines), and then mixes the returned WAVs with the bed/sting; `"kokoro"` keeps one request per turn to the audio server.
+- Per-host edits ride along: `voice_hows` (`host_how_<pair>_<slot>` -> a Breeze description), `voice_refs` (`host_ref_<pair>_<slot>` -> `{"ref_b64", "ref_text"}`, or `{"profile_id": ...}` resolved against the saved voice profiles), and `voice_overrides` (`host_voice_<pair>_<slot>` -> a Kokoro voice).
+- The panel has an engine selector: Breeze TTS 2 when it is available, Kokoro (fast fallback) otherwise. When Breeze is selected, each host row shows the editable description and the optional saved voice reference; when Kokoro is selected, the Kokoro voice and OpenVoice clone dropdowns stay.
+
 ## Piper voices (`POST /api/tts` with `voice: "piper:<name>"`)
 
 - So Jarvis can send every voice it uses here, the audio server also speaks Piper (`piper-tts==1.8.0`, pinned in `Dockerfile.audio`, onnxruntime on the CPU; it never touches the GPU, Kokoro or `_lock`).
