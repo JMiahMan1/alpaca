@@ -257,9 +257,11 @@ def watchdog_config_from_env() -> dict[str, int]:
 
     return {
         "max_runtime_s": _int("CURATOR_JOB_MAX_RUNTIME_S", 3600, 60),
+        "max_total_runtime_s": _int("CURATOR_JOB_MAX_TOTAL_RUNTIME_S", 7200, 60),
         "no_progress_s": _int("CURATOR_JOB_NO_PROGRESS_S", 1800, 60),
         "max_fallthroughs": _int("CURATOR_JOB_MAX_FALLTHROUGHS", 20, 1),
         "max_attempts": _int("CURATOR_JOB_MAX_ATTEMPTS_TOTAL", 30, 1),
+        "max_verification_failures_total": _int("CURATOR_JOB_MAX_VERIFICATION_FAILURES_TOTAL", 10, 1),
         "max_requeue_loops": _int("CURATOR_JOB_MAX_REQUEUE_LOOPS", 10, 1),
         "stuck_queued_s": _int("CURATOR_JOB_STUCK_QUEUED_S", 1800, 60),
     }
@@ -1167,11 +1169,17 @@ class GitRepo:
             digest.update(b"\0")
         return digest.hexdigest()
 
+    #: Files larger than this are skipped completely by ``changed_file_texts`` so
+    #: large source files (e.g. >1 MB gateway entrypoints) are never paired with
+    #: ``new=None`` and falsely flagged as deleted by ``lost_code``.
+    MAX_CHANGED_FILE_BYTES = 5_000_000
+
     def changed_file_texts(self, base_sha: str | None) -> dict[str, tuple[str | None, str | None]]:
         """Each changed text file as (text at ``base_sha``, text in the worktree).
 
         ``None`` for a side that does not exist (an added or deleted file).
-        Files over 1 MB or not UTF-8 are left out: they are not hand-written code.
+        Files over ``MAX_CHANGED_FILE_BYTES`` or not UTF-8 are left out on both
+        sides so large existing files are never misreported as deleted.
         """
         base_sha = self._compare_with(base_sha)
         if not base_sha:
@@ -1183,14 +1191,18 @@ class GitRepo:
         for path in (line.strip() for line in result.stdout.splitlines()):
             if not path:
                 continue
-            before = self._git("show", f"{base_sha}:{path}")
-            old = before.stdout if before.returncode == 0 else None
             new: str | None = None
             candidate = Path(self.worktree) / path
             try:
-                if candidate.is_file() and candidate.stat().st_size <= 1_000_000:
+                if candidate.is_file():
+                    if candidate.stat().st_size > self.MAX_CHANGED_FILE_BYTES:
+                        continue
                     new = candidate.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
+                continue
+            before = self._git("show", f"{base_sha}:{path}")
+            old = before.stdout if before.returncode == 0 else None
+            if old is not None and len(old.encode("utf-8", errors="replace")) > self.MAX_CHANGED_FILE_BYTES:
                 continue
             texts[path] = (old, new)
         return texts
@@ -2124,6 +2136,12 @@ class Supervisor:
             " AND sequence>? ORDER BY sequence ASC",
             (job_id, since),
         )
+        total_verif_row = self.store.fetchone(
+            "SELECT COUNT(*) AS n FROM job_events WHERE job_id=?"
+            " AND type IN ('VERIFICATION_FAILED', 'VERIFY_FIXUP') AND sequence>?",
+            (job_id, since),
+        ) or {"n": 0}
+        total_verification_failures = int(total_verif_row["n"])
         newest_attempt = self.store.fetchone(
             "SELECT payload_json FROM job_events WHERE job_id=? AND type='ATTEMPT_STARTED' ORDER BY sequence DESC LIMIT 1",
             (job_id,),
@@ -2179,12 +2197,24 @@ class Supervisor:
             attempts[0]["started_at"] if attempts else None
         ) or job.get("created_at")
         runtime_s = max(0.0, now - (iso_to_epoch(started_at) or now))
+        first_started_row = self.store.fetchone(
+            "SELECT created_at FROM job_events WHERE job_id=?"
+            " AND type IN ('JOB_STARTED', 'ATTEMPT_STARTED') AND sequence>? ORDER BY sequence ASC LIMIT 1",
+            (job_id, since),
+        )
+        first_started_at = (first_started_row or {}).get("created_at") or started_at
+        total_runtime_s = max(runtime_s, now - (iso_to_epoch(first_started_at) or now))
 
         if state == "running":
             if age_s >= cfg["no_progress_s"]:
                 reasons.append(f"no progress for {int(age_s)}s (limit {cfg['no_progress_s']}s)")
             if runtime_s >= cfg["max_runtime_s"] and last_commit_at is None:
                 reasons.append(f"running for {int(runtime_s)}s without a commit (limit {cfg['max_runtime_s']}s)")
+            if total_runtime_s >= cfg.get("max_total_runtime_s", 7200):
+                reasons.append(
+                    f"running for {int(total_runtime_s)}s without finishing"
+                    f" (total limit {cfg.get('max_total_runtime_s', 7200)}s)"
+                )
             if attempt_count >= cfg["max_attempts"]:
                 reasons.append(f"{attempt_count} attempts recorded (limit {cfg['max_attempts']})")
             if worked_count >= cfg["max_fallthroughs"]:
@@ -2192,6 +2222,11 @@ class Supervisor:
             if repeated_identical_verification >= max_verification_failures():
                 reasons.append(
                     f"repeated identical verification failures ({repeated_identical_verification}, limit {max_verification_failures()})"
+                )
+            if total_verification_failures >= cfg.get("max_verification_failures_total", 10):
+                reasons.append(
+                    f"verification failed {total_verification_failures} times across commits/models"
+                    f" (limit {cfg.get('max_verification_failures_total', 10)})"
                 )
         elif state == "queued":
             # Waiting for a free route is not being stuck, however long it
