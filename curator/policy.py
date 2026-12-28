@@ -21,6 +21,7 @@ from .provider_status import provider_vision_caveat
 from .router import MAX_COOLDOWN_S
 from .scoring import (
     KINDS,
+    LOOP_WINDOW_DAYS,
     NOWORK_MOSTLY_RATE,
     NOWORK_WINDOW_DAYS,
     SCORING_VERSION,
@@ -31,6 +32,7 @@ from .scoring import (
     family_of_route,
     is_free_route,
     job_track_record,
+    loop_record,
     no_work_record,
     rank_candidates,
     seed_observations,
@@ -822,6 +824,22 @@ def select(
                 f"hands in no work: {record.no_work} of {record.tries} tries in the last {NOWORK_WINDOW_DAYS} days"
             )
 
+    # A route that keeps repeating tool calls until Curator stops it also goes
+    # to the end of the line (Dec 2026: free routes looped dozens of times
+    # while barely finishing jobs). Too few tries stay unknown, and consecutive
+    # clean finishes move the route back up automatically.
+    loops = loop_record(store, now_epoch=now_epoch, window_days=LOOP_WINDOW_DAYS)
+    requested_native = constraints.requested_native_id
+    for route in eligible:
+        route_id = str(route.get("id"))
+        if route_id in last_choice or str(route.get("native_id") or "") == requested_native:
+            continue
+        lrec = loops.get(route_id)
+        if lrec is not None and lrec.demoted:
+            last_choice[route_id] = (
+                f"keeps looping: {lrec.loops} of {lrec.tries} tries in the last {LOOP_WINDOW_DAYS} days"
+            )
+
     # If no eligible routes remain after capability floor, fail early with clear reason.
     if not eligible:
         reasons = [f"no eligible route meets capability floor for {kind_for_floor}"]
@@ -879,6 +897,7 @@ def select(
         probe_latencies=probe_latencies,
         paid_allowed=not constraints.free_only,
         track=job_track_record(store, now_epoch=now_epoch),
+        loops=loops,
         local_last=local_last,
         needs_vision=constraints.needs_vision,
     )

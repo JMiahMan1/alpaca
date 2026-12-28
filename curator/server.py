@@ -2390,6 +2390,7 @@ def create_app(
                     "jobs": 0,
                     "finished": 0,
                     "fallthroughs": 0,
+                    "loops": 0,
                     "expected_minutes_per_finished_job": None,
                     "points": 0.0,
                 }

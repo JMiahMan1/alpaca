@@ -24,9 +24,11 @@ from statistics import median
 from typing import Any
 
 from .scoring import (
+    LOOP_MIN_TRIES,
     REVIEW_FAILED,
     REVIEW_PASSED,
     job_track_record,
+    loop_record,
     no_work_record,
     track_key,
 )
@@ -68,6 +70,10 @@ class ModelStats:
     #: never shown as "0 of 0", which would read as a clean record.
     no_work_tries: int = 0
     no_work_count: int = 0
+    #: Determinate ok-vs-looping tries over the period, and how many ended in a
+    #: tool-call loop. Fewer than LOOP_MIN_TRIES stays ``unknown``.
+    loop_tries: int = 0
+    loop_count: int = 0
 
     @property
     def no_work_display(self) -> str:
@@ -75,6 +81,20 @@ class ModelStats:
         if self.no_work_tries <= 0:
             return UNKNOWN
         return f"{self.no_work_count} of {self.no_work_tries} tries"
+
+    @property
+    def loop_rate(self) -> float | str:
+        """Share of determinate tries that ended looping, or ``unknown``."""
+        if self.loop_tries < LOOP_MIN_TRIES:
+            return UNKNOWN
+        return round(self.loop_count / self.loop_tries, 4)
+
+    @property
+    def loops_display(self) -> str:
+        """``7 of 9 tries`` ended looping, or ``unknown`` with too few tries."""
+        if self.loop_tries < LOOP_MIN_TRIES:
+            return UNKNOWN
+        return f"{self.loop_count} of {self.loop_tries} tries"
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -91,6 +111,10 @@ class ModelStats:
             "no_work": self.no_work_display,
             "no_work_tries": self.no_work_tries,
             "no_work_count": self.no_work_count,
+            "loops": self.loops_display,
+            "loop_rate": self.loop_rate,
+            "loop_tries": self.loop_tries if self.loop_tries >= LOOP_MIN_TRIES else 0,
+            "loop_count": self.loop_count if self.loop_tries >= LOOP_MIN_TRIES else 0,
         }
 
 
@@ -171,6 +195,18 @@ def model_stats(
         model_no_work_tries[key] = model_no_work_tries.get(key, 0) + record.tries
         model_no_work_count[key] = model_no_work_count.get(key, 0) + record.no_work
 
+    # Loop tries per route over the requested period, aggregated across routes
+    # sharing the same model track key. Fewer than LOOP_MIN_TRIES stays unknown.
+    loop_records = loop_record(store, now_epoch=now, window_days=window_days)
+    model_loop_tries: dict[str, int] = {}
+    model_loop_count: dict[str, int] = {}
+    for route_id, record in loop_records.items():
+        key = route_keys.get(str(route_id))
+        if not key:
+            continue
+        model_loop_tries[key] = model_loop_tries.get(key, 0) + record.tries
+        model_loop_count[key] = model_loop_count.get(key, 0) + record.loops
+
     # Finished attempts within the window, with output tokens: one query, not
     # one per model. error_class='ok' already excludes provider limits; ended_at
     # excludes interrupted (still running) attempts.
@@ -233,6 +269,8 @@ def model_stats(
             findings_confirmed=0,
             no_work_tries=model_no_work_tries.get(model, 0),
             no_work_count=model_no_work_count.get(model, 0),
+            loop_tries=model_loop_tries.get(model, 0) if model_loop_tries.get(model, 0) >= LOOP_MIN_TRIES else 0,
+            loop_count=model_loop_count.get(model, 0) if model_loop_tries.get(model, 0) >= LOOP_MIN_TRIES else 0,
         )
         if model_seconds.get(model, 0.0) > 0 and model_tokens.get(model, 0.0) > 0:
             stats[model].tokens_per_second = round(model_tokens[model] / model_seconds[model], 4)
