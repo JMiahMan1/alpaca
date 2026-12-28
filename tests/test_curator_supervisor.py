@@ -987,27 +987,32 @@ def test_an_unavailable_harness_hands_the_job_to_another_harness(store, worktree
     calls: list[Any] = []
     behaviors: list[Any] = []
 
+    def held_slots() -> list[Any]:
+        return store.fetchall(
+            "SELECT resource_id, owner_id, fencing_token FROM leases"
+            " WHERE resource_id LIKE ?",
+            ("slot:account:opencode:%",),
+        )
+
     def launcher(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
         index = len(calls)
         calls.append({"entry": entry, "prompt": prompt, "resume": resume, "state": state})
         if index == 0:
             raise RuntimeError(why)
+        # The refused attempt's slot must be free by the time the next harness
+        # launches: this group's capacity is one, so a leaked lease would have
+        # stopped the second route from being acquired at all and we would not
+        # be here. Exactly one row (this attempt's) is the observable proof.
+        rows = held_slots()
+        assert len(rows) == 1, f"refused route still holds a lease: {rows}"
+        assert entry.lease is not None and rows[0]["resource_id"] == entry.lease.resource_id
         return behaviors[0](entry, prompt, resume, state)
 
-    # A real LeaseManager makes self.router.release(entry) in the except branch
-    # actually free the refused route's slot instead of being a no-op. Capture
-    # release calls so the test verifies the refused route's lease is handed back
-    # (same-owner re-acquire and end-of-job cleanup would otherwise mask it).
+    # Capacity one on the shared opencode account group: the refused route and
+    # the fallback route compete for the same slot, so a stranded lease from the
+    # refusal shows up as a skipped route rather than a hand-off.
     leases = LeaseManager(store, clock=clock)
     leases.set_capacity("account:opencode", 1)
-    released: list[Any] = []
-    _real_release = leases.release
-
-    def capture_release(lease: Any, owner_id: str | None = None) -> bool:
-        released.append(lease)
-        return _real_release(lease, owner_id)
-
-    leases.release = capture_release
     supervisor = make_supervisor(store, harness, launcher, clock, leases=leases)
     job_id = create_job(supervisor, worktree, write_brief(tmp_path))
     behaviors.append(finishing_worker(worktree, job_dir(tmp_path, job_id)))
@@ -1024,11 +1029,12 @@ def test_an_unavailable_harness_hands_the_job_to_another_harness(store, worktree
     unavailable = next(e for e in store.events(job_id) if e["type"] == "HARNESS_UNAVAILABLE")
     assert unavailable["payload"]["why"] == why
     assert unavailable["payload"]["native_id"] == first["native_id"]
-    # The refused route's lease was released back to the lease manager.
-    assert released, "self.router.release(entry) was never called for the refused route"
-    assert any(
-        str(getattr(rls, "resource_id", rls)).startswith("slot:account:opencode:") for rls in released
-    ), "the released lease is not the refused opencode route's slot"
+    # No row is left behind for the refused route and the slot is acquirable
+    # by a different owner, so the lease was actually handed back.
+    assert held_slots() == [], f"a lease row survived the job: {held_slots()}"
+    other = leases.acquire("account:opencode", "job_other_owner")
+    assert other is not None, "another owner could not acquire the refused route's slot group"
+    leases.release(other)
     # The job did not end as an error because one harness was unavailable.
     assert result["status"] != "failed"
 
