@@ -673,6 +673,8 @@ services:
       # Approved work merges itself once its checks are green: "owner/name:base, owner/name:base".
       # Empty: a person merges (docs/MODEL_CURATOR.md, "Landing").
       CURATOR_LANDING: "${CURATOR_LANDING:-}"
+      # Optional authenticated gh CLI command for GitHub API reads (e.g. "ssh -o BatchMode=yes user@host gh").
+      CURATOR_GH_CMD: "${CURATOR_GH_CMD:-}"
       LLAMA_SERVER_URL: "http://llama-server:8080"
       PRISM_LLAMA_SERVER_URL: "http://llama-server-prism:8082"
       VISION_LLAMA_SERVER_URL: "http://llama-server-vision:8084"

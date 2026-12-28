@@ -81,3 +81,40 @@ def test_brief_asks_for_it_allows_negation_after_removal_clause():
         "curator/cline_client.py",
         "Never remove Cline integrations.",
     ) is False
+
+
+def test_read_github_uses_curator_gh_cmd_with_ssh_quoting(monkeypatch):
+    import subprocess as sp
+
+    from curator import landing as landing_mod
+
+    seen = []
+
+    def fake_run(cmd, **_kw):
+        seen.append(cmd)
+        return sp.CompletedProcess(cmd, 0, stdout='{"ok": true}', stderr="")
+
+    monkeypatch.setenv("CURATOR_GH_CMD", "ssh -o BatchMode=yes user@host gh")
+    monkeypatch.setattr(landing_mod.subprocess, "run", fake_run)
+    result = landing_mod.read_github("/repos/JMiahMan1/alpaca/actions/runs?per_page=30")
+    assert result == {"ok": True}
+    assert seen == [["ssh", "-o", "BatchMode=yes", "user@host", "gh", "api", "'/repos/JMiahMan1/alpaca/actions/runs?per_page=30'"]]
+
+
+def test_read_github_uses_local_gh_when_available(monkeypatch):
+    import subprocess as sp
+
+    from curator import landing as landing_mod
+
+    seen = []
+
+    def fake_run(cmd, **_kw):
+        seen.append(cmd)
+        return sp.CompletedProcess(cmd, 0, stdout='{"workflow_runs": []}', stderr="")
+
+    monkeypatch.delenv("CURATOR_GH_CMD", raising=False)
+    monkeypatch.setattr(landing_mod.shutil, "which", lambda name: "/usr/local/bin/gh" if name == "gh" else None)
+    monkeypatch.setattr(landing_mod.subprocess, "run", fake_run)
+    result = landing_mod.read_github("/repos/JMiahMan1/alpaca/actions/runs?per_page=5")
+    assert result == {"workflow_runs": []}
+    assert seen == [["/usr/local/bin/gh", "api", "/repos/JMiahMan1/alpaca/actions/runs?per_page=5"]]
