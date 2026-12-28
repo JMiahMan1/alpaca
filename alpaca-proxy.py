@@ -8900,7 +8900,7 @@ def stitch_video_files(paths: list[Path], out_path: Path) -> Path | None:
         "ffmpeg", "-nostdin", "-v", "error", "-y",
         *inputs,
         "-filter_complex", ";".join(filter_parts),
-        "-map", "[out]", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_path),
+        "-map", "[out]", "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_path),
     ]
     try:
         done = subprocess.run(command, capture_output=True, text=True, timeout=1800)
@@ -9132,8 +9132,8 @@ def _guess_container(raw: bytes) -> tuple[str, str]:
     return ".bin", "application/octet-stream"
 
 
-def _transcode_video_to_mp4(raw: bytes, src_suffix: str) -> bytes | None:
-    """Convert non-browser video containers (such as sd-server AVI) into H.264 MP4."""
+def _transcode_video_to_mp4(raw: bytes, src_suffix: str, keep_audio: bool = True) -> bytes | None:
+    """Convert non-universal containers (sd-server AVI or VP8 WebM) into H.264 MP4."""
     if not raw or not shutil.which("ffmpeg"):
         return None
     workdir = video_clips_dir() / f".transcode-{uuid.uuid4().hex[:8]}"
@@ -9142,12 +9142,15 @@ def _transcode_video_to_mp4(raw: bytes, src_suffix: str) -> bytes | None:
         src = workdir / f"in{src_suffix}"
         dst = workdir / "out.mp4"
         src.write_bytes(raw)
+        audio_flags = ["-c:a", "aac", "-b:a", "128k"] if keep_audio else ["-an"]
         done = subprocess.run(
             [
                 "ffmpeg", "-nostdin", "-v", "error", "-y",
                 "-i", str(src),
-                "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-movflags", "+faststart",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                "-pix_fmt", "yuv420p",
+                *audio_flags,
+                "-movflags", "+faststart",
                 str(dst),
             ],
             capture_output=True,
@@ -9156,13 +9159,58 @@ def _transcode_video_to_mp4(raw: bytes, src_suffix: str) -> bytes | None:
         )
         if done.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
             return dst.read_bytes()
-        logger.warning("ffmpeg AVI->MP4 transcode returned %s: %s", done.returncode, (done.stderr or "")[:400])
+        logger.warning("ffmpeg %s->MP4 transcode returned %s: %s", src_suffix, done.returncode, (done.stderr or "")[:400])
         return None
     except Exception as e:
-        logger.warning("ffmpeg AVI->MP4 transcode failed: %r", e)
+        logger.warning("ffmpeg %s->MP4 transcode failed: %r", src_suffix, e)
         return None
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _video_profile_info(requested_model: str) -> tuple[dict[str, Any], bool]:
+    """Return ``(video_defaults, is_ltx)`` from the model's .profile.json if available."""
+    wanted = public_model_name(requested_model).lower()
+    profile: dict[str, Any] = {}
+    for name, blob, _meta in iter_all_sd_models():
+        if name == requested_model or public_model_name(name).lower() == wanted:
+            profile = get_model_profile(blob) or {}
+            break
+    defaults = profile.get("video_defaults") if isinstance(profile.get("video_defaults"), dict) else {}
+    video_family = str(profile.get("video_family") or "").lower()
+    is_ltx = "ltx" in requested_model.lower() or video_family.startswith("ltx")
+    return dict(defaults), is_ltx
+
+
+def _aspect_matched_video_size(image_value: Any, default_w: int, default_h: int) -> tuple[int, int]:
+    """Choose (width, height) matching an input photo's aspect ratio at the default pixel budget."""
+    raw = _decode_image_data(image_value)
+    if not raw:
+        return default_w, default_h
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as img:
+            iw, ih = img.size
+        if iw <= 0 or ih <= 0:
+            return default_w, default_h
+        aspect = max(0.55, min(1.82, iw / ih))
+        area = float(default_w * default_h)
+        w = max(256, min(1024, round((area * aspect) ** 0.5 / 32.0) * 32))
+        h = max(256, min(1024, round((area / aspect) ** 0.5 / 32.0) * 32))
+        return w, h
+    except Exception:
+        return default_w, default_h
+
+
+def _snap_video_frames(count: int, is_ltx: bool, *, cap_derived: bool = False) -> int:
+    """Snap frame counts to LTX-2's 8*k+1 temporal requirement."""
+    if not is_ltx:
+        return max(1, int(count))
+    snapped = max(17, round((max(1, int(count)) - 1) / 8.0) * 8 + 1)
+    if cap_derived:
+        snapped = min(121, snapped)
+    return snapped
 
 
 def _save_clip_bytes(raw: bytes, model: str, output_format: str) -> dict[str, Any] | None:
@@ -9183,13 +9231,20 @@ def _save_clip_bytes(raw: bytes, model: str, output_format: str) -> dict[str, An
     return {"filename": name, "url": f"/api/video/clips/{name}", "mime": mime, "bytes": len(raw)}
 
 
-def _persist_take_items(items: list[dict], model: str, output_format: str) -> list[dict]:
+def _persist_take_items(
+    items: list[dict],
+    model: str,
+    output_format: str,
+    *,
+    keep_audio: bool = True,
+) -> list[dict]:
     """Save a finished take's first decodable media blob and attach clip metadata.
 
     Every finished generation (single take, stitched result, or stitch fallback)
-    is persisted so the saved-clips gallery can list and serve it. Non-browser
-    video containers like sd-server's AVI are transcoded to MP4 when ffmpeg is
-    available so browsers can play them directly.
+    is persisted so the saved-clips gallery can list and serve it. Non-universal
+    video containers (sd-server AVI or VP8 WebM) are transcoded to H.264 MP4
+    when ffmpeg is available so iOS, Android, Safari, and desktop browsers play
+    them reliably.
     """
     enriched: list[dict] = []
     saved = None
@@ -9200,8 +9255,8 @@ def _persist_take_items(items: list[dict], model: str, output_format: str) -> li
         blob = _b64_to_bytes(current.get("b64_json") or "")
         if blob and saved is None:
             suffix, _mime = _guess_container(blob)
-            if output_format == "video" and suffix == ".avi":
-                mp4_bytes = _transcode_video_to_mp4(blob, suffix)
+            if output_format == "video" and suffix in (".avi", ".webm"):
+                mp4_bytes = _transcode_video_to_mp4(blob, suffix, keep_audio=keep_audio)
                 if mp4_bytes:
                     blob = mp4_bytes
                     current["b64_json"] = base64.b64encode(mp4_bytes).decode("ascii")
@@ -9225,7 +9280,7 @@ async def generate_videos(request: Request) -> JSONResponse:
       expression per the prompt using 1+ reference images
     - AI motion stitching: generate consecutive motion clips from ordered keyframes
       and concatenate them into one continuous video or animated GIF
-    - Optional reference audio (ref_audios) for synchronized audio
+    - Optional reference audio (ref_audios) or audio prompt for synchronized audio
     - output_format: "video" or "gif"
     """
     global active_sd_requests, _last_picture_at
@@ -9234,19 +9289,20 @@ async def generate_videos(request: Request) -> JSONResponse:
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON payload.") from None
 
-    # 1. Validate parameters first
+    # 1. Resolve model and LoRAs (never run fill_image_defaults on video models,
+    #    which would inject image-model step counts into the video prompt).
     raw_model = payload.get("model")
     model_config = raw_model if isinstance(raw_model, dict) else None
     requested_model = (str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() else "") or default_video_model()
     try:
-        # settle_loras still runs for its side effects: it takes any "lora" out of the
-        # payload and folds trigger words into the prompt before the defaults fill in.
         settle_loras(payload, requested_model)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    fill_image_defaults(payload, requested_model)
 
-    # 2. Validate and coerce video-native parameters
+    video_defaults, is_ltx = _video_profile_info(requested_model)
+
+    # 2. Extract any explicit video-native quality overrides (converted to structured
+    #    sample_params JSON instead of <sd_cpp_extra_args>, which vid_gen does not strip).
     native = extract_sd_video_native_params(payload)
 
     # 3. Claim the SD slot BEFORE ensure/load so unload_sd_model() cannot restart
@@ -9258,22 +9314,19 @@ async def generate_videos(request: Request) -> JSONResponse:
     request_id = ""
     my_turn = False
     try:
-        # The turn starts before the model is checked: a request for another model restarts
-        # the picture server, which killed the picture somebody else was waiting for.
         my_turn = await sd_execution_lock.acquire()
         await let_people_go_first()
         await _to_the_end(ensure_sd_model_loaded(requested_model))
 
-        # Translate the OpenAI-shaped quality fields into the native block sd-server
-        # actually reads (applied at most once so <sd_cpp_extra_args> is never duplicated).
-        prompt_text = str(payload.get("prompt", "") or "")
-        if native:
-            payload = {k: v for k, v in payload.items() if k not in _SD_NATIVE_PARAM_PATHS}
-            prompt_text = apply_sd_video_native_params(prompt_text, native)
-            payload["prompt"] = prompt_text
+        # Keep prompt clean natural language: strip any stray <sd_cpp_extra_args> block
+        # because /sdcpp/v1/vid_gen passes prompt directly to Gemma-4 and would otherwise
+        # render literal parameter JSON text across the generated video.
+        prompt_text = _SD_EXTRA_ARGS_RE.sub("", str(payload.get("prompt", "") or "")).strip()
+        with_audio = bool(payload.get("with_audio", False))
+        audio_prompt = str(payload.get("audio_prompt") or "").strip()
+        if with_audio and audio_prompt:
+            prompt_text = f"{prompt_text}. Audio: {audio_prompt}" if prompt_text else audio_prompt
 
-        # Track this request in the Active Requests UI (so SD generations are visible
-        # alongside LLM chat/completion requests).
         request_id = str(uuid.uuid4())[:8]
         register_active_request(
             request_id,
@@ -9285,12 +9338,13 @@ async def generate_videos(request: Request) -> JSONResponse:
         )
 
         logger.info(
-            "Forwarding video generation request: model=%s mode=%s output_format=%s keyframes=%d ref_images=%d",
+            "Forwarding video generation request: model=%s mode=%s output_format=%s keyframes=%d ref_images=%d with_audio=%s",
             requested_model,
             payload.get("mode"),
             payload.get("output_format", "video"),
             len(payload.get("keyframes") or []),
             len(payload.get("ref_images") or []),
+            with_audio,
         )
         sd_url = os.getenv("SD_SERVER_URL", "http://localhost:8081")
         headers = {
@@ -9310,23 +9364,45 @@ async def generate_videos(request: Request) -> JSONResponse:
         if len(keyframes) == 1 and not init_image:
             init_image = keyframes[0]
 
-        fps = int(payload.get("fps") or 8)
+        # LTX-2.5 image-to-video uses init_image (and optional end_image), not ref_images.
+        # Map caller ref_images to init_image (1 photo) or ordered keyframes (2+ photos)
+        # so the generated video actually animates the chosen photo(s) rather than running T2V.
+        if is_ltx and ref_images and not init_image and not keyframes:
+            if len(ref_images) == 1:
+                init_image = ref_images[0]
+            else:
+                keyframes = list(ref_images)
+            ref_images = []
+
+        default_fps = int(video_defaults.get("fps") or (24 if is_ltx else 8))
+        fps = int(payload.get("fps") or default_fps)
+
         raw_frames = payload.get("video_frames") if payload.get("video_frames") is not None else payload.get("frames")
         if raw_frames is not None:
-            video_frames = int(raw_frames)
+            video_frames = _snap_video_frames(int(raw_frames), is_ltx)
         elif payload.get("duration_seconds") is not None:
-            video_frames = max(9, round(float(payload["duration_seconds"]) * fps) + 1)
+            derived = round(float(payload["duration_seconds"]) * fps) + 1
+            video_frames = _snap_video_frames(derived, is_ltx, cap_derived=True)
         else:
-            video_frames = 33
+            default_frames = int(video_defaults.get("video_frames") or (49 if is_ltx else 33))
+            video_frames = _snap_video_frames(default_frames, is_ltx)
 
-        size_w, size_h = _parse_size_wh(payload.get("size") or payload.get("resolution"), 512, 512)
-        width = int(payload.get("width") or size_w)
-        height = int(payload.get("height") or size_h)
+        default_w = int(video_defaults.get("width") or (768 if is_ltx else 512))
+        default_h = int(video_defaults.get("height") or 512)
+        explicit_size = payload.get("size") or payload.get("resolution")
+        if payload.get("width") and payload.get("height"):
+            width, height = int(payload["width"]), int(payload["height"])
+        elif explicit_size:
+            size_w, size_h = _parse_size_wh(explicit_size, default_w, default_h)
+            width = int(payload.get("width") or size_w)
+            height = int(payload.get("height") or size_h)
+        else:
+            first_photo = init_image or (keyframes[0] if keyframes else (ref_images[0] if ref_images else None))
+            width, height = _aspect_matched_video_size(first_photo, default_w, default_h)
 
         # Build native sd-server /sdcpp/v1/vid_gen payload.
         # Do NOT send "model" as a string: sd-server validates "model" as a model_config object
         # and returns 400 {"code":"invalid_model_config","error":"expected an object"} for strings.
-        # The model is already loaded by ensure_sd_model_loaded(requested_model).
         native_payload: dict[str, Any] = {
             "prompt": prompt_text,
             "width": width,
@@ -9340,6 +9416,27 @@ async def generate_videos(request: Request) -> JSONResponse:
             native_payload["seed"] = int(payload["seed"])
         if payload.get("negative_prompt"):
             native_payload["negative_prompt"] = str(payload["negative_prompt"])
+
+        # Structured sample_params from profile video_defaults + caller overrides
+        sample_params: dict[str, Any] = {}
+        explicit_steps = native.get("sample_steps")
+        custom_sigmas = video_defaults.get("custom_sigmas") if isinstance(video_defaults.get("custom_sigmas"), list) else None
+        if explicit_steps is not None:
+            sample_params["sample_steps"] = int(explicit_steps)
+        elif custom_sigmas:
+            sample_params["custom_sigmas"] = list(custom_sigmas)
+        elif video_defaults.get("steps") is not None:
+            sample_params["sample_steps"] = int(video_defaults["steps"])
+        method = native.get("sample_method") or video_defaults.get("sampling_method")
+        if method:
+            sample_params["sample_method"] = str(method)
+        cfg = (native.get("guidance") or {}).get("txt_cfg") if isinstance(native.get("guidance"), dict) else None
+        if cfg is None and video_defaults.get("cfg_scale") is not None:
+            cfg = float(video_defaults["cfg_scale"])
+        if cfg is not None:
+            sample_params["guidance"] = {"txt_cfg": float(cfg)}
+        if sample_params:
+            native_payload["sample_params"] = sample_params
 
         # Add reference images and init/end frame for motion control
         if ref_images:
@@ -9371,6 +9468,9 @@ async def generate_videos(request: Request) -> JSONResponse:
                     take[field] = value
                 else:
                     take.pop(field, None)
+            # sd-server enforces mutual exclusion between init_image/end_image and ref_images
+            if is_ltx and (take.get("init_image") or take.get("end_image")):
+                take.pop("ref_images", None)
             resp = await make_on_the_cards(
                 lambda: ensure_sd_model_loaded(requested_model),
                 lambda: client_sd_httpx.post(
@@ -9410,12 +9510,12 @@ async def generate_videos(request: Request) -> JSONResponse:
         # GIF, join the frame lists and encode once.
         if len(takes) == 1:
             items, answer = takes[0]
-            items = _persist_take_items(items, requested_model, output_format)
+            items = _persist_take_items(items, requested_model, output_format, keep_audio=with_audio)
             result_data = {**answer, "data": items}
             if items and items[0].get("mime"):
                 result_data["mime"] = items[0]["mime"]
         else:
-            result_data = _stitch_takes(takes, requested_model, output_format, int(native_payload.get("fps") or 8))
+            result_data = _stitch_takes(takes, requested_model, output_format, int(native_payload.get("fps") or default_fps))
             if result_data.get("data") and result_data["data"][0].get("mime"):
                 result_data["mime"] = result_data["data"][0]["mime"]
         return JSONResponse(content=result_data)

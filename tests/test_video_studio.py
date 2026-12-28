@@ -379,14 +379,12 @@ def test_generate_video_forwards_payload_and_format(proxy_client, proxy, monkeyp
     assert "output_format" not in forwarded
     assert forwarded["width"] == 512
     assert forwarded["height"] == 512
-    assert forwarded["video_frames"] == 30
+    # LTX-2.x snaps frames to 8*k+1 (30 -> 33) and keeps prompt free of <sd_cpp_extra_args> text.
+    assert forwarded["video_frames"] == 33
     assert forwarded["fps"] == 8
-    # Quality fields travel inside the prompt's native block sd-server reads (applied once).
-    assert forwarded["prompt"].startswith("a person walking")
-    assert forwarded["prompt"].count("<sd_cpp_extra_args>") == 1
-    block = json.loads(forwarded["prompt"].split("<sd_cpp_extra_args>")[1].split("</sd_cpp_extra_args>")[0])
-    assert block["seed"] == 1337
-    assert block["frames"] == 30
+    assert forwarded["seed"] == 1337
+    assert forwarded["prompt"] == "a person walking"
+    assert "<sd_cpp_extra_args>" not in forwarded["prompt"]
 
 
 def test_generate_video_polls_native_job(proxy_client, proxy, monkeypatch, stub_sd_load):
@@ -761,9 +759,9 @@ def test_generate_video_normalizes_raw_base64_and_single_keyframe_without_string
     posted = client.post.call_args.kwargs["json"]
     assert "model" not in posted
     assert posted["init_image"] == "data:image/jpeg;base64,/9j/rawjpegbytes"
-    assert posted["video_frames"] == 41
-    assert posted["fps"] == 8
-    assert posted["prompt"].count("<sd_cpp_extra_args>") <= 1
+    assert posted["video_frames"] == 121
+    assert posted["fps"] == 24
+    assert "<sd_cpp_extra_args>" not in posted["prompt"]
 
 
 def test_generate_video_single_take_persists_clip(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
@@ -820,23 +818,107 @@ def test_job_media_reads_sd_server_result_media_list(proxy):
     assert items[0]["mime"] == "video/x-msvideo"
 
 
-def test_persist_take_items_transcodes_avi_to_mp4(proxy, tmp_path, monkeypatch):
+def test_persist_take_items_transcodes_avi_and_webm_to_mp4(proxy, tmp_path, monkeypatch):
     import base64
 
     monkeypatch.setenv("ALPACA_VIDEO_CLIPS_DIR", str(tmp_path / "video_clips"))
     avi_bytes = b"RIFF\x10\x00\x00\x00AVI fake-avi"
+    webm_bytes = b"\x1aE\xdf\xa3fake-webm"
     mp4_bytes = b"\x00\x00\x00\x18ftypmp42fake-mp4"
-    monkeypatch.setattr(proxy, "_transcode_video_to_mp4", lambda raw, suffix: mp4_bytes if suffix == ".avi" else None)
+    seen_audio = []
 
-    items = proxy._persist_take_items(
+    def fake_transcode(raw, suffix, keep_audio=True):
+        seen_audio.append((suffix, keep_audio))
+        return mp4_bytes if suffix in (".avi", ".webm") else None
+
+    monkeypatch.setattr(proxy, "_transcode_video_to_mp4", fake_transcode)
+
+    items_avi = proxy._persist_take_items(
         [{"b64_json": base64.b64encode(avi_bytes).decode("ascii")}],
         "ltx-2.5-22b-distilled--q4_k_m",
         "video",
+        keep_audio=False,
     )
-    assert len(items) == 1
-    assert items[0]["mime"] == "video/mp4"
-    assert items[0]["filename"].endswith(".mp4")
-    assert base64.b64decode(items[0]["b64_json"]) == mp4_bytes
+    assert len(items_avi) == 1
+    assert items_avi[0]["mime"] == "video/mp4"
+    assert items_avi[0]["filename"].endswith(".mp4")
+    assert base64.b64decode(items_avi[0]["b64_json"]) == mp4_bytes
+
+    items_webm = proxy._persist_take_items(
+        [{"b64_json": base64.b64encode(webm_bytes).decode("ascii")}],
+        "ltx-2.5-22b-distilled--q4_k_m",
+        "video",
+        keep_audio=True,
+    )
+    assert items_webm[0]["mime"] == "video/mp4"
+    assert seen_audio == [(".avi", False), (".webm", True)]
+
+
+def test_ltx_reference_photo_maps_to_init_image_and_matches_portrait_aspect(proxy_client, proxy, monkeypatch, stub_sd_load):
+    import base64
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (600, 900), (40, 80, 120)).save(buf, format="JPEG")
+    raw_jpg_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    monkeypatch.setattr(
+        proxy,
+        "iter_all_sd_models",
+        lambda: [("ltx-2.5-22b-distilled--q4_k_m", "/models/ltx.gguf", {})],
+    )
+    monkeypatch.setattr(
+        proxy,
+        "get_model_profile",
+        lambda _blob: {
+            "video_family": "ltx2",
+            "video_defaults": {
+                "steps": 8,
+                "cfg_scale": 1.0,
+                "sampling_method": "euler_a",
+                "fps": 24,
+                "video_frames": 49,
+                "width": 768,
+                "height": 512,
+                "custom_sigmas": [1.0, 0.5, 0.0],
+            },
+        },
+    )
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-ltx-1", "status": "completed", "data": [{"b64_json": "QUFB"}]},
+    )
+
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "mode": "reference",
+            "prompt": "Warm smile in soft morning light",
+            "ref_images": [raw_jpg_b64],
+            "duration_seconds": 3,
+            "with_audio": True,
+            "audio_prompt": "gentle morning birds and laughter",
+        },
+    )
+    assert resp.status_code == 200
+    forwarded = client.post.call_args.kwargs["json"]
+    # LTX-2.5 uses init_image (not ref_images) so the photo is faithfully animated.
+    assert forwarded["init_image"].startswith("data:image/jpeg;base64,")
+    assert "ref_images" not in forwarded
+    # Portrait 600x900 photo -> portrait video dimensions (height > width, multiples of 32).
+    assert forwarded["height"] > forwarded["width"]
+    assert forwarded["width"] % 32 == 0 and forwarded["height"] % 32 == 0
+    assert forwarded["fps"] == 24
+    # 3s * 24fps + 1 = 73 (8*9 + 1)
+    assert forwarded["video_frames"] == 73
+    assert forwarded["sample_params"]["sample_method"] == "euler_a"
+    assert forwarded["sample_params"]["custom_sigmas"] == [1.0, 0.5, 0.0]
+    assert forwarded["sample_params"]["guidance"]["txt_cfg"] == 1.0
+    assert "<sd_cpp_extra_args>" not in forwarded["prompt"]
+    assert "gentle morning birds and laughter" in forwarded["prompt"]
 
 
 # ---------------------------------------------------------------------------
