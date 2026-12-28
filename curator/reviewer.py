@@ -564,11 +564,22 @@ def rank_reviewer_routes(
         return result[:MAX_REVIEWER_ATTEMPTS]
 
 
+#: Capable flagship families whose approvals may settle a job even when not
+#: listed in STRENGTH_ORDER above. Small/fast models (nano, lightning, mini)
+#: stay excluded so they cannot settle or override reviews on their own.
+_EXTRA_STRONG_REVIEW_FAMILIES = (
+    "nemotron-3.5-super",
+    "gpt-6-luna",
+    "laguna-xs",
+    "qwen4-35b",
+    "qwen3-6-35b",
+)
+
 #: Families whose approval may finish a job. A weaker model may still report
 #: faults, but its "looks fine" decides nothing (Dec 2026: a very small model
 #: approved work that was missing the screen it was asked for).
 STRONG_REVIEW_FAMILIES = tuple(dict.fromkeys(
-    (*STRENGTH_ORDER["reasoning_planning"], *STRENGTH_ORDER["backend_agentic"][:4])
+    (*STRENGTH_ORDER["reasoning_planning"], *STRENGTH_ORDER["backend_agentic"][:4], *_EXTRA_STRONG_REVIEW_FAMILIES)
 ))
 
 
@@ -868,6 +879,60 @@ def split_for_review(diff: str, base: str, target: str, limit: int = DIFF_MAX_CH
     return parts if len(parts) > 1 else []
 
 
+def _norm_issue_path(path: str) -> str:
+    """Normalize a file path from an AI review issue for part matching."""
+    cleaned = str(path or "").strip().strip("`'\"").replace("\\", "/")
+    if cleaned.startswith(("a/", "b/")):
+        cleaned = cleaned[2:]
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return re.sub(r":\d+(?::\d+)?$", "", cleaned)
+
+
+def filter_part_issues(verdict: dict[str, Any], part: dict[str, Any] | None) -> dict[str, Any]:
+    """Drop split-review issues targeting files reviewed in other parts.
+
+    When a large diff is split into parts, each reviewer sees the full brief
+    but only one slice of the diff. Reviewers sometimes report requirements
+    for files in ``other_files`` as missing or unfixed because those files are
+    not in this part. Discard those out-of-part issues; if none remain on a
+    ``needs_fixes`` or ``rejected`` verdict (and no lessons were broken),
+    treat this part as approved.
+    """
+    if not part:
+        return verdict
+    issues = verdict.get("issues") or []
+    if not issues:
+        return verdict
+    part_files = {_norm_issue_path(p) for p in (part.get("files") or []) if p}
+    other_files = {_norm_issue_path(p) for p in (part.get("other_files") or []) if p} - part_files
+    if not other_files:
+        return verdict
+
+    def _belongs_to_other_part(raw_file: str) -> bool:
+        norm = _norm_issue_path(raw_file)
+        if not norm or norm in part_files:
+            return False
+        if norm in other_files:
+            return True
+        if any(p.endswith("/" + norm) for p in part_files):
+            return False
+        return any(o.endswith("/" + norm) for o in other_files)
+
+    kept = [issue for issue in issues if not _belongs_to_other_part(str(issue.get("file") or ""))]
+    dropped = len(issues) - len(kept)
+    if dropped == 0:
+        return verdict
+    updated = dict(verdict)
+    updated["issues"] = kept
+    if not kept and updated.get("verdict") in ("needs_fixes", "rejected") and not (updated.get("lessons_broken") or []):
+        updated["verdict"] = "approved"
+        note = f"(Dropped {dropped} out-of-part finding(s) targeting files reviewed in other parts.)"
+        prev = str(updated.get("summary") or "").strip()
+        updated["summary"] = f"{prev} {note}".strip()
+    return updated
+
+
 def lost_in_part(lost: Sequence[str], diff: str, files: Sequence[str]) -> list[str]:
     """The lost entries that the changes to these files took away."""
     blocks = [b for b in re.split(r"(?m)^(?=diff --git )", diff) if (files_in_diff(b) or [""])[0] in files]
@@ -990,12 +1055,16 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
     part = ctx.get("part")
     part_block = ""
     if part:
-        listing = "\n".join(f"- {name}" for name in part["other_files"][:60])
+        own_listing = "\n".join(f"- {name}" for name in (part.get("files") or [])[:60])
+        other_listing = "\n".join(f"- {name}" for name in (part.get("other_files") or [])[:60])
         part_block = (
             "## Only a part of a larger change\n"
-            "The change is too large for one review. Judge only the files in the diff below. Others review the rest, so"
-            " nothing is missing because it is not shown. These files changed as well; read them in the folder when"
-            f" the part depends on them:\n{listing}\n\n"
+            "The change is too large for one review and was split into parts. Judge ONLY the files shown in the diff"
+            " below. Other reviewers are reviewing the remaining files in separate parts, so NEVER report an issue for"
+            " any file in the other-parts list below, and NEVER claim a brief requirement for those other files is"
+            " missing or unfixed.\n"
+            f"Files in THIS part:\n{own_listing}\n\n"
+            f"Files in OTHER parts (do NOT report issues against these):\n{other_listing}\n\n"
         )
 
     # Build lost tests warning block
@@ -1021,6 +1090,7 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
         " to put them back as they were.\n"
         "A branch that is behind the main branch is not an issue: it is merged with the newest one and tested again"
         " before it lands. Name a fault only when you have seen it in the files, never as something to confirm.\n\n"
+        f"{part_block}"
         f"{TESTS_BLOCK if _TEST_PATH.search(ctx.get('diff') or '') else ''}"
         f"## Brief (truncated to {BRIEF_MAX_CHARS} chars)\n{ctx.get('brief', '')}\n\n"
         f"## Git diff {ctx.get('base_sha', '')}..{ctx.get('commit_sha', 'HEAD')}\n{ctx.get('diff', '')}\n\n"
@@ -1028,7 +1098,6 @@ def build_review_prompt(ctx: dict[str, Any]) -> str:
         f"## Test-failure signals from the worker report\n{flags_block}\n\n"
         f"{checks_block}"
         f"{lost_block}"
-        f"{part_block}"
         f"## Worker report\n{json.dumps(ctx.get('report', {}), sort_keys=True)}\n"
     )
     # Before the brief: a long diff cuts the end of the prompt off.
