@@ -93,7 +93,7 @@ from .roster import ModelRoster, create_roster
 from .router import ROUTE_COOLDOWN_STATES, Router
 from .scheduler import LaneScheduler, LeaseManager
 from .sessions import cleanup_sweep, record_sweep
-from .store import Store, env_flag, epoch_to_iso, iso_to_epoch, record_route_failure, utc_now_iso
+from .store import Store, env_flag, epoch_to_iso, get_cooling_routes, iso_to_epoch, record_route_failure, utc_now_iso
 from .supervisor import Supervisor, SupervisorConfig, resolve_step_size, worker_report_path
 from .turned_back import (
     TurnedBackMixin,
@@ -3245,6 +3245,15 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 reconciled += 1
                 out.append({"job_id": job_id, "decision": "rejected"})
             elif existing and str(existing["decision"]) in FINAL_DECISIONS:
+                # Never undo a post-review escalation (e.g. landing failed and moved to needs_human).
+                escalated_after = self.store.fetchone(
+                    "SELECT 1 FROM job_events WHERE job_id=? AND type='JOB_NEEDS_HUMAN'"
+                    " AND created_at > COALESCE((SELECT MAX(created_at) FROM reviews WHERE job_id=?), '')"
+                    " LIMIT 1",
+                    (job_id, job_id),
+                )
+                if escalated_after:
+                    continue
                 self._set_state_done(job_id)
                 self.store.append_event(
                     job_id,
@@ -3887,14 +3896,16 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
         )
 
     def _moved_on(self, job: dict[str, Any]) -> bool:
-        """Whether the job went back to work since this review began.
+        """Whether the job went back to work or settled since this review began.
 
         A person sent a job back while a review of the older commit was running; its findings then
         replaced the person's instructions, and a running job was marked as queued (Dec 2026).
         """
         now = self.store.fetchone("SELECT state FROM jobs WHERE id=?", (job["id"],))
         before = str(job.get("state") or "")
-        return bool(now) and str(now["state"]) != before and str(now["state"]) in ("queued", "running", "cancelled")
+        return bool(now) and str(now["state"]) != before and str(now["state"]) in (
+            "queued", "running", "cancelling", "cancelled", "done", "rejected", "needs_human",
+        )
 
     def _handle_reviewer_verdict(
         self,
@@ -4007,15 +4018,20 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             if queued is not None:
                 return queued
 
-        # Count prior AI fixup rounds for this job.
+        # Count prior AI fixup rounds for this job since the last human verdict.
         prior_rounds = 0
         for event in self.store.events(job_id):
-            if event["type"] == "AI_FIXUP_QUEUED":
+            if event["type"] == "REVIEW_VERDICT":
+                prior_rounds = 0
+            elif event["type"] == "AI_FIXUP_QUEUED":
                 payload = event.get("payload") or {}
                 # A diagnosis is a new start with a smaller piece of work.
                 prior_rounds = 0 if payload.get("diagnosis") else max(prior_rounds, int(payload.get("fixup_round") or 0))
 
-        if auto_fixup and (small or prior_rounds < max_fixup_rounds) and on_queue_fixup is not None and worktree:
+        if auto_fixup and (small or prior_rounds < max_fixup_rounds) and on_queue_fixup is not None and worktree and Path(worktree).is_dir():
+            if self.person_decided(job_id) or self._moved_on(job):
+                self.store.append_event(job_id, "AI_REVIEW_SKIPPED", {"job_id": job_id, "reason": "the job is being worked on again"})
+                return {"status": "skipped_moved_on", "reviewer_model": None}
             fixup_round = prior_rounds + 1
             brief_path_out = str(Path(worktree) / ".curator-reports" / f"fixup-round-{fixup_round}.md")
             write_fixup_brief(job, reviewer_model, verdict, brief_path_out)
@@ -4023,6 +4039,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 reason = (verdict.get("summary") or "").strip() or "rejected by AI reviewer"
                 original = Path(brief_path_out).read_text(encoding="utf-8", errors="replace")
                 Path(brief_path_out).write_text(f"Reason: {reason}\n\n{original}", encoding="utf-8")
+            on_queue_fixup(job, brief_path_out, fixup_round)
             self.store.append_event(
                 job_id,
                 "AI_FIXUP_QUEUED",
@@ -4034,7 +4051,6 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                     "small": small,
                 },
             )
-            on_queue_fixup(job, brief_path_out, fixup_round)
             return {
                 "status": "fixup_queued",
                 "round": fixup_round,
@@ -4060,16 +4076,18 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
 
         A full or closed provider is no attempt: nobody looked at the work, so the next model is asked at once.
         """
-        looked = sum(entry["error"] not in ROUTE_COOLDOWN_STATES for entry in tried)
-        if looked >= MAX_REVIEWER_ATTEMPTS:
+        busy_errors = ROUTE_COOLDOWN_STATES | {"LocalProbeBusy"}
+        looked = sum(entry["error"] not in busy_errors for entry in tried)
+        remaining = MAX_REVIEWER_ATTEMPTS - looked
+        if remaining <= 0:
             return []
         try:
             ranked = rank_reviewer_routes(
-                self, job, limit=MAX_REVIEWER_ATTEMPTS + len(asked), exclude_route_ids=asked
+                self, job, limit=remaining + len(asked), exclude_route_ids=asked
             )
         except TypeError:
-            ranked = rank_reviewer_routes(self, job, limit=MAX_REVIEWER_ATTEMPTS + len(asked))
-        return [route for route in ranked if str(route.get("id") or "") not in asked]
+            ranked = rank_reviewer_routes(self, job, limit=remaining + len(asked))
+        return [route for route in ranked if str(route.get("id") or "") not in asked][:remaining]
 
     def _next_reviewer(self, job: dict[str, Any], ranked: list[dict[str, Any]]) -> dict[str, Any]:
         """Take the next reviewer from the ranking: of those that count alike, one at a provider no other review uses.
@@ -4233,7 +4251,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                     review_source_dir, commit_sha, job_id
                 )
             effective_worktree = review_worktree or ""
-            effective_repo_dir = review_source_dir if review_worktree else None
+            effective_repo_dir = review_source_dir
             if not review_worktree:
                 import tempfile
 
@@ -4303,8 +4321,9 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 # One review is one session: whoever cannot go on leaves what it read to the next.
                 review_began = time.time()
                 session_id = ""
-                open_to_ask = list(ranked)
-                asked: set[str] = set()
+                cooling_now = set(get_cooling_routes(self.store))
+                open_to_ask = [r for r in ranked if str(r.get("id") or "") not in cooling_now]
+                asked: set[str] = set(cooling_now)
                 objection: tuple[str, dict[str, Any], dict[str, Any]] | None = None
                 weak_approvals = 0
 
@@ -4481,8 +4500,10 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 if prompt_too_large:
                     self.supervisor.emit(job_id, "AI_REVIEW_EXHAUSTED", {"job_id": job_id, "tried": tried, "reason": "prompt_too_large"})
                     return {"status": "prompt_too_large", "reviewer_model": None, "tried": tried}
-                # Nobody looked at the work: this does not count as one of the tries a review has.
-                full = all(entry["error"] in ROUTE_COOLDOWN_STATES for entry in tried)
+                # Nobody looked at the work (or only weak reviewers answered while strong ones
+                # were cooling): this does not count against MAX_REVIEW_RETRIES.
+                non_burning = ROUTE_COOLDOWN_STATES | {"LocalProbeBusy", "its complaint needs a second reviewer", "unhandled_verdict"}
+                full = all(entry["error"] in non_burning for entry in tried)
                 self.supervisor.emit(
                     job_id, "AI_REVIEW_EXHAUSTED",
                     {"job_id": job_id, "tried": tried, **({"reason": "reviewers full"} if full else {})},
@@ -4492,9 +4513,13 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             if not ctx["parts"]:
                 return review(None)
             # Too large for one review: every part gets its own, and only all of them together decide. An answer
-            # stays good for a part that has not changed; a complaint only for the commit it was made about.
+            # stays good for a part that has not changed since the last human verdict; a complaint only for the
+            # commit it was made about.
             known: dict[str, dict[str, Any]] = {}
             for event in self.store.events(job_id):
+                if event["type"] == "REVIEW_VERDICT":
+                    known.clear()
+                    continue
                 payload = event.get("payload") or {}
                 if event["type"] == "AI_REVIEW_PART" and (
                         payload.get("verdict") == "approved" or payload.get("commit_sha") == commit_sha):

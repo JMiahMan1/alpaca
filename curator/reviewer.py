@@ -433,10 +433,13 @@ def rank_reviewer_routes(
 
     # Last-resort scan so a test-only catalog still gets reviewers when the
     # full policy chain returned nothing. When the job is private, never return
-    # a hosted route.
+    # a hosted route. Respect cooling/excluded and disabled routes so cooling
+    # providers are not hammered every recovery tick.
     if not candidates:
         for route in routes:
-            if excluded_ids and str(route.get("id") or "") in excluded_ids:
+            if route.get("enabled") is False:
+                continue
+            if str(route.get("id") or "") in cooling_route_ids:
                 continue
             if privacy == "private" and str(route.get("privacy_class") or "") != "local":
                 continue
@@ -618,9 +621,9 @@ def approval_counts(curator: Any, job: dict[str, Any], route: dict[str, Any]) ->
     """Whether this reviewer's approval may finish the job.
 
     A strong reviewer with measured reviews always counts. A weaker or unproven
-    one counts only when waiting is pointless: no other model that could review
-    this job is both strong and proven. A private job knows local models only,
-    so there strength is not asked for.
+    one counts only when waiting is pointless: no other eligible, healthy model
+    that could review this job is both strong and proven. A private job knows
+    local models only, so there strength is not asked for.
     """
     private = str(job.get("privacy") or "private") == "private"
 
@@ -630,13 +633,33 @@ def approval_counts(curator: Any, job: dict[str, Any], route: dict[str, Any]) ->
     if settles(route):
         return True
     authors = author_models(curator, job)
-    return not any(
-        bool(other.get("free"))
-        and _native_id(other) not in authors
-        and (not private or str(other.get("privacy_class") or "") == "local")
-        and settles(other)
-        for other in curator.catalog.routes()
-    )
+    all_routes = list(curator.catalog.routes())
+    household = household_chat_models()
+    store = getattr(curator, "store", None)
+    useless = useless_reviewers(store) if (not private and store is not None) else set()
+    probe_states = curator._probe_states(all_routes) if hasattr(curator, "_probe_states") else {}
+
+    def _is_eligible_other(other: dict[str, Any]) -> bool:
+        if not bool(other.get("free")) or other.get("enabled") is False:
+            return False
+        native = _native_id(other)
+        if not native or native in authors:
+            return False
+        is_local = str(other.get("privacy_class") or "") == "local"
+        if private and not is_local:
+            return False
+        if is_local and household is not None and native.split("/", 1)[-1] not in household:
+            return False
+        if not private and not is_local and native in useless:
+            return False
+        state = probe_states.get(str(other.get("id") or ""))
+        if state is not None:
+            state_name = str(state.tool_state or state.text_state or "unknown")
+            if state_name in _UNHEALTHY_PROBE_STATES:
+                return False
+        return settles(other)
+
+    return not any(_is_eligible_other(other) for other in all_routes)
 
 
 def select_reviewer_route(curator: Any, job: dict[str, Any]) -> dict[str, Any] | None:
