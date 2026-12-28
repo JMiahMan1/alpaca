@@ -449,7 +449,9 @@ def test_a_weak_complaint_about_a_part_is_read_by_a_second_reviewer(tmp_path, mo
 
 
 def test_the_faults_of_all_parts_are_sent_back_together(tmp_path, monkeypatch):
-    curator, store, job_id, calls = _large_job(tmp_path, monkeypatch, [BAD, OK, BAD])
+    bad_part3 = ('{"verdict": "needs_fixes", "summary": "a fault", "issues": '
+                 '[{"severity": "high", "file": "src/large_2.py", "detail": "wrong"}]}')
+    curator, store, job_id, calls = _large_job(tmp_path, monkeypatch, [BAD, OK, bad_part3])
     curator.ai_review_job(job_id, auto_fixup=False)
     [found] = _events(store, job_id, "AI_REVIEW_FINDINGS")
     assert len(calls) == 3 and len(found["issues"]) == 2
