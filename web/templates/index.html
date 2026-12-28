@@ -583,7 +583,7 @@
                     <div class="card section-gap">
                         <div class="card-title" style="display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap;margin-bottom:0.6rem;">
                             <span>Model Leaderboard</span>
-                            <span class="card-sub">Click a column to sort - Check models to compare side-by-side</span>
+                            <span class="card-sub">Click a column to sort · Check models to compare side-by-side</span>
                             <div class="lb-view-toggle">
                                 <button class="btn btn-secondary btn-sm lb-show-top active" data-lb="general" data-mode="top">Top 10</button>
                                 <button class="btn btn-secondary btn-sm lb-show-all" data-lb="general" data-mode="all">Show All</button>
@@ -648,7 +648,7 @@
                     <div class="card section-gap">
                         <div class="card-title">Score Trend Over Time <span class="card-sub">(per run snapshot)</span></div>
                         <div class="chart-wrapper" style="height: 360px;">
-                            <div class="chart-empty" id="general-trend-empty">Loading run history...</div>
+                            <div class="chart-empty" id="general-trend-empty">Loading run history…</div>
                             <canvas id="general-trend-chart"></canvas>
                         </div>
                     </div>
@@ -802,7 +802,7 @@
                     <div class="card section-gap">
                         <div class="card-title" style="display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap;margin-bottom:0.6rem;">
                             <span>SharedLLM Model Leaderboard</span>
-                            <span class="card-sub">Click a column to sort - Check models to compare side-by-side</span>
+                            <span class="card-sub">Click a column to sort · Check models to compare side-by-side</span>
                             <div class="lb-view-toggle">
                                 <button class="btn btn-secondary btn-sm lb-show-top active" data-lb="shared" data-mode="top">Top 10</button>
                                 <button class="btn btn-secondary btn-sm lb-show-all" data-lb="shared" data-mode="all">Show All</button>
@@ -854,7 +854,7 @@
                     <div class="card section-gap">
                         <div class="card-title">SharedLLM Score Trend Over Time <span class="card-sub">(per run snapshot)</span></div>
                         <div class="chart-wrapper" style="height: 360px;">
-                            <div class="chart-empty" id="shared-trend-empty">Loading run history...</div>
+                            <div class="chart-empty" id="shared-trend-empty">Loading run history…</div>
                             <canvas id="shared-trend-chart"></canvas>
                         </div>
                     </div>
@@ -953,7 +953,7 @@
                     </div>
 
                     <div class="test-browser-toolbar">
-                        <input id="test-search" class="form-input" type="text" placeholder="Search tests by label, category, or id..." autocomplete="off">
+                        <input id="test-search" class="form-input" type="text" placeholder="Search tests by label, category, or id…" autocomplete="off">
                         <div class="test-kind-filters" id="test-kind-filters">
                             <button class="kind-filter active" data-kind="all">All Types</button>
                             <button class="kind-filter" data-kind="text">Text</button>
@@ -985,7 +985,7 @@
                     <div id="test-ratings-board" class="test-ratings-board"></div>
 
                     <div id="test-browser-grid" class="test-browser-grid">
-                        <div class="loading-spinner">Loading tests...</div>
+                        <div class="loading-spinner">Loading tests…</div>
                     </div>
 
                 </div>
@@ -2604,7 +2604,7 @@
                                 <p style="font-size: 0.78rem; color: #94a3b8; margin:0;">Kokoro-82M narration and MusicGen clips, generated on-device. Models load on demand and unload automatically to keep VRAM free.</p>
                             </div>
                             <div id="audio-status-chip" style="font-size:0.72rem; padding:0.35rem 0.7rem; border-radius:10px; background:#090d16; border:1px solid rgba(255,255,255,0.08); color:#94a3b8;">
-                                checking audio-server...
+                                checking audio-server…
                             </div>
                         </div>
                     </div>
@@ -2612,8 +2612,8 @@
                     <div class="audio-studio-grid">
                         <!-- TTS pane -->
                         <div class="card" style="border-left:4px solid #34d399;">
-                            <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">🗣️ Text-to-Speech <span style="font-weight:400; font-size:0.7rem; color:#94a3b8;">Kokoro-82M - 24 kHz</span></h3>
-                            <textarea id="tts-text" rows="5" placeholder="Type narration text here..." style="width:100%; box-sizing:border-box; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.6rem; font-size:0.85rem; resize:vertical;"></textarea>
+                            <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">🗣️ Text-to-Speech <span style="font-weight:400; font-size:0.7rem; color:#94a3b8;">Kokoro-82M · 24 kHz</span></h3>
+                            <textarea id="tts-text" rows="5" placeholder="Type narration text here…" style="width:100%; box-sizing:border-box; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.6rem; font-size:0.85rem; resize:vertical;"></textarea>
                             <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.55rem; align-items:center;">
                                 <label style="font-size:0.75rem; color:#94a3b8;">Voice</label>
                                 <select id="tts-voice" style="flex:1; min-width:140px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;"></select>
@@ -2633,7 +2633,7 @@
                         <!-- Music pane -->
                         <div class="card" style="border-left:4px solid #f59e0b;">
                             <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">🎼 Music Generator <span id="music-engine" style="font-weight:400; font-size:0.7rem; color:#94a3b8;"></span></h3>
-                            <textarea id="music-prompt" rows="3" placeholder="Describe the music: e.g. upbeat synthwave chase theme, driving arpeggios..." style="width:100%; box-sizing:border-box; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.6rem; font-size:0.85rem; resize:vertical;"></textarea>
+                            <textarea id="music-prompt" rows="3" placeholder="Describe the music: e.g. upbeat synthwave chase theme, driving arpeggios…" style="width:100%; box-sizing:border-box; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.6rem; font-size:0.85rem; resize:vertical;"></textarea>
                             <div id="music-presets" style="display:flex; flex-wrap:wrap; gap:0.3rem; margin-top:0.45rem;"></div>
                             <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.55rem; align-items:center;">
                                 <label style="font-size:0.75rem; color:#94a3b8;">Duration</label>
@@ -2701,7 +2701,7 @@
                         <div id="vc-report" style="display:none; margin-top:0.6rem; font-size:0.74rem;"></div>
 
                         <h4 style="font-size:0.75rem; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.05em; margin:1rem 0 0.4rem;">Saved voices</h4>
-                        <div id="vc-list" style="display:flex; flex-direction:column; gap:0.4rem; font-size:0.78rem; color:#94a3b8;">Loading...</div>
+                        <div id="vc-list" style="display:flex; flex-direction:column; gap:0.4rem; font-size:0.78rem; color:#94a3b8;">Loading…</div>
                     </div>
 
                     <!-- Shared output player -->
@@ -2730,7 +2730,7 @@
                                 <p style="font-size: 0.78rem; color: #94a3b8; margin:0;">Two curated Kokoro voices take alternating tagged turns; a synthesized bed is looped to length, ducked under the speech and faded at both ends. All local.</p>
                             </div>
                             <div id="podcast-status-chip" style="font-size:0.72rem; padding:0.35rem 0.7rem; border-radius:10px; background:#090d16; border:1px solid rgba(255,255,255,0.08); color:#94a3b8;">
-                                checking podcast services...
+                                checking podcast services…
                             </div>
                         </div>
                     </div>
@@ -2738,7 +2738,7 @@
                     <div class="podcast-studio-grid">
                         <!-- Hosts pane -->
                         <div class="card" style="border-left:4px solid #a78bfa;">
-                            <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">🎭 Hosts &amp; Bed <span style="font-weight:400; font-size:0.7rem; color:#94a3b8;">Kokoro pairs - 24 kHz</span></h3>
+                            <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">🎭 Hosts &amp; Bed <span style="font-weight:400; font-size:0.7rem; color:#94a3b8;">Kokoro pairs · 24 kHz</span></h3>
                             <div style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
                                 <label style="font-size:0.75rem; color:#94a3b8;">Host pair</label>
                                 <select id="podcast-pair" style="flex:1; min-width:150px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;"></select>
@@ -2758,37 +2758,36 @@
                             </div>
                             <div id="podcast-hosts-meta" style="font-size:0.72rem; color:#94a3b8; margin-top:0.5rem;"></div>
                         </div>
+
                         <!-- Script pane -->
                         <div class="card" style="border-left:4px solid #34d399;">
                             <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">📝 Script <span style="font-weight:400; font-size:0.7rem; color:#94a3b8;">tag each line with a host</span></h3>
                             <div style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
-                                <input type="text" id="podcast-topic" placeholder="Topic for the draft..." style="flex:1; min-width:150px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem; font-size:0.8rem;">
+                                <input type="text" id="podcast-topic" placeholder="Topic for the draft…" style="flex:1; min-width:150px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem; font-size:0.8rem;">
                                 <button id="btn-podcast-draft" class="btn btn-secondary btn-sm">✨ Draft with the model</button>
                             </div>
                             <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.45rem; align-items:center;">
                                 <label style="font-size:0.75rem; color:#94a3b8;">Target words</label>
                                 <input type="number" id="podcast-words" min="50" max="4000" step="50" value="600" style="width:80px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.35rem; font-size:0.8rem;">
                             </div>
-
-                            
-                            <textarea id="podcast-script" rows="12" placeholder="HOST A: Welcome back.&#10;HOST B: Glad to be here." style="width:100%; box-sizing:border-box; margin-top:0.5rem; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.6rem; font-size:0.85rem; font-family:monospace; resize:vertical;"></textarea>
+                            <textarea id="podcast-script" rows="12" placeholder="HOST A: Welcome back.&#10;HOST B: Glad to be here." style="width:100%; box-sizing:border-box; margin-top:0.55rem; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.6rem; font-size:0.85rem; font-family:monospace; resize:vertical;"></textarea>
                             <div id="podcast-script-meta" style="font-size:0.72rem; color:#94a3b8; margin-top:0.45rem;"></div>
                             <button id="btn-podcast-render" class="btn btn-green" style="margin-top:0.7rem;">🎙️ Render episode</button>
                         </div>
                     </div>
 
-                <div class="card" style="margin-top:1rem;">
-                    <div id="podcast-output-empty" style="font-size:0.8rem; color:#64748b;">The finished episode appears here.</div>
-                    <div id="podcast-player-box" style="display:none;">
-                        <audio id="podcast-player" controls style="width:100%;"></audio>
-                        <div id="podcast-render-meta" style="font-size:0.72rem; color:#94a3b8; margin-top:0.5rem;"></div>
-                        <div id="podcast-warnings" style="font-size:0.72rem; color:#fbbf24; margin-top:0.4rem;"></div>
-                        <div style="margin-top:0.5rem; display:flex; gap:0.6rem; flex-wrap:wrap;">
-                            <a id="podcast-download" download="alpaca-podcast.wav" class="btn btn-secondary btn-sm">⬇️ Download WAV</a>
+                    <div class="card" style="margin-top:1rem;">
+                        <div id="podcast-output-empty" style="font-size:0.8rem; color:#64748b;">The finished episode appears here.</div>
+                        <div id="podcast-player-box" style="display:none;">
+                            <audio id="podcast-player" controls style="width:100%;"></audio>
+                            <div id="podcast-render-meta" style="font-size:0.72rem; color:#94a3b8; margin-top:0.5rem;"></div>
+                            <div id="podcast-warnings" style="font-size:0.72rem; color:#fbbf24; margin-top:0.4rem;"></div>
+                            <div style="margin-top:0.5rem; display:flex; gap:0.6rem; flex-wrap:wrap;">
+                                <a id="podcast-download" download="alpaca-podcast.wav" class="btn btn-secondary btn-sm">⬇️ Download WAV</a>
+                            </div>
                         </div>
                     </div>
                 </div>
-            </div>
 
                 <!-- VIDEO STUDIO VIEW -->
                 <div id="view-video" class="tab-view d-none">
@@ -2942,8 +2941,8 @@
 
                 <!-- VIEW 5: REQUEST MONITOR VIEW -->
                 <div id="view-requests" class="tab-view d-none">
-                    <div class="card" style="margin-bottom: 1.5rem; border-left: 4px solid var(--color-secondary);">
                     
+                    <div class="card" style="margin-bottom: 1.5rem; border-left: 4px solid var(--color-secondary);">
                         <div class="flex-space">
                             <div>
                                 <h3 style="color: white; font-size: 1.1rem; margin-bottom:0.25rem;">🔍 Safe Request & Prompt Monitor</h3>
@@ -3752,7 +3751,7 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
                     <div id="arcade-games-list" style="display:flex; flex-direction:column; gap:0.4rem;"></div>
                     <div class="provider-input-row" style="margin-top:0.4rem;">
                         <strong style="color:white; font-size:0.78rem;">Add from benchmark</strong>
-                        <input id="arcade-candidate-search" placeholder="Search games or models..." style="flex:1 1 180px; min-width:0; background:#0f172a; color:white; border:1px solid var(--border-color); padding:0.4rem 0.6rem; border-radius:6px; font-size:0.75rem;">
+                        <input id="arcade-candidate-search" placeholder="Search games or models…" style="flex:1 1 180px; min-width:0; background:#0f172a; color:white; border:1px solid var(--border-color); padding:0.4rem 0.6rem; border-radius:6px; font-size:0.75rem;">
                     </div>
                     <div id="arcade-candidates-list" style="display:flex; flex-direction:column; gap:0.35rem; max-height:260px; overflow:auto;"></div>
                 </div>
@@ -4203,7 +4202,6 @@ curl http://localhost:5000/api/requests/&lt;request_id&gt;</pre>
             sd: 'tab-btn-sd',
             audio: 'tab-btn-audio',
             podcast: 'tab-btn-podcast',
-            video: 'tab-btn-video',
             docs: 'tab-btn-docs',
             curator: 'tab-btn-curator',
             'whats-new': 'tab-btn-whats-new'
