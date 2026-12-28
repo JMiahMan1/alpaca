@@ -575,6 +575,12 @@
         <label class="jb-label">How do you want to play?</label>
         <div class="jb-rulesets seg" id="jb-rulesets" role="radiogroup" aria-label="Rulebook"></div>
         <p class="jb-rsdesc" id="jb-rsdesc"></p>
+        <div class="jb-roundlimiter.seg" id="jb-round-limit" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(80px,1fr));gap:6px;margin-top:6px">
+          <button class="jb-toggle" data-rule="round_limit_12">12</button>
+          <button class="jb-toggle" data-rule="round_limit_25">25</button>
+          <button class="jb-toggle" data-rule="round_limit_50">50</button>
+          <button class="jb-toggle" data-rule="round_limit_unlimited">Unlimited</button>
+        </div>
         <button class="jb-more" id="jb-more" aria-expanded="false" aria-controls="jb-more-body">House rules &amp; specials <span class="sum" id="jb-more-sum"></span><span class="chev">▾</span></button>
         <div id="jb-more-body" hidden>
           <div class="jb-lsub">House rules</div>
@@ -1283,9 +1289,32 @@ $('jb-exit').innerHTML = ui('close');
         state.ruleset = btn.getAttribute('data-rs');
         // Quick Game plays for kingdoms; the others for the long haul.
         state.toggles.kingdom_win = state.ruleset === 'quick';
+        // Default round limit selector when ruleset changes
+        var rlGrp = $('jb-round-limit');
+        if (rlGrp) {
+          var defaultKey = state.ruleset === 'familyfun' ? 'round_limit_12' : 'round_limit_25';
+          // De-select all, then select the default
+          rlGrp.querySelectorAll('.jb-toggle').forEach(function (b) { b.classList.remove('on'); });
+          var defaultBtn = rlGrp.querySelector('.jb-toggle[data-rule="' + defaultKey + '"]');
+          if (defaultBtn) defaultBtn.classList.add('on');
+        }
         renderRulesets(); renderToggles();
       });
     });
+    // Ensure round limit buttons reflect current ruleset default
+    renderRoundLimitDefaults();
+  }
+
+  function renderRoundLimitDefaults() {
+    var rlGrp = $('jb-round-limit');
+    if (!rlGrp) return;
+    var ruleset = state.ruleset;
+    // Reset all buttons
+    rlGrp.querySelectorAll('.jb-toggle').forEach(function (b) { b.classList.remove('on'); });
+    // Set the default based on ruleset
+    var defaultKey = (ruleset === 'familyfun') ? 'round_limit_12' : 'round_limit_25';
+    var defaultBtn = rlGrp.querySelector('.jb-toggle[data-rule="' + defaultKey + '"]');
+    if (defaultBtn) defaultBtn.classList.add('on');
   }
 
   var RULE_HELP = {
@@ -1387,12 +1416,33 @@ $('jb-exit').innerHTML = ui('close');
     }
   }
 
+  // Determine round_limit based on ruleset and user selection
+  function roundLimitForRuleset(ruleset) {
+    if (ruleset === 'familyfun') return 12;
+    return 25;  // classic or quick
+  }
+
   tap($('jb-create'), async function () {
     var name = nameInput.value.trim();
     if (!name) { $('jb-lobby-err').textContent = 'What should we call you?'; nameInput.focus(); return; }
     $('jb-lobby-err').textContent = '';
+    // Build round_limit: default per ruleset, but allow host to override via selector
+    var roundLimitVal = null;
+    var rlBtn = document.querySelector('#jb-round-limit .jb-toggle.on');
+    if (rlBtn) {
+      var rlKey = rlBtn.getAttribute('data-rule');
+      if (rlKey === 'round_limit_unlimited') {
+        roundLimitVal = null;
+      } else {
+        roundLimitVal = parseInt(rlKey.replace('round_limit_', ''), 10);
+      }
+    } else {
+      // No selector active: use preset default for the ruleset
+      roundLimitVal = roundLimitForRuleset(state.ruleset);
+    }
     var out = await post('/api/jubilee/rooms', {
       name: name, token: state.token, ruleset: state.ruleset,
+      round_limit: roundLimitVal,
       jackpot: state.toggles.jackpot, double_go: state.toggles.double_go, no_auction: state.toggles.no_auction,
       sword_drill: state.toggles.sword_drill, feast: state.toggles.feast,
       jubilee_year: state.toggles.jubilee_year, kingdom_win: state.toggles.kingdom_win,
@@ -1948,7 +1998,11 @@ $('jb-exit').innerHTML = ui('close');
     var room = state.room;
     $('jb-code-v').textContent = room ? room.code : '····';
     var j = room && room.status === 'playing' ? room.jubilee : null;
-    var chip = '' + (room ? room.round : 1);
+    var roundStr = '';
+    if (room && room.round_limit !== undefined && room.round_limit !== null) {
+      roundStr = ' / ' + room.round_limit;
+    }
+    var chip = '' + (room ? room.round : 1) + roundStr;
     if (j) chip += '<span class="jb-chipx' + (j.in_rounds <= 1 ? ' soon' : '') + '" title="Rounds until the Year of Jubilee">' + ui('horn') + j.in_rounds + '</span>';
     if ($('jb-round-v').innerHTML !== chip) $('jb-round-v').innerHTML = chip;
     document.body.classList.toggle('jb-playing', !!(room && room.status === 'playing'));
@@ -3222,7 +3276,7 @@ $('jb-exit').innerHTML = ui('close');
     $('jb-end-standings').innerHTML = html;
     var why = { kingdom: '👑 ' + (winner.name || '') + ' rules three kingdoms!', 'last-standing': 'The last one standing.',
       'quick-game': 'Two bankruptcies end the Quick Game.', 'family-fun-full-rounds': 'Twelve full rounds - the richest household wins.',
-      'round-limit': 'The round limit - the richest household wins.' }[room.result] || '';
+      'round-limit': ' ' + (room.round_limit || '') + ' full rounds - the richest household wins.' }[room.result] || '';
     $('jb-end-sub').textContent = why;
     $('jb-end-awards').innerHTML = (room.awards || []).map(function (a, i) {
       return '<div class="jb-award" style="animation-delay:' + (0.5 + i * 0.18).toFixed(2) + 's"><span class="ic">' + esc(a.icon) + '</span><b>' + esc(a.title) + '</b>' +

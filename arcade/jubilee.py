@@ -1701,18 +1701,24 @@ def _build_round_limit(payload: dict[str, Any] | None) -> int | None:
 
     Presets: 12 (familyfun default), 25 (classic/quick default), 50, 0 / None / "unlimited" means unlimited.
     Arbitrary positive integers are accepted but clamped to sensible bounds.
+    Keys absent from payload use ruleset-based presets.
+    Key present with value None/"unlimited"/0 means unlimited.
     """
-    payload = payload or {}
+    if payload is None:
+        # No payload at all: use preset per ruleset (default classic -> 25)
+        return DEFAULT_ROUND_LIMIT  # 25
+    # Check if round_limit key is present at all
+    has_key = "round_limit" in payload
     raw = payload.get("round_limit")
-    if raw is None:
-        # No explicit round_limit supplied: use preset per ruleset
+    if not has_key and raw is None:
+        # Key absent entirely: use preset per ruleset
         ruleset = str(payload.get("ruleset") or "classic").lower()
         if ruleset == "familyfun":
             return JUBILEE_ROUND_LIMIT  # 12
         else:  # classic or quick
             return DEFAULT_ROUND_LIMIT  # 25
-    # Normalise known unlimited signals
-    raw_str = str(raw).strip().lower()
+    # Key is present: normalise known unlimited signals
+    raw_str = str(raw).strip().lower() if raw is not None else ""
     if raw_str in ("0", "none", "unlimited", ""):
         return None
     # Try to parse as integer
@@ -1725,7 +1731,7 @@ def _build_round_limit(payload: dict[str, Any] | None) -> int | None:
         return None
     if val == 0:
         return None
-    # Clamp to sensible bounds: 1..MAX_ROUNDS (100), but allow 50 as max preset
+    # Clamp to sensible bounds: 1..MAX_ROUNDS (100)
     # The actual cap is MAX_ROUNDS = 100 in _is_over
     if val > 100:
         val = 100
