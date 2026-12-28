@@ -369,6 +369,41 @@ def _breeze_tts_available() -> bool:
     return _find_proxy_url() is not None
 
 
+#: Breeze TTS 2 order limits, as talk_voices.py enforces them (MAX_LINES,
+#: MAX_CHARS). The web container does not carry talk_voices.py, so the panel
+#: is told the same numbers the podcast status reports; the engine remains
+#: the one that rejects an order over them.
+BREEZE_ORDER_MAX_LINES = 200
+BREEZE_ORDER_MAX_CHARS = 900
+
+
+def _breeze_availability(body: Any) -> dict[str, Any]:
+    """Breeze TTS 2 availability for an audio-server health body already fetched.
+
+    Same bar as ``_breeze_tts_available()`` - a real health body and a
+    reachable proxy - but without fetching the health a second time, so the
+    Audio Studio status poll costs one health call plus at most one proxy
+    probe. ``via`` names the proxy endpoint a conversation goes through.
+    """
+    out: dict[str, Any] = {
+        "online": False,
+        "engine": "breeze-tts-2",
+        "via": None,
+        "max_lines": BREEZE_ORDER_MAX_LINES,
+        "max_chars": BREEZE_ORDER_MAX_CHARS,
+        "reason": "the audio-server and the proxy must both be reachable",
+    }
+    if not isinstance(body, dict) or body.get("status") != "ok":
+        return out
+    proxy = _find_proxy_url()
+    if proxy is None:
+        return out
+    out["online"] = True
+    out["via"] = f"{proxy}/v1/audio/talk"
+    out["reason"] = None
+    return out
+
+
 active_pulls: dict[str, dict[str, Any]] = {}
 active_pulls_lock = threading.Lock()
 
@@ -2435,15 +2470,28 @@ def get_sd_status():
 
 @app.route("/api/audio/status")
 def get_audio_status():
-    """Fetch audio-server health (loaded models, VRAM, voice list)."""
+    """Fetch audio-server health (loaded models, VRAM, voice list).
+
+    The audio-server's own body is passed through unchanged - Kokoro under
+    ``tts``, MusicGen under ``music`` (with ``music.sings`` saying whether
+    the ACE-Step song engine is set up) - plus a ``breeze`` section: Breeze
+    TTS 2 lives on the audio-server, but a conversation is asked for through
+    the proxy's ``/v1/audio/talk``, which clears both GPU cards first, so
+    the engine is only online when the health body is real and a proxy is
+    reachable.
+    """
     import httpx
 
     try:
         with httpx.Client(timeout=2.0) as client:
             resp = client.get(f"{AUDIO_SERVER_URL}/health")
-            return jsonify(resp.json()), resp.status_code
+            body = resp.json()
     except Exception as e:
         return jsonify({"status": "offline", "error": str(e)})
+    if not isinstance(body, dict):
+        body = {}
+    body["breeze"] = _breeze_availability(body)
+    return jsonify(body), resp.status_code
 
 
 @app.route("/api/audio/tts", methods=["POST"])
@@ -2461,6 +2509,137 @@ def audio_tts_api():
         return jsonify({"error": str(e)}), 502
 
 
+def _breeze_voice_for_request(data: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """The Breeze TTS 2 voice a talk request asks for, as ({voice}, error).
+
+    A voice is a natural-language description (``how``) or a saved voice
+    reference (``ref_b64`` + ``ref_text``). A ``profile_id`` selection is
+    resolved against the saved voice profiles the audio-server lists, the
+    same way the podcast render resolves one; a selection that does not name
+    a profile carrying a reference is an error naming it, not a silent drop,
+    because here the voice is the whole request. Exactly one error string is
+    returned, empty when the voice is usable.
+    """
+    voice: dict[str, Any] = {}
+    how = str(data.get("how") or "").strip()
+    if how:
+        voice["how"] = how
+    ref_b64 = str(data.get("ref_b64") or "").strip()
+    ref_text = str(data.get("ref_text") or "")
+    if ref_b64:
+        if not ref_text.strip():
+            return {}, "a voice reference needs its exact words in 'ref_text'"
+        voice["ref_b64"] = ref_b64
+        voice["ref_text"] = ref_text
+    profile_id = str(data.get("profile_id") or "").strip()
+    if profile_id:
+        saved = _podcast_saved_refs_by_id()
+        if profile_id not in saved:
+            return {}, f"no saved voice with a reference named '{profile_id}'"
+        voice.update(saved[profile_id])
+    if not voice:
+        return {}, "describe the voice in 'how', or pick a saved voice reference"
+    if len(how) > 2000:
+        return {}, "the voice description must be 2000 characters or fewer"
+    return voice, ""
+
+
+def _upstream_error_detail(resp: Any) -> str:
+    """The error a failed upstream answer carries, in plain words.
+
+    The audio-server answers FastAPI-shaped errors (``detail``) and the
+    proxy's own (``error``); either way the first 200 characters are what a
+    person can act on.
+    """
+    try:
+        body = resp.json()
+    except Exception:
+        return str(getattr(resp, "text", "") or "")[:200]
+    if isinstance(body, dict):
+        for key in ("error", "detail", "message"):
+            val = body.get(key)
+            if val:
+                return str(val)[:200]
+    return str(body)[:200]
+
+
+@app.route("/api/audio/talk", methods=["POST"])
+def audio_talk_api():
+    """Breeze TTS 2 speech, through the proxy's ``/v1/audio/talk``.
+
+    Two shapes go in and come out:
+
+    * one line of speech: ``{text, how?, ref_b64?, ref_text?, profile_id?,
+      speaker?}``. The voice is a natural-language description (``how``) or a
+      saved voice reference (``ref_b64`` + ``ref_text``, or a ``profile_id``
+      resolved against the saved voice profiles). The answer is
+      ``{audio_b64, mime, meta}`` - the shape ``/api/audio/tts`` gives, so the
+      player and the download need no second path.
+    * a conversation: ``{speakers, lines}`` as talk_voices.check takes them
+      (each line ``{speaker, text, how?}``); the answer is the engine's own
+      ``{lines, voices, details}``.
+
+    The proxy is asked rather than the audio-server directly: ``/v1/audio/talk``
+    clears both GPU cards of language models first and gives the engine its
+    turn, so Breeze loads beside whatever is already resident instead of on
+    top of it. talk_voices places the planner and the sound model on the two
+    cards together; nothing here pins the engine to one card.
+    """
+    import httpx
+
+    data = request.get_json(silent=True) or {}
+    lines_in = data.get("lines")
+    speakers_in = data.get("speakers")
+    single_speaker = ""
+    if isinstance(lines_in, list) and lines_in:
+        order: dict[str, Any] = {
+            "speakers": speakers_in if isinstance(speakers_in, dict) else {},
+            "lines": lines_in,
+        }
+    else:
+        text = str(data.get("text") or "").strip()
+        if not text:
+            return jsonify({"error": "text is required (or a lines list for a whole conversation)"}), 400
+        voice, error = _breeze_voice_for_request(data)
+        if error:
+            return jsonify({"error": error}), 400
+        single_speaker = str(data.get("speaker") or "").strip() or "Narrator"
+        order = {"speakers": {single_speaker: voice}, "lines": [{"speaker": single_speaker, "text": text}]}
+
+    proxy = _find_proxy_url()
+    if proxy is None:
+        return jsonify({
+            "error": "Breeze TTS 2 needs the proxy (/v1/audio/talk) to free both GPUs first, "
+                     "but no proxy is reachable; use Kokoro instead",
+        }), 503
+    try:
+        # One order can hold 200 lines and the engine loads on first use; the
+        # proxy itself allows 1800 s, so the bridge must not cut it shorter.
+        with httpx.Client(timeout=1800.0) as client:
+            resp = client.post(f"{proxy}/v1/audio/talk", json=order)
+    except Exception as e:
+        return jsonify({"error": f"Breeze TTS 2 unreachable: {e}"}), 502
+    if resp.status_code != 200:
+        return jsonify({"error": f"Breeze TTS 2 rejected the order: {_upstream_error_detail(resp)}"}), resp.status_code
+    try:
+        body = resp.json()
+    except ValueError:
+        return jsonify({"error": "Breeze TTS 2 answered with something that is not JSON"}), 502
+    lines = body.get("lines") if isinstance(body, dict) else None
+    if single_speaker:
+        first = lines[0] if isinstance(lines, list) and lines and isinstance(lines[0], dict) else {}
+        audio_b64 = str(first.get("audio_b64") or "")
+        if not audio_b64:
+            return jsonify({"error": "Breeze TTS 2 returned no audio for the line"}), 502
+        details = body.get("details") if isinstance(body.get("details"), dict) else {}
+        return jsonify({
+            "audio_b64": audio_b64,
+            "mime": "audio/wav",
+            "meta": {"engine": "breeze-tts-2", "speaker": single_speaker, "lines": 1, **details},
+        })
+    return jsonify(body), resp.status_code
+
+
 @app.route("/api/audio/music", methods=["POST"])
 def audio_music_api():
     """Forward a music generation request to the audio-server."""
@@ -2473,6 +2652,121 @@ def audio_music_api():
             return jsonify(resp.json()), resp.status_code
     except Exception as e:
         return jsonify({"error": str(e)}), 502
+
+
+@app.route("/api/audio/song", methods=["POST"])
+def audio_song_api():
+    """An ACE-Step song (or one stem of one), through the proxy's ``/v1/audio/music``.
+
+    Two shapes:
+
+    * a new song: ``{caption|prompt, lyrics?, instrumental?, duration?, bpm?,
+      key?, seed?}``. ``lyrics`` left out or empty is instrumental, ``"auto"``
+      lets the engine write the words, anything else is sung as given. The
+      answer is ``{audio_b64, mime, meta}`` with the engine's own details
+      (duration, seed, key, bpm, the cards it ran on) in ``meta``.
+    * a stem of a song that exists: ``{task_type: "separate", source_b64,
+      track}``. The proxy sends this to the audio-server's ``/song``, which
+      takes the part out with demucs on the cards; ``track`` is one of the
+      parts the audio-server names (vocals, drums, bass, guitar, keyboard,
+      instruments - the song without its voice).
+
+    The proxy is asked rather than the music-server directly: ``/v1/audio/music``
+    clears both GPU cards of language models first and gives the song its turn,
+    the same as a picture. The song engine places its composer and its sound
+    model on the two cards together; nothing here pins it to one card.
+    """
+    import base64 as _b64
+
+    import httpx
+
+    data = request.get_json(silent=True) or {}
+    if str(data.get("task_type") or "").strip() == "separate" or (data.get("source_b64") and data.get("track")):
+        source = str(data.get("source_b64") or "").strip()
+        track = str(data.get("track") or "").strip().lower()
+        if not source:
+            return jsonify({"error": "source_b64 is required to take a stem out of a song"}), 400
+        if not track:
+            return jsonify({"error": "track is required: the part to take out (vocals, drums, bass, ...)"}), 400
+        order: dict[str, Any] = {"task_type": "separate", "source_b64": source, "track": track}
+    else:
+        caption = str(data.get("caption") or data.get("prompt") or "").strip()
+        if not caption:
+            return jsonify({"error": "caption is required: describe the song"}), 400
+        lyrics = data.get("lyrics")
+        if data.get("instrumental") or not str(lyrics or "").strip():
+            lyrics = "[Instrumental]"
+        elif str(lyrics).strip().lower() == "auto":
+            lyrics = ""
+        order = {"caption": caption, "lyrics": str(lyrics)}
+        duration = data.get("duration")
+        if duration is None:
+            duration = data.get("duration_s")
+        if duration is not None and duration != "":
+            try:
+                duration_s = float(duration)
+            except (TypeError, ValueError):
+                return jsonify({"error": "duration must be a number of seconds"}), 400
+            if not 10 <= duration_s <= 240:
+                return jsonify({"error": "duration must be within 10..240 seconds"}), 400
+            order["duration"] = duration_s
+        bpm = data.get("bpm")
+        if bpm is not None and bpm != "":
+            try:
+                bpm_f = float(bpm)
+            except (TypeError, ValueError):
+                return jsonify({"error": "bpm must be a whole number"}), 400
+            if not bpm_f.is_integer():
+                return jsonify({"error": "bpm must be a whole number"}), 400
+            if not 30 <= int(bpm_f) <= 300:
+                return jsonify({"error": "bpm must be within 30..300"}), 400
+            order["bpm"] = int(bpm_f)
+        key = str(data.get("key") or "").strip()
+        if key:
+            order["keyscale"] = key
+        seed = data.get("seed")
+        if seed is not None and seed != "":
+            try:
+                seed_f = float(seed)
+            except (TypeError, ValueError):
+                return jsonify({"error": "seed must be a whole number"}), 400
+            if not seed_f.is_integer():
+                return jsonify({"error": "seed must be a whole number"}), 400
+            order["seed"] = int(seed_f)
+
+    proxy = _find_proxy_url()
+    if proxy is None:
+        return jsonify({
+            "error": "ACE-Step needs the proxy (/v1/audio/music) to free both GPUs first, "
+                     "but no proxy is reachable; use a MusicGen clip instead",
+        }), 503
+    try:
+        # A 240 s song composes and sounds for minutes, and the engine loads
+        # on first use; the proxy itself allows 1800 s, so the bridge must not
+        # cut it shorter.
+        with httpx.Client(timeout=1800.0) as client:
+            resp = client.post(f"{proxy}/v1/audio/music", json=order)
+    except Exception as e:
+        return jsonify({"error": f"the song engine is unreachable: {e}"}), 502
+    if resp.status_code != 200:
+        return jsonify({"error": _upstream_error_detail(resp)}), resp.status_code
+    wav = resp.content
+    if not wav:
+        return jsonify({"error": "the song engine returned no audio"}), 502
+    details: dict[str, Any] = {}
+    song_header = resp.headers.get("X-Song")
+    if song_header:
+        try:
+            parsed = json.loads(_b64.b64decode(song_header).decode("utf-8"))
+            if isinstance(parsed, dict):
+                details = parsed
+        except Exception:
+            details = {}
+    return jsonify({
+        "audio_b64": _b64.b64encode(wav).decode("ascii"),
+        "mime": resp.headers.get("Content-Type") or "audio/wav",
+        "meta": details,
+    })
 
 
 @app.route("/api/audio/music/jobs", methods=["POST"])

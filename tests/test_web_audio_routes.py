@@ -12,10 +12,12 @@ worth pinning is therefore not "does it return JSON" but:
 The whole Audio Studio feature group (7 routes) had zero coverage before this file.
 """
 
+import base64
 import json
 from contextlib import contextmanager
 from unittest.mock import Mock, patch
 
+import httpx
 import pytest
 
 from web.app import app
@@ -57,6 +59,20 @@ def _upstream(payload, status_code=200):
     return http
 
 
+def _song_upstream(wav=b"RIFFxxxx", headers=None, status_code=200, payload=None):
+    """A mock client for /api/audio/song: the song engine answers with WAV bytes,
+    not JSON, so the response also carries .content and .headers (X-Song, Content-Type)."""
+    resp = Mock()
+    resp.status_code = status_code
+    resp.content = wav
+    resp.headers = headers if headers is not None else {}
+    resp.json.return_value = payload if payload is not None else {}
+    http = Mock()
+    for verb in ("get", "post", "patch", "delete", "put"):
+        getattr(http, verb).return_value = resp
+    return http
+
+
 def _dead(side_effect):
     """A mock client whose every verb raises, simulating an unreachable service."""
     http = Mock()
@@ -84,19 +100,75 @@ def _patched(http):
 def test_audio_status_forwards_health_and_passes_status_through(client):
     payload = {"status": "ok", "tts": {"loaded": True}, "vram_free_mb": 512}
     http = _upstream(payload)
-    with _patched(http):
+    with _patched(http), patch("web.app._find_proxy_url", return_value=None):
         res = client.get("/api/audio/status")
 
     assert res.status_code == 200
-    assert res.get_json() == payload
+    body = res.get_json()
+    # The audio-server's own body survives untouched: Kokoro under tts,
+    # MusicGen under music, the VRAM figures at the top level.
+    assert body["status"] == "ok"
+    assert body["tts"] == {"loaded": True}
+    assert body["vram_free_mb"] == 512
     # Health is a GET, and it must not be addressed to the proxy.
     assert http.get.call_args.args[0] == "http://audio-server:8082/health"
+
+
+# --- GET /api/audio/status: Breeze TTS 2 and ACE-Step availability ------------
+
+
+def test_audio_status_reports_breeze_online_when_health_and_proxy_are_up(client):
+    """Breeze is online only when the health body is real AND a proxy fronts /v1/audio/talk."""
+    payload = {"status": "ok", "tts": {"loaded": False}, "music": {"sings": True}}
+    with _patched(_upstream(payload)), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.get("/api/audio/status")
+
+    breeze = res.get_json()["breeze"]
+    assert breeze["online"] is True
+    assert breeze["engine"] == "breeze-tts-2"
+    assert breeze["via"] == "http://proxy:11434/v1/audio/talk"
+    assert breeze["max_lines"] == 200
+    assert breeze["max_chars"] == 900
+    assert breeze["reason"] is None
+
+
+def test_audio_status_breeze_offline_when_no_proxy_is_reachable(client):
+    payload = {"status": "ok"}
+    with _patched(_upstream(payload)), patch("web.app._find_proxy_url", return_value=None):
+        res = client.get("/api/audio/status")
+
+    breeze = res.get_json()["breeze"]
+    assert breeze["online"] is False
+    assert breeze["via"] is None
+    assert "proxy" in breeze["reason"]
+
+
+def test_audio_status_breeze_offline_when_health_is_not_ok(client):
+    """A 200 from something that is not the audio-server health body is not health."""
+    payload = {"status": "starting"}
+    with _patched(_upstream(payload)), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.get("/api/audio/status")
+
+    assert res.get_json()["breeze"]["online"] is False
+
+
+def test_audio_status_keeps_the_song_engine_flag_for_ace_step(client):
+    """ACE-Step availability is the audio-server's own music.sings, passed through."""
+    payload = {"status": "ok", "music": {"sings": True, "max_song_s": 240}}
+    with _patched(_upstream(payload)), patch("web.app._find_proxy_url", return_value=None):
+        res = client.get("/api/audio/status")
+
+    music = res.get_json()["music"]
+    assert music["sings"] is True
+    assert music["max_song_s"] == 240
 
 
 def test_audio_status_uses_a_short_timeout(client):
     """Status is polled by the dashboard, so it must not hang the UI."""
     http = _upstream({"status": "ok"})
-    with _patched(http) as rec:
+    # The proxy probe is a separate concern (its own tests cover it); here only
+    # the health call's timeout is under test.
+    with _patched(http) as rec, patch("web.app._find_proxy_url", return_value=None):
         client.get("/api/audio/status")
 
     assert rec.timeout == 2.0
@@ -359,6 +431,439 @@ def test_audio_voice_item_reports_502_when_unreachable(client):
     assert res.status_code == 502
 
 
+# --- POST /api/audio/talk (Breeze TTS 2 through the proxy) ---------------------
+
+
+def _talk_response(lines=None, details=None):
+    return {
+        "lines": lines if lines is not None else [{"audio_b64": "UklGRg=="}],
+        "voices": {},
+        "details": details if details is not None else {"engine": "breeze-tts-2", "took_s": 3.2},
+    }
+
+
+def test_audio_talk_single_line_targets_the_proxy_with_an_order(client):
+    http = _upstream(_talk_response())
+    with _patched(http) as rec, patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.post(
+            "/api/audio/talk",
+            json={"text": "Good morning.", "how": "A warm woman in her thirties"},
+        )
+
+    assert res.status_code == 200
+    assert http.post.call_args.args[0] == "http://proxy:11434/v1/audio/talk"
+    assert http.post.call_args.kwargs["json"] == {
+        "speakers": {"Narrator": {"how": "A warm woman in her thirties"}},
+        "lines": [{"speaker": "Narrator", "text": "Good morning."}],
+    }
+    # A spoken line can take minutes on a cold engine; the budget matches the proxy's own.
+    assert rec.timeout == 1800.0
+
+
+def test_audio_talk_single_line_returns_the_player_shape(client):
+    http = _upstream(_talk_response(details={"engine": "breeze-tts-2", "took_s": 4.0, "cards": ["cuda:0", "cuda:1"]}))
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.post("/api/audio/talk", json={"text": "hi", "how": "a calm man", "speaker": "Ada"})
+
+    body = res.get_json()
+    assert body["audio_b64"] == "UklGRg=="
+    assert body["mime"] == "audio/wav"
+    assert body["meta"]["engine"] == "breeze-tts-2"
+    assert body["meta"]["speaker"] == "Ada"
+    assert body["meta"]["lines"] == 1
+    assert body["meta"]["took_s"] == 4.0
+
+
+def test_audio_talk_accepts_a_saved_voice_reference(client):
+    http = _upstream(_talk_response())
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.post(
+            "/api/audio/talk",
+            json={"text": "hi", "ref_b64": "UklGRg==", "ref_text": "the exact words"},
+        )
+
+    assert res.status_code == 200
+    assert http.post.call_args.kwargs["json"]["speakers"]["Narrator"] == {
+        "ref_b64": "UklGRg==",
+        "ref_text": "the exact words",
+    }
+
+
+def test_audio_talk_resolves_a_profile_id_against_the_saved_voices(client):
+    http = _upstream(_talk_response())
+    saved = {"ada-a1b2c3": {"ref_b64": "REFB64", "ref_text": "her words"}}
+    with (
+        _patched(http),
+        patch("web.app._find_proxy_url", return_value="http://proxy:11434"),
+        patch("web.app._podcast_saved_refs_by_id", return_value=saved),
+    ):
+        res = client.post("/api/audio/talk", json={"text": "hi", "profile_id": "ada-a1b2c3"})
+
+    assert res.status_code == 200
+    assert http.post.call_args.kwargs["json"]["speakers"]["Narrator"] == saved["ada-a1b2c3"]
+
+
+def test_audio_talk_rejects_an_unknown_profile_id(client):
+    http = _upstream(_talk_response())
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"), patch(
+        "web.app._podcast_saved_refs_by_id", return_value={}
+    ):
+        res = client.post("/api/audio/talk", json={"text": "hi", "profile_id": "nope"})
+
+    assert res.status_code == 400
+    assert "nope" in res.get_json()["error"]
+    http.post.assert_not_called()
+
+
+def test_audio_talk_rejects_a_reference_without_its_words(client):
+    http = _upstream(_talk_response())
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.post("/api/audio/talk", json={"text": "hi", "ref_b64": "UklGRg=="})
+
+    assert res.status_code == 400
+    assert "ref_text" in res.get_json()["error"]
+    http.post.assert_not_called()
+
+
+def test_audio_talk_rejects_a_request_with_no_voice(client):
+    http = _upstream(_talk_response())
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.post("/api/audio/talk", json={"text": "hi"})
+
+    assert res.status_code == 400
+    assert "how" in res.get_json()["error"]
+    http.post.assert_not_called()
+
+
+def test_audio_talk_rejects_an_empty_text(client):
+    http = _upstream(_talk_response())
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.post("/api/audio/talk", json={"text": "  ", "how": "a warm woman"})
+
+    assert res.status_code == 400
+    http.post.assert_not_called()
+
+
+def test_audio_talk_passes_a_conversation_through_untouched(client):
+    order = {
+        "speakers": {"Ann": {"how": "a warm woman"}, "Bo": {"how": "a calm man"}},
+        "lines": [
+            {"speaker": "Ann", "text": "(laugh) Good morning."},
+            {"speaker": "Bo", "text": "Morning, Ann."},
+        ],
+    }
+    body = _talk_response(lines=[{"audio_b64": "QQ=="}, {"audio_b64": "QQ=="}])
+    http = _upstream(body)
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.post("/api/audio/talk", json=order)
+
+    assert res.status_code == 200
+    assert http.post.call_args.kwargs["json"] == order
+    # A conversation comes back as the engine answered it: one WAV per line.
+    assert res.get_json()["lines"] == body["lines"]
+
+
+def test_audio_talk_reports_503_when_no_proxy_is_reachable(client):
+    http = _upstream(_talk_response())
+    with _patched(http), patch("web.app._find_proxy_url", return_value=None):
+        res = client.post("/api/audio/talk", json={"text": "hi", "how": "a warm woman"})
+
+    assert res.status_code == 503
+    assert "proxy" in res.get_json()["error"]
+    http.post.assert_not_called()
+
+
+def test_audio_talk_reports_502_when_unreachable(client):
+    with _patched(_dead(OSError("connection refused"))), patch(
+        "web.app._find_proxy_url", return_value="http://proxy:11434"
+    ):
+        res = client.post("/api/audio/talk", json={"text": "hi", "how": "a warm woman"})
+
+    assert res.status_code == 502
+    assert "connection refused" in res.get_json()["error"]
+
+
+def test_audio_talk_propagates_an_upstream_rejection(client):
+    http = _upstream({"detail": "line 1: nothing to say"}, status_code=400)
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.post("/api/audio/talk", json={"text": "hi", "how": "a warm woman"})
+
+    assert res.status_code == 400
+    assert "nothing to say" in res.get_json()["error"]
+
+
+def test_audio_talk_reports_502_when_the_line_has_no_audio(client):
+    http = _upstream({"lines": [], "voices": {}, "details": {}})
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.post("/api/audio/talk", json={"text": "hi", "how": "a warm woman"})
+
+    assert res.status_code == 502
+    assert "no audio" in res.get_json()["error"]
+
+
+def test_audio_talk_reports_502_on_a_non_json_answer(client):
+    resp = Mock()
+    resp.status_code = 200
+    resp.json.side_effect = ValueError("Expecting value")
+    http = Mock()
+    http.post.return_value = resp
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.post("/api/audio/talk", json={"text": "hi", "how": "a warm woman"})
+
+    assert res.status_code == 502
+
+
+# --- POST /api/audio/song (ACE-Step through the proxy) -------------------------
+
+
+def _x_song_header(details):
+    return {"X-Song": base64.b64encode(json.dumps(details).encode()).decode("ascii")}
+
+
+def test_audio_song_maps_the_request_to_the_song_engine_fields(client):
+    wav = b"RIFFsong"
+    details = {"engine": "ace-step-1.5", "duration": 60.0, "seed": 7, "keyscale": "Am", "bpm": 90}
+    http = _song_upstream(wav=wav, headers={**_x_song_header(details), "Content-Type": "audio/wav"})
+    with _patched(http) as rec, patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.post(
+            "/api/audio/song",
+            json={
+                "prompt": "lo-fi beat",
+                "lyrics": "[Verse]\nwalking home",
+                "duration": 60,
+                "bpm": 90,
+                "key": "Am",
+                "seed": 7,
+            },
+        )
+
+    assert res.status_code == 200
+    assert http.post.call_args.args[0] == "http://proxy:11434/v1/audio/music"
+    assert http.post.call_args.kwargs["json"] == {
+        "caption": "lo-fi beat",
+        "lyrics": "[Verse]\nwalking home",
+        "duration": 60.0,
+        "bpm": 90,
+        "keyscale": "Am",
+        "seed": 7,
+    }
+    assert rec.timeout == 1800.0
+    body = res.get_json()
+    assert body["audio_b64"] == base64.b64encode(wav).decode("ascii")
+    assert body["mime"] == "audio/wav"
+    assert body["meta"]["engine"] == "ace-step-1.5"
+    assert body["meta"]["seed"] == 7
+
+
+def test_audio_song_defaults_to_instrumental_without_lyrics(client):
+    http = _song_upstream()
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        client.post("/api/audio/song", json={"caption": "calm piano"})
+
+    assert http.post.call_args.kwargs["json"]["lyrics"] == "[Instrumental]"
+
+
+def test_audio_song_instrumental_flag_wins_over_lyrics(client):
+    http = _song_upstream()
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        client.post("/api/audio/song", json={"caption": "calm piano", "lyrics": "[Verse] hi", "instrumental": True})
+
+    assert http.post.call_args.kwargs["json"]["lyrics"] == "[Instrumental]"
+
+
+def test_audio_song_auto_lyrics_asks_the_engine_to_write(client):
+    http = _song_upstream()
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        client.post("/api/audio/song", json={"caption": "a folk song", "lyrics": "auto"})
+
+    assert http.post.call_args.kwargs["json"]["lyrics"] == ""
+
+
+def test_audio_song_accepts_duration_s_as_an_alias(client):
+    http = _song_upstream()
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        client.post("/api/audio/song", json={"caption": "x", "duration_s": 45})
+
+    assert http.post.call_args.kwargs["json"]["duration"] == 45.0
+
+
+def test_audio_song_takes_a_stem_out_of_a_song(client):
+    wav = b"RIFFstem"
+    details = {"engine": "demucs", "synth_model": "htdemucs_ft", "cards": ["cuda:0"]}
+    http = _song_upstream(wav=wav, headers=_x_song_header(details))
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.post(
+            "/api/audio/song",
+            json={"task_type": "separate", "source_b64": "UklGRg==", "track": "Vocals"},
+        )
+
+    assert res.status_code == 200
+    assert http.post.call_args.args[0] == "http://proxy:11434/v1/audio/music"
+    assert http.post.call_args.kwargs["json"] == {
+        "task_type": "separate",
+        "source_b64": "UklGRg==",
+        "track": "vocals",
+    }
+    assert res.get_json()["meta"]["engine"] == "demucs"
+
+
+def test_audio_song_stem_also_triggers_on_source_and_track_alone(client):
+    http = _song_upstream()
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        client.post("/api/audio/song", json={"source_b64": "UklGRg==", "track": "drums"})
+
+    assert http.post.call_args.kwargs["json"] == {
+        "task_type": "separate",
+        "source_b64": "UklGRg==",
+        "track": "drums",
+    }
+
+
+def test_audio_song_rejects_a_stem_without_a_source(client):
+    http = _song_upstream()
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.post("/api/audio/song", json={"task_type": "separate", "track": "vocals"})
+
+    assert res.status_code == 400
+    assert "source_b64" in res.get_json()["error"]
+    http.post.assert_not_called()
+
+
+def test_audio_song_rejects_a_stem_without_a_track(client):
+    http = _song_upstream()
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.post("/api/audio/song", json={"task_type": "separate", "source_b64": "UklGRg=="})
+
+    assert res.status_code == 400
+    assert "track" in res.get_json()["error"]
+    http.post.assert_not_called()
+
+
+def test_audio_song_rejects_a_missing_caption(client):
+    http = _song_upstream()
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.post("/api/audio/song", json={"lyrics": "[Verse] hi"})
+
+    assert res.status_code == 400
+    assert "caption" in res.get_json()["error"]
+    http.post.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "body, fragment",
+    [
+        ({"caption": "x", "duration": "soon"}, "number"),
+        ({"caption": "x", "duration": 5}, "10..240"),
+        ({"caption": "x", "duration": 300}, "10..240"),
+        ({"caption": "x", "bpm": "fast"}, "whole number"),
+        ({"caption": "x", "bpm": 12.5}, "whole number"),
+        ({"caption": "x", "bpm": 10}, "30..300"),
+        ({"caption": "x", "seed": 1.5}, "whole number"),
+    ],
+)
+def test_audio_song_rejects_bad_knobs_with_a_named_field(client, body, fragment):
+    http = _song_upstream()
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.post("/api/audio/song", json=body)
+
+    assert res.status_code == 400
+    assert fragment in res.get_json()["error"]
+    http.post.assert_not_called()
+
+
+def test_audio_song_reports_503_when_no_proxy_is_reachable(client):
+    http = _song_upstream()
+    with _patched(http), patch("web.app._find_proxy_url", return_value=None):
+        res = client.post("/api/audio/song", json={"caption": "x"})
+
+    assert res.status_code == 503
+    assert "proxy" in res.get_json()["error"]
+    http.post.assert_not_called()
+
+
+def test_audio_song_reports_502_when_unreachable(client):
+    with _patched(_dead(OSError("connection refused"))), patch(
+        "web.app._find_proxy_url", return_value="http://proxy:11434"
+    ):
+        res = client.post("/api/audio/song", json={"caption": "x"})
+
+    assert res.status_code == 502
+    assert "connection refused" in res.get_json()["error"]
+
+
+def test_audio_song_propagates_an_upstream_error(client):
+    http = _song_upstream(wav=b"", status_code=400, payload={"detail": "caption is required"})
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.post("/api/audio/song", json={"caption": "x"})
+
+    assert res.status_code == 400
+    assert "caption is required" in res.get_json()["error"]
+
+
+def test_audio_song_reports_502_on_an_empty_answer(client):
+    http = _song_upstream(wav=b"")
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.post("/api/audio/song", json={"caption": "x"})
+
+    assert res.status_code == 502
+    assert "no audio" in res.get_json()["error"]
+
+
+def test_audio_song_tolerates_a_broken_song_header(client):
+    http = _song_upstream(wav=b"RIFF", headers={"X-Song": "not-base64!!"})
+    with _patched(http), patch("web.app._find_proxy_url", return_value="http://proxy:11434"):
+        res = client.post("/api/audio/song", json={"caption": "x"})
+
+    assert res.status_code == 200
+    assert res.get_json()["meta"] == {}
+    assert res.get_json()["audio_b64"] == base64.b64encode(b"RIFF").decode("ascii")
+
+
+# --- POST /api/audio/music/sheets and /mix (already existed; now covered) ------
+
+
+def test_audio_music_sheets_forwards_the_raw_body(client):
+    payload = {"files": {"sheet.html": "ZA=="}, "report": {"key": "Am"}}
+    http = _upstream(payload)
+    body = json.dumps({"score": {"title": "Song"}, "changes": {"bpm": 90}}).encode()
+    with _patched(http) as rec:
+        res = client.post("/api/audio/music/sheets", data=body, content_type="application/json")
+
+    assert res.status_code == 200
+    assert res.get_json() == payload
+    assert http.post.call_args.args[0] == "http://audio-server:8082/api/music/sheets"
+    assert http.post.call_args.kwargs["content"] == body
+    assert rec.timeout == 900.0
+
+
+def test_audio_music_mix_forwards_the_raw_body(client):
+    payload = {"audio_b64": "UklGRg==", "mime": "audio/wav", "meta": {}}
+    http = _upstream(payload)
+    body = json.dumps({"tracks": [{"audio_b64": "UklGRg=="}]}).encode()
+    with _patched(http):
+        res = client.post("/api/audio/music/mix", data=body, content_type="application/json")
+
+    assert res.status_code == 200
+    assert http.post.call_args.args[0] == "http://audio-server:8082/api/music/mix"
+    assert http.post.call_args.kwargs["content"] == body
+
+
+def test_audio_music_work_reports_503_when_unreachable(client):
+    with _patched(_dead(httpx.ConnectError("no route to host"))):
+        res = client.post("/api/audio/music/sheets", data=b"{}", content_type="application/json")
+
+    assert res.status_code == 503
+    assert "audio-server unreachable" in res.get_json()["error"]
+
+
+def test_audio_music_work_propagates_a_bad_upstream_status(client):
+    http = _upstream({"error": "score and changes are needed"}, status_code=400)
+    with _patched(http):
+        res = client.post("/api/audio/music/mix", data=b"{}", content_type="application/json")
+
+    assert res.status_code == 400
+
+
 # --- cross-route invariants ---------------------------------------------------
 
 
@@ -399,6 +904,14 @@ def test_audio_voice_routes_reject_wrong_methods(client):
     assert client.get("/api/audio/unload").status_code == 405
     assert client.post("/api/audio/voices/prompts").status_code == 405
     assert client.put("/api/audio/voices/ada-a1b2c3").status_code == 405
+
+
+def test_talk_and_song_reject_wrong_methods(client):
+    """The Breeze and ACE-Step bridges are POST-only, like every other generation route."""
+    assert client.get("/api/audio/talk").status_code == 405
+    assert client.get("/api/audio/song").status_code == 405
+    assert client.delete("/api/audio/talk").status_code == 405
+    assert client.delete("/api/audio/song").status_code == 405
 
 
 def test_audio_routes_return_json_even_on_upstream_json_failure(client):
