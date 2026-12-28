@@ -5082,10 +5082,21 @@ class Supervisor:
         now = self.clock()
         able = [
             other for other in self._plans.get(str(job["id"]), [])
-            if self._holds(other, size) and not other.is_cooling(now) and other.route_id != entry.route_id
+            if self._holds(other, size)
+            and not other.is_cooling(now)
+            and not is_route_cooling(self.store, other.route_id, now)
+            and other.route_id != entry.route_id
             and str(other.route.get("privacy_class") or "") != "local"
             and self._same_harness(other, session)
         ]
+        if self.leases is not None and able:
+            def _group_busy(candidate: PlanEntry) -> bool:
+                group = candidate.concurrency_group
+                if not group:
+                    return False
+                return len(self.leases.live_leases(group, now_epoch=now)) >= self.leases.capacity(group)
+
+            able.sort(key=_group_busy)
         if self._holds(entry, size):
             able.append(entry)
         for helper in able[:COMPACT_TRIES]:
