@@ -172,6 +172,8 @@ LOOP_DEMOTE_STREAK = 2
 LOOP_CHECK_S = 60
 #: How many times one route is told it is looping before the job moves on.
 MAX_LOOP_STEERS = 2
+#: Commit subject written by maintenance drain when saving dirty worktree edits.
+MAINTENANCE_WIP_SUBJECT = "WIP: maintenance interrupt"
 
 # Post-commit verification failures for the same commit before the job stops
 # routing to more models. A fix-up is only useful when the model can act on the
@@ -2296,7 +2298,7 @@ class Supervisor:
                 git = self.git(worktree)
                 if git.status_porcelain():
                     wip_commit_sha = git.commit(
-                        "WIP: maintenance interrupt",
+                        MAINTENANCE_WIP_SUBJECT,
                         "Curator <curator@localhost>",
                     )
             except Exception:
@@ -4784,6 +4786,12 @@ class Supervisor:
             reasons.append(
                 "nothing was committed since the review found faults: correct each finding, or, if one is wrong,"
                 " commit a test that shows it"
+            )
+
+        if commits and head and self._head_subject(worktree).strip() == MAINTENANCE_WIP_SUBJECT:
+            reasons.append(
+                "HEAD is still a 'WIP: maintenance interrupt' commit from a curator restart:"
+                " finish the work and replace or follow it with a real commit"
             )
 
         if commits and head and int(job.get("step") or 1) > 1:

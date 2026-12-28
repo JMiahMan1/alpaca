@@ -10,12 +10,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from .reviewer import author_models, build_fixup_brief, is_strong_reviewer, reviewer_timeout
-from .store import Store, utc_now_iso
+from .store import Store, is_route_cooling, utc_now_iso
 
 log = logging.getLogger("curator.turned_back")
 
@@ -174,32 +175,75 @@ class TurnedBackMixin:
 
         # The ranking already leaves out authors, paid and unavailable models, and private work stays local.
         authors = author_models(self, job)
-        ranked = [r for r in api_module.rank_reviewer_routes(self, job) if str(r.get("native_id") or "") not in authors]
-        ranked.sort(key=lambda route: not is_strong_reviewer(route))
-        for route in ranked[:MAX_ASKED]:
-            model = self._reviewer_route_model(route)
-            # It takes minutes: the job's history says what is going on.
-            self.supervisor.emit(job_id, "DIAGNOSIS_STARTED", {"job_id": job_id, "model": model, "turned_back": turned_back})
-            try:
-                answer = self._ask_for_diagnosis(route, model, prompt, review_dir, str(question))
-            except Exception as exc:  # one model that cannot answer is no reason to stop
-                log.warning("diagnosis of %s by %s failed: %s", job_id, model, exc)
-                # On record: the history shows why it takes longer, and the ranking learns from it.
-                self._emit_ai_review_fallback(job_id, model, type(exc).__name__, f"looking for the cause: {exc}")
-                continue
-            diagnosis = parse_diagnosis(answer)
-            if diagnosis is None:
-                continue
-            path = reports / f"diagnosis-{turned_back}.md"
-            path.write_text(build_diagnosis_brief(job, model, diagnosis, turned_back), encoding="utf-8")
-            self.store.append_event(
-                job_id, "AI_FIXUP_QUEUED",
-                {"reviewer_model": model, "fixup_round": 1, "diagnosis": True, "turned_back": turned_back,
-                 "issues": diagnosis["came_back"], "next_work": diagnosis["next_work"], "brief": str(path)},
+        now = time.time()
+        ranked = [
+            r
+            for r in api_module.rank_reviewer_routes(self, job)
+            if str(r.get("native_id") or "") not in authors
+            and not is_route_cooling(self.store, str(r.get("id") or ""), now)
+        ]
+        # Avoid piling onto a provider already busy with another job's review or diagnosis.
+        reviewing_lock = getattr(self, "_reviewing_lock", None)
+        reviewing_map = getattr(self, "_reviewing", None)
+        busy_providers: set[str] = set()
+        if reviewing_lock is not None and isinstance(reviewing_map, dict):
+            with reviewing_lock:
+                busy_providers = {
+                    prov for other, prov in reviewing_map.items() if other != job_id and prov
+                }
+        ranked.sort(
+            key=lambda route: (
+                not is_strong_reviewer(route),
+                str(route.get("provider") or route.get("provider_id") or "") in busy_providers,
             )
-            queue(job, str(path), 1, model=str(route.get("native_id") or "") or None)
-            return {"status": "fixup_queued", "round": 1, "diagnosis": True, "turned_back": turned_back,
-                    "issues": diagnosis["came_back"], "reviewer_model": model}
+        )
+        prev_provider = None
+        if reviewing_lock is not None and isinstance(reviewing_map, dict):
+            with reviewing_lock:
+                prev_provider = reviewing_map.get(job_id)
+        try:
+            for route in ranked[:MAX_ASKED]:
+                model = self._reviewer_route_model(route)
+                provider = str(route.get("provider") or route.get("provider_id") or "")
+                if reviewing_lock is not None and isinstance(reviewing_map, dict):
+                    with reviewing_lock:
+                        reviewing_map[job_id] = provider
+                # It takes minutes: the job's history says what is going on.
+                self.supervisor.emit(job_id, "DIAGNOSIS_STARTED", {"job_id": job_id, "model": model, "turned_back": turned_back})
+                try:
+                    answer = self._ask_for_diagnosis(route, model, prompt, review_dir, str(question))
+                except Exception as exc:  # one model that cannot answer is no reason to stop
+                    log.warning("diagnosis of %s by %s failed: %s", job_id, model, exc)
+                    # On record: the history shows why it takes longer, and the ranking learns from it.
+                    self._emit_ai_review_fallback(job_id, model, type(exc).__name__, f"looking for the cause: {exc}")
+                    continue
+                diagnosis = parse_diagnosis(answer)
+                if diagnosis is None:
+                    log.warning("diagnosis of %s by %s returned unparseable output", job_id, model)
+                    self._emit_ai_review_fallback(
+                        job_id,
+                        model,
+                        "unparseable",
+                        f"looking for the cause: {str(answer or '')[:200]}",
+                    )
+                    continue
+                path = reports / f"diagnosis-{turned_back}.md"
+                path.write_text(build_diagnosis_brief(job, model, diagnosis, turned_back), encoding="utf-8")
+                queue(job, str(path), 1, model=str(route.get("native_id") or "") or None)
+                self.store.append_event(
+                    job_id, "AI_FIXUP_QUEUED",
+                    {"reviewer_model": model, "fixup_round": 1, "diagnosis": True, "turned_back": turned_back,
+                     "issues": diagnosis["came_back"], "next_work": diagnosis["next_work"], "brief": str(path)},
+                )
+                return {"status": "fixup_queued", "round": 1, "diagnosis": True, "turned_back": turned_back,
+                        "issues": diagnosis["came_back"], "reviewer_model": model}
+        finally:
+            if reviewing_lock is not None and isinstance(reviewing_map, dict):
+                with reviewing_lock:
+                    if prev_provider is None:
+                        reviewing_map.pop(job_id, None)
+                    else:
+                        reviewing_map[job_id] = prev_provider
         return None
 
     def _ask_for_diagnosis(self: Any, route: dict[str, Any], model: str, prompt: str, cwd: str, question: str) -> str:
