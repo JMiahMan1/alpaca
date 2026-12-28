@@ -1873,20 +1873,15 @@ $('jb-exit').innerHTML = ui('close');
   }
 
   function house3dSvg(x, y) {
-    return '<g transform="translate(' + x + ',' + y + ')">' +
-      '<polygon points="0,-8 9,-2 9,8 -9,8 -9,-2" fill="#16a34a" stroke="#0f172a" stroke-width="1.5"/>' +
-      '<polygon points="0,-8 9,-2 -9,-2" fill="#3b82f6" stroke="#0f172a" stroke-width="1"/>' +
-      '<path d="M-8 2 Q0 4 8 2" fill="#fbbf24" stroke="#b45309" stroke-width="1"/>' +
-      '<line x1="-8" y1="2" x2="-8" y2="-2" stroke="#6b7280" stroke-width="1"/>' +
-      '<line x1="8" y1="2" x2="8" y2="-2" stroke="#6b7280" stroke-width="1"/>' +
-      '<circle cx="0" cy="-1" r="1.5" fill="#fbbf24"/>' +
-      '<line x1="-7" y1="-3" x2="-3" y2="-3" stroke="#6b7280" stroke-width="0.8"/>' +
-      '<line x1="7" y1="-3" x2="3" y2="-3" stroke="#6b7280" stroke-width="0.8"/>' +
-      '<line x1="-4" y1="-1" x2="-4" y2="1" stroke="#6b7280" stroke-width="0.8"/>' +
-      '<line x1="4" y1="-1" x2="4" y2="1" stroke="#6b7280" stroke-width="0.8"/>' +
-      '<line x1="-3" y1="1" x2="-1" y2="1" stroke="#6b7280" stroke-width="0.8"/>' +
-      '<line x1="3" y1="1" x2="1" y2="1" stroke="#6b7280" stroke-width="0.8"/>' +
-      '<path d="M-2 -4 Q2 -2 2 -6" stroke="#6b7280" stroke-width="1" fill="none"/>' +
+    return '<g transform="translate(' + x + ',' + y + ')" class="house-svg">' +
+      '<polygon points="0,-10 10,-2 10,8 -10,8 -10,-2" fill="#057854" stroke="#0f172a" stroke-width="1.5"/>' +  // Emerald green roof
+      '<polygon points="0,-10 10,-2 -10,-2" fill="#22c55e" stroke="#0f172a" stroke-width="1"/>' +  // JADE wall
+      '<rect x="-4" y="1" width="8" height="5" fill="#fef08a" stroke="#b45309" stroke-width="0.8"/>' +  // Golden door
+      '<rect x="-3" y="3" width="2" height="3" fill="#15803d"/>' +  // Chimney
+      '<rect x="-3" y="2" width="2" height="1.5" fill="#fbbf24"/>' +  // Chimney highlight
+      '<circle cx="-2" cy="4" r="1" fill="#fbbf24"/>' +  // Window pane
+      '<circle cx="2" cy="4" r="1" fill="#fbbf24"/>' +  // Window pane
+      '<ellipse cx="0" cy="10" rx="8" ry="3" fill="rgba(0,0,0,0.2)" stroke="rgba(0,0,0,0.1)" stroke-width="1"/>' +  // Ground shadow
       '</g>';
   }
 
@@ -2173,17 +2168,19 @@ $('jb-exit').innerHTML = ui('close');
     var out = '';
     for (var k = 1; k <= 4; k++) {
       var built = n >= k;
-      out += '<svg class="house-icon" viewBox="0 0 24 24" width="12" height="12" fill="' + (built ? '#16a34a' : '#9ca3af') + '">' +
-        '<polygon points="12 2 2 7 12 12 22 7 "/>' +
-        '<rect x="5" y="6" width="4" height="5" fill="' + (built ? '#fef08a' : '#e5e7eb') + '"/>' +
+      out += '<svg class="house-icon" viewBox="0 0 24 24" width="12" height="12">' +
+        '<path d="M0 -8 L8 -2 L8 8 L-8 8 Z" fill="' + (built ? '#057854' : '#94a3b8') + '" stroke="#0f172a" stroke-width="0.8"/>' +
+        '<path d="M0 -8 L8 -2 L-8 -2" fill="' + (built ? '#22c55e' : '#cbd5e1') + '" stroke="#0f172a" stroke-width="0.5"/>' +
+        '<rect x="-3" y="1" width="6" height="4" fill="' + (built ? '#fef08a' : '#e2e8f0') + '" stroke="#b45309" stroke-width="0.5"/>' +
+        '<circle cx="-2" cy="2" r="1" fill="' + (built ? '#fbbf24' : '#e2e8f0') + '"/>' +
+        '<circle cx="2" cy="2" r="1" fill="' + (built ? '#fbbf24' : '#e2e8f0') + '"/>' +
         '</svg>';
     }
-    out += '<svg class="house-icon hotel-icon" viewBox="0 0 24 24" width="12" height="12" fill="' + (n === 5 ? '#b4530c' : '#9ca3af') + '">' +
-      '<polygon points="12 2 2 7 12 12 22 7 "/>' +
-      '<polygon points="12 22 18 17 6 17" fill="' + (n === 5 ? '#fcd34d' : '#e5e7eb') + '"/>' +
-      '<rect x="8" y="6" width="4" height="4" fill="' + (n === 5 ? '#fcd34d' : '#e5e7eb') + '"/>' +
-      '<rect x="8" y="12" width="4" height="4" fill="' + (n === 5 ? '#fcd34d' : '#e5e7eb') + '"/>' +
-      '<path d="M6 10 Q8 12 10 10" stroke="#6b7280" stroke-width="1" fill="none"/>' +
+    out += '<svg class="house-icon hotel-icon" viewBox="0 0 24 24" width="12" height="12">' +
+      '<path d="M0 -10 L12 -4 L12 10 L-12 10 Z" fill="' + (n === 5 ? '#991b1b' : '#94a3b8') + '" stroke="#7f1d1d" stroke-width="0.8"/>' +
+      '<path d="M0 -10 L12 -4 L-12 -4" fill="' + (n === 5 ? '#dc2626' : '#cbd5e1') + '" stroke="#7f1d1d" stroke-width="0.5"/>' +
+      '<rect x="-5" y="0" width="10" height="6" fill="' + (n === 5 ? '#fbbf24' : '#e2e8f0') + '" stroke="#b45309" stroke-width="0.5"/>' +
+      '<path d="M-5 6 Q0 8 5 6" stroke="#6b7280" stroke-width="0.5" fill="none"/>' +
       '</svg>';
     return out;
   }
