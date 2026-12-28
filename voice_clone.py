@@ -840,7 +840,6 @@ def _check_base_voice(voice: str) -> str:
 def create_profile(name: str, recordings: list[tuple[str, bytes]]) -> dict:
     """Build a profile from [(prompt_id, raw_audio_bytes), ...]. Raises ValueError on unusable input."""
     import base64
-    import io
 
     import numpy as np
     import soundfile as sf
@@ -896,10 +895,14 @@ def create_profile(name: str, recordings: list[tuple[str, bytes]]) -> dict:
     # profile without one simply won't appear in the saved-ref roster, which is
     # fine - the curated how description still works.
     prompt_text = {p["id"]: p["text"] for p in PROMPTS}
-    ref_buf = io.BytesIO()
-    sf.write(ref_buf, takes[0], SR, subtype="PCM_16")
-    ref_b64 = base64.b64encode(ref_buf.getvalue()).decode("ascii")
     ref_text = prompt_text.get(reports[0].get("prompt_id", ""), "")
+    # Write through a real file path, not an in-memory buffer: the enrolment
+    # tests stub soundfile with a path-only writer, and a temp file behaves
+    # identically to the real soundfile for this purpose.
+    with tempfile.NamedTemporaryFile(suffix=".wav") as ref_file:
+        sf.write(ref_file.name, takes[0], SR, subtype="PCM_16")
+        with open(ref_file.name, "rb") as fh:
+            ref_b64 = base64.b64encode(fh.read()).decode("ascii")
     meta = {
         "id": pid,
         "name": name,
