@@ -29,7 +29,7 @@ STOPPED_STATES = ("needs_human", "failed")
 #: Marks where the original brief ends, so briefs never nest.
 CONTINUE_MARK = "<!-- curator:continue -->"
 #: Reasons that a second run cannot change.
-FINAL_REASONS = ("worktree or brief gone", "sent back too often")
+FINAL_REASONS = ("worktree or brief gone", "sent back too often", "cannot land by itself")
 #: Wait before try 1, 2, 3...: a short outage should pass in between.
 #: After those it goes on slowly: other models become free, limits reset.
 #: Nothing is left alone for more than 15 minutes.
@@ -355,6 +355,14 @@ def unanswered_findings(store: Store, job_id: str) -> dict[str, Any] | None:
     return {**payload, "at": iso_to_epoch((again or {}).get("at") or row["created_at"]) or 0.0}
 
 
+_TERMINAL_SKIP_REASONS = (
+    "newer_job_exists",
+    "already_reviewed_by_person",
+    "human_review_decision",
+    "no_attempt",
+)
+
+
 def needs_review(store: Store, job: dict[str, Any], now: float) -> bool:
     """A finished job whose latest work has no verdict, and whose next try is due."""
     job_id = str(job["id"])
@@ -375,16 +383,31 @@ def needs_review(store: Store, job: dict[str, Any], now: float) -> bool:
     work = last(("ATTEMPT_STARTED",))
     if int(work["s"]) == 0 or int(last(_VERDICT_EVENTS)["s"]) > int(work["s"]):
         return False
+    # Stop re-triggering jobs that already reached a terminal skip, escalated to
+    # human review (AI_REVIEW_LEFT), or failed with an unreadable commit diff:
+    # retrying them every pass starves every job behind them in self_recovery_once.
+    skip_marks = ",".join("?" for _ in _TERMINAL_SKIP_REASONS)
+    if store.fetchone(
+        "SELECT 1 FROM job_events WHERE job_id=? AND sequence>? AND ("
+        " type='AI_REVIEW_LEFT'"
+        f" OR (type='AI_REVIEW_SKIPPED' AND COALESCE(json_extract(payload_json, '$.reason'), '') IN ({skip_marks}))"
+        " OR (type='AI_REVIEW_FALLBACK' AND COALESCE(json_extract(payload_json, '$.reason'), '')='unreadable')"
+        ") LIMIT 1",
+        (job_id, int(work["s"]), *_TERMINAL_SKIP_REASONS),
+    ):
+        return False
     tried = store.fetchone(
         "SELECT COALESCE(SUM(COALESCE(json_extract(payload_json, '$.reason'), '')"
         " NOT IN ('reviewers full', 'no reviewer open')), 0) AS n,"
+        " COUNT(*) AS total,"
         " MAX(created_at) AS at FROM job_events WHERE job_id=? AND type='AI_REVIEW_EXHAUSTED'"
         " AND sequence>?",
         (job_id, int(work["s"])),
-    ) or {"n": 0, "at": None}
+    ) or {"n": 0, "total": 0, "at": None}
     if int(tried["n"]) >= MAX_REVIEW_RETRIES:
         return False
     if tried["at"]:
-        wait = min(LONGEST_WAIT_S, REVIEW_RETRY_S * 2 ** max(0, int(tried["n"]) - 1))
+        backoff_step = max(int(tried["n"]), int(tried["total"]))
+        wait = min(LONGEST_WAIT_S, REVIEW_RETRY_S * 2 ** max(0, backoff_step - 1))
         return now - (iso_to_epoch(tried["at"]) or now) >= wait
     return now - (iso_to_epoch(job.get("updated_at")) or now) >= REVIEW_FIRST_WAIT_S
