@@ -381,6 +381,35 @@ def test_build_fixup_brief_cites_brief_and_issues():
     assert "Re-run the project's tests" in brief
 
 
+def test_build_review_prompt_warns_against_reverting_test_required_ui_fixes():
+    prompt = build_review_prompt({"brief": "b", "diff": "d", "log": "l", "report": {}})
+    assert "NEVER demand reverting" in prompt
+    assert "12px" in prompt
+
+
+def test_build_fixup_brief_unwraps_prior_ai_fixup_wrappers():
+    round1 = build_fixup_brief(
+        {"brief": "real user task brief"},
+        "reviewer-1",
+        {"verdict": "needs_fixes", "summary": "round 1", "issues": [
+            {"severity": "medium", "file": "a.tsx", "detail": "stale demand from round 1"},
+        ]},
+    )
+    round2 = build_fixup_brief(
+        {"brief": round1},
+        "reviewer-2",
+        {"verdict": "needs_fixes", "summary": "round 2", "issues": [
+            {"severity": "high", "file": "b.tsx", "detail": "current issue"},
+        ]},
+    )
+    assert round2.count("# AI fixup brief") == 1
+    assert round2.count("## Original brief") == 1
+    assert "real user task brief" in round2
+    assert "current issue" in round2
+    assert "stale demand from round 1" not in round2
+    assert "contradicts a passing" in round2
+
+
 # ------------------------------------------------------------------ reconcile_pushed_jobs
 
 def _make_bare_origin(tmp_path):
