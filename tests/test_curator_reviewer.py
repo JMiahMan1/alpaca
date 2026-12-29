@@ -1809,10 +1809,14 @@ def test_a_change_that_git_cannot_read_is_never_judged(tmp_path, monkeypatch):
 
     result = CuratorAPI(store, harness=FakeHarness(worktree=str(wt))).ai_review_job(job_id, auto_fixup=False)
 
-    assert result["status"] == "no_diff_available"
+    assert result["status"] == "failed_unreadable_commit"
     assert asked == []
     said = [e["payload"] for e in store.events(job_id) if e["type"] == "AI_REVIEW_FALLBACK"]
     assert "git could not read" in str(said)
+    row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+    assert row["state"] == "failed"
+    failed = [e["payload"] for e in store.events(job_id) if e["type"] == "FAILED"]
+    assert failed and "could not be read" in str(failed[-1])
 
 
 def test_after_refusals_the_models_not_asked_yet_are_asked_at_once(tmp_path, monkeypatch):

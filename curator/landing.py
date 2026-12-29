@@ -332,19 +332,49 @@ class Landing:
             git(place, "cat-file", "-e", sha + "^{commit}")
         except GitError:  # a folder with a repository of its own
             git(place, "fetch", "-q", "--no-tags", self._folder(row), "HEAD")
+        unrelated = False
         try:
             changed = git(place, "diff", "--name-only", f"{base_sha}...{sha}").splitlines()
         except GitError as exc:
-            if "no merge base" in str(exc).lower():
+            if "no merge base" not in str(exc).lower():
+                raise
+            unrelated = True
+            job = self.store.fetchone("SELECT base_sha FROM jobs WHERE id=?", (row["job_id"],)) or {}
+            job_base = str(job.get("base_sha") or "")
+            folder = self._folder(row)
+            if not job_base or not folder:
                 self._stop(row, "it shares no history with the base: please look at it and merge it")
                 return False
-            raise
+            try:
+                changed = git(folder, "diff", "--name-only", f"{job_base}..{sha}").splitlines()
+            except GitError:
+                self._stop(row, "it shares no history with the base: please look at it and merge it")
+                return False
         if not changed:
             self._done(row, base_sha, "it was already there")
             return False
         if any(name.startswith(_PROTECTED) for name in changed):
             self._stop(row, "it changes the checks themselves (.github/workflows): please look at it and merge it")
             return False
+        if unrelated:
+            patch = git(folder, "diff", "--binary", f"{job_base}..{sha}")
+            patch_path = ""
+            try:
+                with tempfile.NamedTemporaryFile("w", suffix=".patch", delete=False, encoding="utf-8") as clean:
+                    clean.write(patch.rstrip("\n") + "\n")
+                    patch_path = clean.name
+                git(place, "apply", "--binary", "--whitespace=nowarn", patch_path)
+                git(place, "add", "-A")
+                git(place, "commit", "-q", "-m", self._message(row))
+                return True
+            except GitError:
+                points = [f"Merge the newest origin/{base} into this branch and resolve the conflicts in: "
+                          + ", ".join(changed[:20]) + ". Keep what both sides do."]
+                self._back(row, f"it clashes with the newest {base}", points)
+                return False
+            finally:
+                if patch_path:
+                    Path(patch_path).unlink(missing_ok=True)
         before = git(place, "rev-parse", "HEAD")
         if not self._clashes(place, row):
             return True

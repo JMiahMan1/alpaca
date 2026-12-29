@@ -682,3 +682,19 @@ def test_work_with_unrelated_history_is_stopped_not_retried(world, tmp_path):
     world.later()
     assert world.state == "needs a person"
     assert len(world.landing._events(world.job)) == events
+
+def test_work_with_unrelated_history_lands_as_a_patch(world, tmp_path):
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(unrelated)], check=True, capture_output=True)
+    git(unrelated, "config", "user.name", "T")
+    git(unrelated, "config", "user.email", "t@example.org")
+    base_sha = commit(unrelated, "base.txt", "base\n", "base work")
+    sha = commit(unrelated, "other.txt", "elsewhere\n", "unrelated work")
+    git(unrelated, "remote", "add", "origin", f"https://github.com/{REPO}.git")
+    world.store.execute("UPDATE jobs SET worktree=?, base_sha=? WHERE id=?", (str(unrelated), base_sha, world.job))
+    world.store.execute("UPDATE reviews SET diff_sha=? WHERE job_id=?", (sha, world.job))
+    world.landing.tick()
+    assert world.state == "checks", (world.sent_back, world.stopped)
+    assert not world.stopped
+    assert not world.sent_back

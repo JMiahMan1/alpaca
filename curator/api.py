@@ -4297,8 +4297,17 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
             )
             if ctx["unreadable"]:
                 # Nobody may judge, let alone approve, a change that git could not show.
+                # A broken worktree must not leave the job waiting for a person.
                 self._emit_ai_review_fallback(job_id, "", "unreadable", f"git could not read commit {commit_sha}")
-                return {"status": "no_diff_available", "reviewer_model": None}
+                self.supervisor.emit(job_id, "FAILED", {
+                    "job_id": job_id,
+                    "reason": f"the job's commit could not be read in its worktree ({commit_sha}): worktree history is missing or corrupt",
+                    "source": "ai_review",
+                })
+                self.store.execute(
+                    "UPDATE jobs SET state='failed', updated_at=? WHERE id=?", (utc_now_iso(), job_id)
+                )
+                return {"status": "failed_unreadable_commit", "reviewer_model": None}
             if not ctx["diff"] and not has_worktree_commit:
                 return {"status": "no_diff_available", "reviewer_model": None}
 
