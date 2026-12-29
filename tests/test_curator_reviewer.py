@@ -685,7 +685,6 @@ def test_ai_review_job_queues_fixup_up_to_max_rounds_then_escalates(tmp_path, mo
 
     row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
     assert row["state"] == "awaiting_review"
-    events = [e["type"] for e in store.events(job_id)]
 
 
 def test_ai_review_job_no_reviewer_available(tmp_path):
