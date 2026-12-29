@@ -2031,7 +2031,12 @@ def update_settings(code: Any, player_id: Any, payload: dict[str, Any] | None = 
             raise PermissionError("only the host may set the rules")
         if room["status"] != "lobby":
             raise ValueError("the rules are set once the game begins")
+        # Preserve existing round_limit when the key is omitted from the payload
+        # (avoids the omitted-field-clobbers-stored-setting pattern)
+        existing_round_limit = room["rules"].get("round_limit")
         room["rules"] = _build_rules(payload)
+        if "round_limit" not in payload and existing_round_limit is not None:
+            room["rules"]["round_limit"] = existing_round_limit
         room["updated_at"] = time.time()
         _log(room, "The host amends the ledger's rules")
         return {"room": _snapshot_unlocked(room, player_id)}
