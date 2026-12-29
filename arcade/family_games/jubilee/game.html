@@ -217,7 +217,46 @@
   </div>
   <div id="jb-main">
     <div id="jb-board-wrap">
-      <svg id="jb-board" viewBox="0 0 960 960" role="img" aria-label="Jubilee board"></svg>
+      <svg id="jb-board" viewBox="0 0 960 960" role="img" aria-label="Jubilee board">
+        <defs>
+          <!-- Emerald house gradients -->
+          <linearGradient id="houseRoofGradient" x1="0%" y1="0%" x2="0%" y2="100%">
+            <stop offset="0%" stop-color="#16a34a"/>
+            <stop offset="100%" stop-color="#0f172a"/>
+          </linearGradient>
+          <linearGradient id="houseWallGradient" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#3b82f6"/>
+            <stop offset="100%" stop-color="#1e40af"/>
+          </linearGradient>
+          <linearGradient id="houseHighlightGradient" x1="0%" y1="0%" x2="0%" y2="100%">
+            <stop offset="0%" stop-color="#fbbf24"/>
+            <stop offset="100%" stop-color="#b45309"/>
+          </linearGradient>
+          <!-- Crimson hotel gradients -->
+          <linearGradient id="hotelRoofGradient" x1="0%" y1="0%" x2="0%" y2="100%">
+            <stop offset="0%" stop-color="#b4530c"/>
+            <stop offset="100%" stop-color="#450a0a"/>
+          </linearGradient>
+          <linearGradient id="hotelWallGradient" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#dc2626"/>
+            <stop offset="100%" stop-color="#450a0a"/>
+          </linearGradient>
+          <linearGradient id="hotelHighlightGradient" x1="0%" y1="0%" x2="0%" y2="100%">
+            <stop offset="0%" stop-color="#fcd34d"/>
+            <stop offset="100%" stop-color="#b45309"/>
+          </linearGradient>
+          <!-- Warm window glow -->
+          <radialGradient id="windowGlow" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#fff8e7"/>
+            <stop offset="100%" stop-color="#fbbf24"/>
+          </radialGradient>
+          <!-- Ground shadow -->
+          <linearGradient id="groundShadow" x1="0%" y1="0%" x2="0%" y="100%">
+            <stop offset="0%" stop-color="rgba(0,0,0,0.3)"/>
+            <stop offset="100%" stop-color="rgba(0,0,0,0.1)"/>
+          </linearGradient>
+        </defs>
+      </svg>
       <div id="jb-dice" aria-hidden="true"></div>
     </div>
     <div id="jb-side">
@@ -755,7 +794,7 @@
     background: linear-gradient(90deg, #1e40af, #2563eb, #1e40af); font-weight: 900; letter-spacing: .2em; font-size: 14px; }
   .dr-band b { font-size: 22px; letter-spacing: 0; font-variant-numeric: tabular-nums; min-width: 34px; text-align: right; }
   .dr-bar { height: 7px; background: rgba(27,15,59,.12); }
-  .dr-bar i { display: block; height: 100%; width: 100%; background: linear-gradient(90deg, #22c55e, #facc15, #ef4444); transform-origin: 0 50%; }
+  .dr-bar i { display: block; height: 100%; width: 100%; background: linear-gradient(90deg, #22c55e, #facc15, #dc2626); transform-origin: 0 50%; }
   .dr-who { padding: 10px 16px 0; font-size: 12px; font-weight: 900; color: #6b5b8f; letter-spacing: .06em; text-transform: uppercase; }
   .dr-clue { padding: 6px 16px 12px; font-size: clamp(18px, 4.8vw, 23px); font-weight: 900; line-height: 1.3; }
   .dr-opts { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; padding: 0 14px 12px; }
@@ -769,7 +808,7 @@
   .dr-opt.picked { outline: 4px solid var(--violet); outline-offset: 2px; }
   .dr-opt.dim { opacity: .38; }
   .dr-opt.right { background: #22c55e !important; color: #fff; opacity: 1; animation: jb-pulse .9s ease-in-out 2; }
-  .dr-opt.wrong { background: #ef4444 !important; color: #fff; opacity: 1; }
+  .dr-opt.wrong { background: #dc2626 !important; color: #fff; opacity: 1; }
   .dr-foot { padding: 0 16px 14px; font-size: 13px; font-weight: 800; color: #5b4a8a; text-align: center; min-height: 18px; line-height: 1.4; }
   .dr-foot .who { display: inline-flex; align-items: center; gap: 4px; margin: 2px 6px; }
   .dr-foot .who svg { width: 18px; height: 18px; }
@@ -875,6 +914,8 @@
   .jb-deed .band { display: block; height: auto; border: 0; margin: 0; border-radius: 0; padding: 7px 10px; font-size: 13.5px; font-weight: 900; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,.45); }
   .jb-deed .meta { display: flex; justify-content: space-between; gap: 6px; padding: 7px 10px 8px; font-size: 12px; font-weight: 800; color: #4b3b78; }
   .jb-deed .mtag { color: #b91c1c; display: inline-flex; align-items: center; gap: 3px; } .jb-deed .mtag .jb-ui { width: 12px; height: 12px; }
+  .jb-deed .jb-deed-built { display: inline-flex; align-items: center; gap: 4px; }
+  .jb-deed .jb-deed-ic { display: inline-flex; } .jb-deed .jb-deed-ic svg { display: block; }
   .jb-deed.mortgaged { opacity: .7; }
   .jb-empty { padding: 14px; border-radius: 12px; border: 1px dashed var(--line); color: #cbb9ff; font-weight: 700; font-size: 13.5px; line-height: 1.45; }
   /* Four or more beside the board: two in a row, so a name stays in one piece. */
@@ -1862,20 +1903,30 @@ $('jb-exit').innerHTML = ui('close');
   }
 
   function house3dSvg(x, y) {
-    return '<g transform="translate(' + x + ',' + y + ')">' +
-      '<polygon points="0,-6 7,-1 7,6 -7,6 -7,-1" fill="#16a34a" stroke="#052e16" stroke-width="1.2"/>' +
-      '<polygon points="0,-6 7,-1 -7,-1" fill="#4ade80" stroke="#052e16" stroke-width="1"/>' +
-      '<rect x="-2" y="1" width="4" height="5" fill="#fef08a"/>' +
+    return '<g transform="translate(' + x + ',' + y + ')" class="house-svg">' +
+      '<polygon points="0,-10 10,-2 10,8 -10,8 -10,-2" fill="#057854" stroke="#0f172a" stroke-width="1.5"/>' +
+      '<polygon points="0,-10 10,-2 -10,-2" fill="#22c55e" stroke="#0f172a" stroke-width="1"/>' +
+      '<rect x="-4" y="1" width="8" height="5" fill="#fef08a" stroke="#b45309" stroke-width="0.8"/>' +
+      '<rect x="-3" y="3" width="2" height="3" fill="#15803d"/>' +
+      '<rect x="-3" y="2" width="2" height="1.5" fill="#fbbf24"/>' +
+      '<circle cx="-2" cy="4" r="1" fill="#fbbf24"/>' +
+      '<circle cx="2" cy="4" r="1" fill="#fbbf24"/>' +
+      '<ellipse cx="0" cy="10" rx="8" ry="3" fill="rgba(0,0,0,0.2)" stroke="rgba(0,0,0,0.1)" stroke-width="1"/>' +
       '</g>';
   }
 
   function hotel3dSvg(y) {
-    return '<g transform="translate(0,' + y + ')">' +
-      '<polygon points="0,-9 15,-2 15,7 -15,7 -15,-2" fill="#dc2626" stroke="#450a0a" stroke-width="1.4"/>' +
-      '<polygon points="0,-9 15,-2 -15,-2" fill="#f87171" stroke="#450a0a" stroke-width="1.1"/>' +
-      '<rect x="-10" y="0" width="4" height="4" fill="#fef08a"/>' +
-      '<rect x="-2" y="0" width="4" height="7" fill="#fde047"/>' +
-      '<rect x="6" y="0" width="4" height="4" fill="#fef08a"/>' +
+    return '<g transform="translate(0,' + y + ')" class="hotel-svg">' +
+      '<polygon points="0,-14 20,-4 20,12 -20,12 -20,-4" fill="#991b1b" stroke="#7f1d1d" stroke-width="1.5"/>' +
+      '<polygon points="0,-14 20,-4 -20,-4" fill="#dc2626" stroke="#7f1d1d" stroke-width="1"/>' +
+      '<path d="M-10 2 Q0 4 10 2" fill="#fcd34d" stroke="#b45309" stroke-width="1.2"/>' +
+      '<rect x="-14" y="-2" width="4" height="4" fill="#eab308"/>' +
+      '<rect x="-8" y="0" width="6" height="6" fill="#fbbf24"/>' +
+      '<rect x="2" y="0" width="6" height="6" fill="#fbbf24"/>' +
+      '<rect x="-8" y="6" width="6" height="4" fill="#fbbf24"/>' +
+      '<rect x="2" y="6" width="6" height="4" fill="#fbbf24"/>' +
+      '<path d="M-10 10 Q-5 12 0 12 Q5 12 10 10" stroke="#6b7280" stroke-width="1" fill="none"/>' +
+      '<ellipse cx="0" cy="14" rx="12" ry="3" fill="rgba(0,0,0,0.2)" stroke="rgba(0,0,0,0.1)" stroke-width="1"/>' +
       '</g>';
   }
 
@@ -2138,8 +2189,40 @@ $('jb-exit').innerHTML = ui('close');
   }
   function houseDots(n) {
     var out = '';
-    for (var k = 1; k <= 4; k++) out += '<i class="' + (n === 5 || n >= k ? 'on' : '') + '"></i>';
-    return out + '<i class="hotel' + (n === 5 ? ' on' : '') + '"></i>';
+    for (var k = 1; k <= 4; k++) {
+      var built = n >= k;
+      out += '<svg class="house-icon" viewBox="0 0 24 24" width="12" height="12">' +
+        '<path d="M0 -8 L8 -2 L8 8 L-8 8 Z" fill="' + (built ? '#057854' : '#94a3b8') + '" stroke="#0f172a" stroke-width="0.8"/>' +
+        '<path d="M0 -8 L8 -2 L-8 -2" fill="' + (built ? '#22c55e' : '#cbd5e1') + '" stroke="#0f172a" stroke-width="0.5"/>' +
+        '<rect x="-3" y="1" width="6" height="4" fill="' + (built ? '#fef08a' : '#e2e8f0') + '" stroke="#b45309" stroke-width="0.5"/>' +
+        '<circle cx="-2" cy="2" r="1" fill="' + (built ? '#fbbf24' : '#e2e8f0') + '"/>' +
+        '<circle cx="2" cy="2" r="1" fill="' + (built ? '#fbbf24' : '#e2e8f0') + '"/>' +
+        '</svg>';
+    }
+    out += '<svg class="house-icon hotel-icon" viewBox="0 0 24 24" width="12" height="12">' +
+      '<path d="M0 -10 L12 -4 L12 10 L-12 10 Z" fill="' + (n === 5 ? '#991b1b' : '#94a3b8') + '" stroke="#7f1d1d" stroke-width="0.8"/>' +
+      '<path d="M0 -10 L12 -4 L-12 -4" fill="' + (n === 5 ? '#dc2626' : '#cbd5e1') + '" stroke="#7f1d1d" stroke-width="0.5"/>' +
+      '<rect x="-5" y="0" width="10" height="6" fill="' + (n === 5 ? '#fbbf24' : '#e2e8f0') + '" stroke="#b45309" stroke-width="0.5"/>' +
+      '<path d="M-5 6 Q0 8 5 6" stroke="#6b7280" stroke-width="0.5" fill="none"/>' +
+      '</svg>';
+    return out;
+  }
+  /* One small House or Hotel mark for a deed card: a hotel for five, a house
+     for one to four, nothing for an empty street. */
+  function deedHouseIcon(n) {
+    if (!n) return '';
+    if (n === 5) {
+      return '<span class="jb-deed-ic" aria-hidden="true"><svg class="house-icon hotel-icon" viewBox="0 0 24 24" width="12" height="12">'
+        + '<path d="M0 -10 L12 -4 L12 10 L-12 10 Z" fill="#991b1b" stroke="#7f1d1d" stroke-width="0.8"/>'
+        + '<path d="M0 -10 L12 -4 L-12 -4" fill="#dc2626" stroke="#7f1d1d" stroke-width="0.5"/>'
+        + '<rect x="-5" y="0" width="10" height="6" fill="#fbbf24" stroke="#b45309" stroke-width="0.5"/>'
+        + '</svg></span>';
+    }
+    return '<span class="jb-deed-ic" aria-hidden="true"><svg class="house-icon" viewBox="0 0 24 24" width="12" height="12">'
+      + '<path d="M0 -8 L8 -2 L8 8 L-8 8 Z" fill="#057854" stroke="#0f172a" stroke-width="0.8"/>'
+      + '<path d="M0 -8 L8 -2 L-8 -2" fill="#22c55e" stroke="#0f172a" stroke-width="0.5"/>'
+      + '<rect x="-3" y="1" width="6" height="4" fill="#fef08a" stroke="#b45309" stroke-width="0.5"/>'
+      + '</svg></span>';
   }
   function manageRow(sp) {
     var room = state.room, you = (room && room.you) || {};
@@ -2446,7 +2529,7 @@ $('jb-exit').innerHTML = ui('close');
       var rent = sp.kind === 'street' && sp.rents ? 'Rent $' + fmt(sp.rents[Math.min(sp.houses || 0, 5)]) : '';
       html += '<button class="jb-deed' + (sp.mortgaged ? ' mortgaged' : '') + '" data-deed="' + sp.i + '">'
         + '<span class="band" style="background:' + spaceColor(sp) + '">' + esc(sp.name) + '</span>'
-        + '<span class="meta"><span>' + built + '</span>' + (sp.mortgaged ? '<span class="mtag">' + ui('lock') + ' Mortgaged</span>' : rent ? '<span>' + rent + '</span>' : '') + '</span></button>';
+        + '<span class="meta"><span class="jb-deed-built">' + deedHouseIcon(sp.houses || 0) + '<span>' + built + '</span></span>' + (sp.mortgaged ? '<span class="mtag">' + ui('lock') + ' Mortgaged</span>' : rent ? '<span>' + rent + '</span>' : '') + '</span></button>';
     });
     return html + '</div><div class="jb-bankline">Bank: ' + fmt(room.bank_houses) + ' houses · ' + fmt(room.bank_hotels) + ' hotels left</div>' + tableTalk();
   }
