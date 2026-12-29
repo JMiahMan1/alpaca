@@ -661,3 +661,24 @@ def test_disjoint_flakes_still_cap_at_max_disjoint_retries(world):
             break
     assert world.state == "sent back"
     assert len(seen_shas) == landing_module.MAX_DISJOINT_RETRIES + 1
+
+
+def test_work_with_unrelated_history_is_stopped_not_retried(world, tmp_path):
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(unrelated)], check=True, capture_output=True)
+    git(unrelated, "config", "user.name", "T")
+    git(unrelated, "config", "user.email", "t@example.org")
+    sha = commit(unrelated, "other.txt", "elsewhere\n", "unrelated work")
+    git(unrelated, "remote", "add", "origin", f"https://github.com/{REPO}.git")
+    world.store.execute("UPDATE jobs SET worktree=? WHERE id=?", (str(unrelated), world.job))
+    world.store.execute("UPDATE reviews SET diff_sha=? WHERE job_id=?", (sha, world.job))
+    world.landing.tick()
+    assert world.state == "needs a person"
+    assert world.stopped and world.stopped[0][0] == world.job
+    assert "history" in world.stopped[0][1].lower()
+    assert not world.sent_back
+    events = len(world.landing._events(world.job))
+    world.later()
+    assert world.state == "needs a person"
+    assert len(world.landing._events(world.job)) == events

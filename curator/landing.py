@@ -332,7 +332,13 @@ class Landing:
             git(place, "cat-file", "-e", sha + "^{commit}")
         except GitError:  # a folder with a repository of its own
             git(place, "fetch", "-q", "--no-tags", self._folder(row), "HEAD")
-        changed = git(place, "diff", "--name-only", f"{base_sha}...{sha}").splitlines()
+        try:
+            changed = git(place, "diff", "--name-only", f"{base_sha}...{sha}").splitlines()
+        except GitError as exc:
+            if "no merge base" in str(exc).lower():
+                self._stop(row, "it shares no history with the base: please look at it and merge it")
+                return False
+            raise
         if not changed:
             self._done(row, base_sha, "it was already there")
             return False
