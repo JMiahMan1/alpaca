@@ -9085,13 +9085,30 @@ def _stitch_takes(
         }
 
 
+class _TransientSdTake(HTTPException):
+    """A video take lost to an sd-server restart or eviction (for example a voice or a song
+    took the cards mid-render). The take is worth another try; the finished ones are kept."""
+
+
+#: How many times one lost take is tried again, and the pause that lets sd-server come back.
+_TAKE_MAX_RETRIES = 2
+_TAKE_RETRY_PAUSE_S = 5.0
+
+
 async def _poll_sd_video_job(sd_url: str, job_id: str, headers: dict) -> dict:
     """Follow one native video job until it finishes, fails or is cancelled."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _SD_VIDEO_POLL_MAX_S
     last: dict = {"id": job_id, "status": "queued"}
     while loop.time() < deadline:
-        resp = await client_sd_httpx.get(f"{sd_url}/sdcpp/v1/jobs/{job_id}", headers=headers, timeout=30.0)
+        try:
+            resp = await client_sd_httpx.get(f"{sd_url}/sdcpp/v1/jobs/{job_id}", headers=headers, timeout=30.0)
+        except httpx.TransportError as exc:
+            # sd-server went away mid-render (restarted or evicted for another model).
+            raise _TransientSdTake(status_code=502, detail=f"sd-server went away during the render: {exc.__class__.__name__}") from exc
+        if resp.status_code == 404:
+            # A restarted sd-server no longer knows the job.
+            raise _TransientSdTake(status_code=502, detail="sd-server lost the video job (restarted)")
         if resp.status_code >= 400:
             raise HTTPException(status_code=502, detail=f"sd-server job lookup failed: {resp.text}")
         data = resp.json()
@@ -9102,7 +9119,7 @@ async def _poll_sd_video_job(sd_url: str, job_id: str, headers: dict) -> dict:
             return data
         if status in ("failed", "cancelled", "canceled"):
             reason = data.get("error") or data.get("message") or status
-            raise HTTPException(status_code=502, detail=f"sd-server video job {status}: {reason}")
+            raise _TransientSdTake(status_code=502, detail=f"sd-server video job {status}: {reason}")
         await asyncio.sleep(_SD_VIDEO_POLL_STEP_S)
     raise HTTPException(status_code=504, detail=f"sd-server video job {job_id} did not finish in time ({last.get('status')})")
 
@@ -9621,7 +9638,7 @@ async def generate_videos(request: Request) -> JSONResponse:
             "background without warping or sudden jumps."
         )
 
-        async def _one_take(segment: dict) -> tuple[list[dict], dict]:
+        async def _attempt_take(segment: dict) -> tuple[list[dict], dict]:
             """Submit one vid_gen job and follow it to a finished result."""
             take = dict(native_payload)
             seg_prompt = prompt_text
@@ -9649,7 +9666,8 @@ async def generate_videos(request: Request) -> JSONResponse:
             )
             if resp.status_code >= 400:
                 logger.error(f"sd-server error {resp.status_code}: {resp.text}")
-                raise HTTPException(status_code=502, detail=f"sd-server error: {resp.text}")
+                error_cls = _TransientSdTake if resp.status_code >= 500 else HTTPException
+                raise error_cls(status_code=502, detail=f"sd-server error: {resp.text}")
             answer = resp.json() or {}
             job_id = answer.get("id") or answer.get("job_id") or answer.get("task_id")
             status = str(answer.get("status", "")).lower()
@@ -9659,6 +9677,27 @@ async def generate_videos(request: Request) -> JSONResponse:
             if not items:
                 raise HTTPException(status_code=502, detail="sd-server returned no video or frames")
             return items, answer
+
+        async def _one_take(segment: dict) -> tuple[list[dict], dict]:
+            """One take, tried again when sd-server was restarted or evicted underneath it.
+
+            Only the lost take is redone: takes that already finished stay finished, so a
+            long multi-photo render survives a voice or a song borrowing the cards.
+            """
+            for attempt in range(_TAKE_MAX_RETRIES + 1):
+                try:
+                    return await _attempt_take(segment)
+                except (_TransientSdTake, httpx.TransportError) as exc:
+                    if attempt >= _TAKE_MAX_RETRIES:
+                        raise
+                    logger.warning(
+                        "Video take lost (%s); trying it again (%d of %d) once sd-server is back.",
+                        exc.__class__.__name__,
+                        attempt + 1,
+                        _TAKE_MAX_RETRIES,
+                    )
+                    await asyncio.sleep(_TAKE_RETRY_PAUSE_S)
+            raise HTTPException(status_code=502, detail="sd-server video take failed")
 
         try:
             takes = [await _one_take(segment) for segment in segments]
