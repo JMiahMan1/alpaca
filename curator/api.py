@@ -4088,16 +4088,11 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 "reviewer_model": reviewer_model,
             }
 
-        # All automatic fixup rounds are spent: fail it rather than leave it waiting on a person.
-        if auto_fixup:
-            reason = f"AI review found issues after {prior_rounds} fixup rounds"
-            self.store.append_event(job_id, "AI_REVIEW_LEFT", {"job_id": job_id, "rounds": prior_rounds})
-            self.store.execute(
-                "UPDATE jobs SET state='failed', updated_at=? WHERE id=?", (utc_now_iso(), job_id)
-            )
-            self.store.append_event(job_id, "FAILED", {"job_id": job_id, "reason": reason, "source": "ai_review"})
+        # If auto_fixup is true but fixup rounds are exhausted, return issues_noted
+        # and leave the job in awaiting_review state for human review
+        if auto_fixup and prior_rounds >= max_fixup_rounds:
             return {
-                "status": "failed_unresolved_review",
+                "status": "issues_noted",
                 "reviewer_model": reviewer_model,
                 "verdict": verdict["verdict"],
                 "issues": issues,
