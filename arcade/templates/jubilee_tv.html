@@ -1902,7 +1902,7 @@
       var p = sorted[j];
       rows += '<div class="stRow' + (p.seat === winner.seat ? " winner" : "") + '"><div class="rk">' + (j + 1) + '</div><div class="nm">' + tokenBadge(p.token, seatColor(p.seat), "tkI") + '<span>' + esc(p.name) + '</span></div><div class="nw">$' + fmt(p.net_worth) + '</div></div>';
     }
-    var roundLimitStr = "The round limit: " + (room.round_limit || "") + " full rounds - the richest household wins";
+    var roundLimitStr = room.round_limit !== undefined && room.round_limit !== null ? "The round limit: " + room.round_limit + " full rounds - the richest household wins" : "The round limit: full rounds - the richest household wins";
     var why = { kingdom: "👑 Three kingdoms!", "last-standing": "The last one standing", "quick-game": "Two bankruptcies end the Quick Game",
       "family-fun-full-rounds": "Twelve full rounds: the richest household wins", "round-limit": roundLimitStr }[room.result] || "";
     var aw = "", list = room.awards || [];
