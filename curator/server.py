@@ -3284,9 +3284,11 @@ def create_app(
     ) -> dict[str, Any]:
         """List reviews needing human attention.
 
-        waiting = needs_human jobs that truly ask a person. Automatic
-        awaiting_review jobs are reviewed by Curator on its own and are never
-        shown as waiting on a person.
+        waiting = needs_human jobs plus awaiting_review jobs that actually have
+        commits between their base and current HEAD. Awaiting_review jobs with
+        no commits are excluded. needs_human jobs always stay listed. The page
+        splits the list into jobs the Curator is reviewing itself and jobs that
+        truly ask a person.
         """
         clamped = max(1, min(200, limit))
         total_all = None
@@ -3316,14 +3318,6 @@ def create_app(
             # A job with an active AI review lock is being reviewed automatically, not waiting for a person.
             if state != "all" and row.get("state") == "awaiting_review" and curator.store.fetchone(
                 "SELECT 1 FROM review_locks WHERE job_id=? AND expires_at>?", (job_id, utc_now_iso())
-            ):
-                continue
-            # Automatic AI review jobs are not waiting on a person. Only a job
-            # a person already reviewed or asked to review appears here.
-            if state != "all" and row.get("state") == "awaiting_review" and not curator.store.fetchone(
-                "SELECT 1 FROM job_events WHERE job_id=? AND type IN "
-                "('REVIEWED','REVIEW_VERDICT','REVIEW_REQUESTED','HUMAN_REVIEW_REQUESTED') LIMIT 1",
-                (job_id,),
             ):
                 continue
 
