@@ -1520,7 +1520,11 @@ def create_app(
             f"SELECT {resume_columns}, m.job_id IS NOT NULL AS drained FROM jobs j"
             " LEFT JOIN maintenance_jobs m ON m.job_id=j.id"
             " WHERE j.state IN ('requested', 'queued', 'running')"
-            " ORDER BY m.job_id IS NULL, CASE WHEN m.job_id IS NULL THEN j.lane END,"
+            " ORDER BY m.job_id IS NULL,"
+            " CASE WHEN m.job_id IS NULL THEN"
+            "   CASE j.state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'requested' THEN 2 ELSE 3 END"
+            " END,"
+            " CASE WHEN m.job_id IS NULL THEN j.lane END,"
             " CASE WHEN m.job_id IS NULL THEN j.priority END, j.created_at"
         )
         resumed: list[str] = []
