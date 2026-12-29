@@ -619,15 +619,17 @@ def test_ai_review_job_issues_found_noted_and_leaves_awaiting_review(tmp_path, m
     )
     result = curator.ai_review_job(job_id, auto_fixup=True, on_queue_fixup=None)
 
-    assert result["status"] == "issues_noted"
+    assert result["status"] == "failed_unresolved_review"
     assert result["reviewer_model"] == "reviewer-y--q4_k_m"
     assert len(result["issues"]) == 1
     row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
-    assert row["state"] == "awaiting_review"
+    assert row["state"] == "failed"
     review = store.fetchone("SELECT decision FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1", (job_id,))
     assert review["decision"] == "ai_issues_found"
     events = [e["type"] for e in store.events(job_id)]
     assert "AI_REVIEW_FINDINGS" in events
+    assert "AI_REVIEW_LEFT" in events
+    assert "FAILED" in events
     assert "AI_FIXUP_QUEUED" not in events
 
 
@@ -680,11 +682,13 @@ def test_ai_review_job_queues_fixup_up_to_max_rounds_then_escalates(tmp_path, mo
     store.append_event(job_id, "AI_FIXUP_QUEUED", {"reviewer_model": "reviewer-z--q4_k_m", "fixup_round": 2, "issues": []})
     r3 = curator.ai_review_job(job_id, auto_fixup=True, max_fixup_rounds=2,
                                on_queue_fixup=on_queue_fixup)
-    assert r3["status"] == "issues_noted"
+    assert r3["status"] == "failed_unresolved_review"
     assert len(queued) == 2  # no third fixup queued
 
     row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
-    assert row["state"] == "awaiting_review"
+    assert row["state"] == "failed"
+    events = [e["type"] for e in store.events(job_id)]
+    assert "AI_REVIEW_LEFT" in events and "FAILED" in events
 
 
 def test_ai_review_job_no_reviewer_available(tmp_path):

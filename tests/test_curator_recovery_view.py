@@ -230,7 +230,7 @@ def test_reviews_list_a_stopped_job_only_when_it_asks_or_finished_unverdicted(
 
     assert "job_wait" not in ids
     assert "job_ask" in ids
-    assert "job_done" in ids
+    assert "job_done" not in ids
     asked = next(row for row in body["reviews"] if row["job_id"] == "job_ask")
     assert asked["asks_person"] is True
     assert asked["continues_at"] is None
