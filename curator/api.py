@@ -423,6 +423,7 @@ class RunRequest:
     probe_states: dict[str, RouteProbeState] | None = None
     approvals: Sequence[dict[str, Any]] | None = None
     failed_free_attempts: int = 0
+    base_sha: str | None = None  # immutable base commit resolved at submission time
 
     def constraints(self) -> Constraints:
         return Constraints(

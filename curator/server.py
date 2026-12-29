@@ -178,7 +178,7 @@ log = logging.getLogger("curator.server")
 JOB_FIELDS = {
     "brief", "brief_path", "worktree", "kind", "lane", "priority", "privacy", "model",
     "min_context", "needs_vision", "small_fix", "owner_scope", "requested_by", "harness",
-    "title", "plan_item",
+    "title", "plan_item", "base_sha",
 }
 PAID_FIELDS = {"free_only", "allow_paid", "max_cost_microusd"}
 PRIVACY_VALUES = ("private", "dev")
@@ -503,6 +503,34 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
             )
         stored_title = explicit_title or None
 
+    # Resolve base_sha: use explicit value from body, or resolve from worktree HEAD
+    explicit_base_sha = body.get("base_sha")
+    if explicit_base_sha is not None:
+        if not isinstance(explicit_base_sha, str) or not explicit_base_sha.strip():
+            raise HTTPException(status_code=422, detail="base_sha must be a non-empty string if provided")
+        base_sha = explicit_base_sha.strip()
+    else:
+        # Resolve from worktree HEAD
+        try:
+            result = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(worktree),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if result.returncode != 0 or not result.stdout.strip():
+                raise HTTPException(
+                    status_code=504, detail="base_sha resolution timed out" if result.returncode != 0 else "git command not found for base_sha resolution"
+                )
+            base_sha = result.stdout.strip()
+        except subprocess.TimeoutExpired:
+            raise HTTPException(status_code=504, detail="base_sha resolution timed out")
+        except FileNotFoundError:
+            raise HTTPException(status_code=500, detail="git command not found for base_sha resolution")
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"base_sha resolution failed: {e}")
+
     return RunRequest(
         brief_path=str(path),
         worktree=str(worktree),
@@ -521,6 +549,7 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
         harness=harness,
         title=stored_title,
         plan_item=" ".join(raw_plan_item.split())[:500] if isinstance(raw_plan_item, str) else None,
+        base_sha=base_sha,
     )
 
 
