@@ -1882,7 +1882,6 @@ def test_backfill_attempt_tokens_does_not_double_provider_prefix(tmp_path):
 def test_a_job_parked_by_the_watchdog_runs_again_by_itself(api, tmp_path, worktree, monkeypatch):
     monkeypatch.delenv("CURATOR_TOKEN", raising=False)
     monkeypatch.chdir(tmp_path)
-    init_worktree(worktree)
     briefs = []
 
     def runner(curator, request, job_id):

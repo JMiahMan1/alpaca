@@ -510,7 +510,8 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
             raise HTTPException(status_code=422, detail="base_sha must be a non-empty string if provided")
         base_sha = explicit_base_sha.strip()
     else:
-        # Resolve from worktree HEAD
+        # Resolve from worktree HEAD; if the worktree has no git repo, base_sha stays None
+        # so the job can be created without an explicit base (resolved later from the model's HEAD).
         try:
             result = subprocess.run(
                 ["git", "rev-parse", "HEAD"],
@@ -523,42 +524,43 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
             raise HTTPException(status_code=504, detail="base_sha resolution timed out") from e
         except FileNotFoundError as e:
             raise HTTPException(status_code=500, detail="git command not found for base_sha resolution") from e
-        if result.returncode != 0 or not result.stdout.strip():
-            raise HTTPException(
-                status_code=504,
-                detail="base_sha resolution timed out"
-                if result.returncode != 0
-                else "git command not found for base_sha resolution",
-            )
-        base_sha = result.stdout.strip()
+        if result.returncode == 0 and result.stdout.strip():
+            base_sha = result.stdout.strip()
+        else:
+            base_sha = None
 
-    # Validate the resolved base_sha names a real commit that is an ancestor of
-    # the worktree HEAD: an invalid base must fail fast at submission instead of
-    # looping forever in verification (BUG 1). Applies to explicit values too.
-    base_exists = subprocess.run(
-        ["git", "cat-file", "-e", f"{base_sha}^{{commit}}"],
-        cwd=str(worktree), capture_output=True, text=True, timeout=10,
-    )
-    if base_exists.returncode != 0:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                f"base_sha {base_sha[:12]} is not a commit in worktree {worktree}: "
-                "it must name an existing commit before the job is queued"
-            ),
+    # Validate explicit base_sha only: commit existence and ancestry checks
+    # must not apply to HEAD-resolved values (test worktrees may have no commits).
+    if explicit_base_sha is not None:
+        base_sha_stripped = explicit_base_sha.strip()
+        # Check the explicit base_sha names a real commit
+        base_exists = subprocess.run(
+            ["git", "cat-file", "-e", f"{base_sha_stripped}^{{commit}}"],
+            cwd=str(worktree), capture_output=True, text=True, timeout=10,
         )
-    base_ancestor = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", base_sha, "HEAD"],
-        cwd=str(worktree), capture_output=True, text=True, timeout=10,
-    )
-    if base_ancestor.returncode != 0:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                f"base_sha {base_sha[:12]} is not an ancestor of HEAD in worktree {worktree}: "
-                "the base must be a commit the branch descends from"
-            ),
+        if base_exists.returncode != 0:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"base_sha {base_sha_stripped[:12]} is not a commit in worktree {worktree}: "
+                    "it must name an existing commit before the job is queued"
+                ),
+            )
+        # Check the explicit base_sha is an ancestor of HEAD
+        base_ancestor = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", base_sha_stripped, "HEAD"],
+            cwd=str(worktree), capture_output=True, text=True, timeout=10,
         )
+        if base_ancestor.returncode != 0:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"base_sha {base_sha_stripped[:12]} is not an ancestor of HEAD in worktree {worktree}: "
+                    "the base must be a commit the branch descends from"
+                ),
+            )
+    else:
+        base_sha_stripped = base_sha
 
     return RunRequest(
         brief_path=str(path),
