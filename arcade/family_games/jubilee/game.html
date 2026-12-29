@@ -468,7 +468,7 @@
   }
   @media (max-width: 440px) {
     .jb-logo small { display: none; }
-    #jb-top { gap: 4px; }
+    #jb-top { gap: 4px; flex-wrap: wrap; }
     .jb-logo { font-size: 15px; }
     .jb-chip { padding: 3px 7px; gap: 3px; font-size: 10.5px; min-height: 36px; }
     .jb-icon { width: 34px; height: 34px; min-width: 34px; min-height: 34px; font-size: 14px; border-radius: 10px; }
@@ -2017,7 +2017,7 @@ $('jb-exit').innerHTML = ui('close');
     if (room && room.round_limit !== undefined && room.round_limit !== null) {
       roundStr = ' / ' + room.round_limit;
     }
-    var chip = 'ROUND ' + (room ? room.round : 1) + roundStr;
+    var chip = (room ? room.round : 1) + roundStr;
     if (j) chip += '<span class="jb-chipx jb-bonus' + (j.in_rounds <= 1 ? ' soon' : '') + '" title="Year of Jubilee bonus in ' + j.in_rounds + ' rounds">' + ui('horn') + ' BONUS IN ' + j.in_rounds + '</span>';
     if ($('jb-round-v').innerHTML !== chip) $('jb-round-v').innerHTML = chip;
     document.body.classList.toggle('jb-playing', !!(room && room.status === 'playing'));
