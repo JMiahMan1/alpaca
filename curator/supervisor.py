@@ -194,6 +194,25 @@ def max_verification_failures() -> int:
     return max(1, value)
 
 
+#: Consecutive carries of the same session across restart/loop/fixup cycles
+#: before it is treated as poisoned and a fresh session is started. A stuck
+#: loop or a repeated verification failure is not retold to the same session
+#: for ever; a fresh session starts with a concise handoff instead.
+#: Controlled by CURATOR_CONTINUE_CYCLE_LIMIT (default 3).
+_DEFAULT_CONTINUE_CYCLE_LIMIT = 3
+
+
+def continue_cycle_limit() -> int:
+    """Max consecutive carries of one session before a fresh session starts."""
+    raw = os.environ.get("CURATOR_CONTINUE_CYCLE_LIMIT", "").strip()
+    if not raw:
+        return _DEFAULT_CONTINUE_CYCLE_LIMIT
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return _DEFAULT_CONTINUE_CYCLE_LIMIT
+
+
 #: Wait before a job whose routes were tried or cooling runs again, doubled per
 #: requeue. The watchdog still ends a job that requeues without end.
 REQUEUE_BACKOFF_S = 60.0
@@ -3988,8 +4007,14 @@ class Supervisor:
                 entry.nudges += 1
                 self.emit(job["id"], "NUDGED",
                           {"native_id": entry.native_id, "nudge": entry.nudges, "why": state.nudge_note})
-                continue_session = state.session_id
-                nudge = state.nudge_note
+                continue_session = self._continue_session_bounded(job["id"], state.session_id, state.nudge_note)
+                if not continue_session:
+                    nudge = ""
+                    loop_steer = ""
+                    go_on = ""
+                    continue_why = "the session kept stopping on the same note, so a fresh session starts"
+                else:
+                    nudge = state.nudge_note
                 watchdog.reset()
                 continue
             if restart and state.loop_note:
@@ -4002,8 +4027,14 @@ class Supervisor:
                     entry.loop_steers += 1
                     self.emit(job["id"], "LOOP_STEERED",
                               {"native_id": entry.native_id, "steer": entry.loop_steers, "call": state.loop_note})
-                    continue_session = state.session_id
-                    loop_steer = state.loop_note
+                    continue_session = self._continue_session_bounded(job["id"], state.session_id, state.loop_note)
+                    if not continue_session:
+                        loop_steer = ""
+                        nudge = ""
+                        go_on = ""
+                        continue_why = "the session kept looping on the same step, so a fresh session starts"
+                    else:
+                        loop_steer = state.loop_note
                     watchdog.reset()
                     continue
                 return AttemptOutcome(
@@ -4016,8 +4047,11 @@ class Supervisor:
                     ),
                 )
             if restart:
-                continue_session = state.session_id
-                continue_why = "nothing happened for several minutes, so the supervisor restarted you"
+                continue_session = self._continue_session_bounded(job["id"], state.session_id, "nothing happened for several minutes, so the supervisor restarted you")
+                if not continue_session:
+                    continue_why = "the session kept stalling on the same work, so a fresh session starts"
+                else:
+                    continue_why = "nothing happened for several minutes, so the supervisor restarted you"
                 watchdog.reset()
                 continue
             reasons = list(outcome.terminal.evidence.get("reasons") or [])
@@ -4055,8 +4089,12 @@ class Supervisor:
                     "VERIFY_FIXUP",
                     {"native_id": entry.native_id, "fixup": fixup_num, "reasons": reasons},
                 )
-                continue_session = state.session_id
-                if has_commits:
+                continue_session = self._continue_session_bounded(job["id"], state.session_id, "verification failed on the same commit")
+                if not continue_session:
+                    fixup_reasons = None
+                    go_on = ""
+                    continue_why = "the session kept failing verification, so a fresh session starts"
+                elif has_commits:
                     fixup_reasons = reasons
                 watchdog.reset()
                 continue
@@ -5363,6 +5401,35 @@ class Supervisor:
                 return copy or session, ""
             return session, ""
         return self._smaller_copy(job, entry, session, size)
+
+    def _continue_session_bounded(self, job_id: str, session_id: str, why: str) -> str:
+        """The session to carry on, or "" to start a fresh session.
+
+        Counts consecutive carries of the same ``(job, session)``. Past the
+        bound the session is poisoned (a stuck loop or a repeated verification
+        failure): stop carrying it and start a fresh session with a concise
+        handoff instead of retelling the same failure for ever.
+        """
+        if not session_id:
+            return ""
+        key = f"{job_id}|{session_id}"
+        count = self._continue_why_cycles.get(key, 0) + 1
+        self._continue_why_cycles[key] = count
+        if count <= continue_cycle_limit():
+            return session_id
+        # Poisoned: abandon this session, start fresh with a concise handoff.
+        del self._continue_why_cycles[key]
+        self.emit(
+            job_id,
+            "CONTINUE_CYCLE_RESET",
+            {
+                "session_id": session_id,
+                "cycles": count,
+                "limit": continue_cycle_limit(),
+                "why": why or "repeated failure on the same session",
+            },
+        )
+        return ""
 
     def _session_size(self, job: dict[str, Any], session: str) -> int | None:
         reader = getattr(self.harness, "session_tokens", None)
