@@ -61,6 +61,16 @@ def installed(folder: Path) -> list[dict[str, Any]]:
     return found
 
 
+def video_installed(folder: Path) -> list[dict[str, Any]]:
+    """The subset of installed LoRAs allowed on /v1/videos/generations.
+
+    The explicit server-side video LoRA allowlist: only add-ons whose notes
+    declare ``video: true`` may be used for video generation. This is the
+    contract that ``choose()`` enforces when ``is_video=True``.
+    """
+    return [lora for lora in installed(folder) if lora.get("video", False)]
+
+
 def fits(lora: dict[str, Any], model: str) -> bool:
     """Whether it was made for this model. One that does not say is let through."""
     return not lora["models"] or any(part.lower() in (model or "").lower() for part in lora["models"])

@@ -1956,6 +1956,23 @@ def test_installed_preserves_video_and_beloved_metadata(tmp_path):
     assert got["p"]["beloved_only"] is False
 
 
+def test_video_installed_returns_only_video_allowed_loras(tmp_path):
+    """Point 2: video_installed() is the explicit server-side video LoRA allowlist."""
+    import json as _json
+    place = tmp_path / "companions" / "lora"
+    place.mkdir(parents=True)
+    (place / "v1.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "v1.json").write_text(_json.dumps({"label": "V1", "video": True}), encoding="utf-8")
+    (place / "v2.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "v2.json").write_text(_json.dumps({"label": "V2", "video": True}), encoding="utf-8")
+    (place / "p.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "p.json").write_text(_json.dumps({"label": "P", "video": False}), encoding="utf-8")
+    (place / "n.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "n.json").write_text(_json.dumps({"label": "N"}), encoding="utf-8")
+    names = {lora["name"] for lora in image_loras.video_installed(place)}
+    assert names == {"v1", "v2"}
+
+
 def test_choose_rejects_non_video_lora_on_video_route_but_not_on_image_route(tmp_path):
     """Point 2: choose() rejects non-video LoRAs on video route."""
     import json as _json
