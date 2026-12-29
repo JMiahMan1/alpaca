@@ -1733,6 +1733,10 @@ class Supervisor:
         self.probe_runner = probe_runner
         self._git_factory = git_factory
         self.lines: list[str] = []
+        # Per-job count of consecutive looped carries on the same job/session.
+        # Bounded reset for Bug 3: after repeated loop/verification-failure cycles,
+        # a fresh session is started instead of carrying the poisoned session.
+        self._continue_why_cycles: dict[str, int] = {}
 
     @property
     def harness(self) -> HarnessClient:
@@ -5170,7 +5174,7 @@ class Supervisor:
                     # its turn on the check semaphore.
                     self._checks_running_begin(job["id"])
                     try:
-                        check_results = run_checks_concurrently(matched, worktree)
+                        check_results = run_checks_concurrently(matched, worktree, base_sha=base_sha)
                     finally:
                         self._checks_running_end(job["id"])
                     check_results_json = []
