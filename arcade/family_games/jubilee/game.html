@@ -3291,7 +3291,7 @@ $('jb-exit').innerHTML = ui('close');
     $('jb-end-standings').innerHTML = html;
     var why = { kingdom: '👑 ' + (winner.name || '') + ' rules three kingdoms!', 'last-standing': 'The last one standing.',
       'quick-game': 'Two bankruptcies end the Quick Game.', 'family-fun-full-rounds': 'Twelve full rounds - the richest household wins.',
-      'round-limit': room.round_limit !== undefined && room.round_limit !== null ? ' ' + room.round_limit + ' full rounds - the richest household wins.' : ' full rounds - the richest household wins.' }[room.result] || '';
+      'round-limit': room.round_limit !== undefined && room.round_limit !== null ? room.round_limit + ' full rounds - the richest household wins.' : 'The round limit - the richest household wins.' }[room.result] || '';
     $('jb-end-sub').textContent = why;
     $('jb-end-awards').innerHTML = (room.awards || []).map(function (a, i) {
       return '<div class="jb-award" style="animation-delay:' + (0.5 + i * 0.18).toFixed(2) + 's"><span class="ic">' + esc(a.icon) + '</span><b>' + esc(a.title) + '</b>' +

@@ -273,11 +273,6 @@ def test_template_round_limit_picker():
     assert re.search(r'data-rule="round_limit_50"', game_html)
     assert re.search(r'data-rule="round_limit_unlimited"', game_html)
 
-    with open(JUBILEE_TV_HTML) as f:
-        tv_html = f.read()
-    # jubilee_tv.html must have the round-limit display pill
-    assert 'id="tv-round-limit"' in tv_html
-
 
 def test_template_round_limit_header_display():
     """Both game.html and jubilee_tv.html display ROUND X / Y when round_limit set."""

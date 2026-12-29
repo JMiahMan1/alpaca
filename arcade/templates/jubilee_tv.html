@@ -411,7 +411,6 @@
       <div class="brand">🎺 JUBILEE!<small>BIBLE LANDS</small></div>
       <div>
         <span class="pill">ROUND <b id="tv-round">1</b></span>
-        <span class="pill" id="tv-round-limit"></span>
         <span class="pill" id="tv-ruleset">CLASSIC</span>
       </div>
     </div>
@@ -834,14 +833,12 @@
       TV.clock.note(d.room.server_time, sent); TV.playing();
       var room = d.room;
       $("tv-code").textContent = room.code || PINNED;
-      // Display ROUND X / Y in the top pill; show round_limit when set
+      // Display ROUND X / Y in the top pill (markup already prints "ROUND ")
       var rlStr = "";
       if (room.round_limit !== undefined && room.round_limit !== null) {
         rlStr = " / " + room.round_limit;
       }
-      $("tv-round").textContent = "ROUND " + (room.round || 1) + rlStr;
-      // Hide the limit pill when round_limit is unlimited / not set
-      $("tv-round-limit").hidden = rlStr === "";
+      $("tv-round").textContent = (room.round || 1) + rlStr;
       $("tv-ruleset").textContent = (room.ruleset || "classic").toUpperCase();
       document.body.className = room.status === "playing" ? "playing" : room.status === "lobby" ? "lobbying" : "";
       var was = lastStatus; lastStatus = room.status;
@@ -1903,7 +1900,7 @@
       var p = sorted[j];
       rows += '<div class="stRow' + (p.seat === winner.seat ? " winner" : "") + '"><div class="rk">' + (j + 1) + '</div><div class="nm">' + tokenBadge(p.token, seatColor(p.seat), "tkI") + '<span>' + esc(p.name) + '</span></div><div class="nw">$' + fmt(p.net_worth) + '</div></div>';
     }
-    var roundLimitStr = room.round_limit !== undefined && room.round_limit !== null ? "The round limit: " + room.round_limit + " full rounds - the richest household wins" : "The round limit: full rounds - the richest household wins";
+    var roundLimitStr = room.round_limit !== undefined && room.round_limit !== null ? room.round_limit + " full rounds - the richest household wins" : "full rounds - the richest household wins";
     var why = { kingdom: "👑 Three kingdoms!", "last-standing": "The last one standing", "quick-game": "Two bankruptcies end the Quick Game",
       "family-fun-full-rounds": "Twelve full rounds: the richest household wins", "round-limit": roundLimitStr }[room.result] || "";
     var aw = "", list = room.awards || [];
