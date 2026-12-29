@@ -251,3 +251,59 @@ def test__build_rules_round_limit_with_familyfun():
     rules = _build_rules(ruleset="familyfun", round_limit=None)
     # None with familyfun ruleset -> preset 12
     assert rules["round_limit"] == 12
+
+
+# ============================================================
+# Template tests: round-limit picker, header display, bonus label
+# ============================================================
+
+
+GAME_HTML = 'arcade/family_games/jubilee/game.html'
+JUBILEE_TV_HTML = 'arcade/templates/jubilee_tv.html'
+
+
+def test_template_round_limit_picker():
+    """Both game.html and jubilee_tv.html contain the round-limit picker."""
+    import re
+    with open(GAME_HTML) as f:
+        game_html = f.read()
+    # game.html must have the segmented selector with 4 toggle buttons
+    assert re.search(r'data-rule="round_limit_12"', game_html)
+    assert re.search(r'data-rule="round_limit_25"', game_html)
+    assert re.search(r'data-rule="round_limit_50"', game_html)
+    assert re.search(r'data-rule="round_limit_unlimited"', game_html)
+
+    with open(JUBILEE_TV_HTML) as f:
+        tv_html = f.read()
+    # jubilee_tv.html must have the round-limit display pill
+    assert 'id="tv-round-limit"' in tv_html
+
+
+def test_template_round_limit_header_display():
+    """Both game.html and jubilee_tv.html display ROUND X / Y when round_limit set."""
+    with open(GAME_HTML) as f:
+        game_html = f.read()
+    # Phone header shows ROUND X / Y when round_limit is set
+    assert 'ROUND' in game_html
+
+    with open(JUBILEE_TV_HTML) as f:
+        tv_html = f.read()
+    # TV header shows ROUND X / Y in #tv-round pill
+    assert 'ROUND' in tv_html
+    assert 'id="tv-round"' in tv_html
+
+
+def test_template_bonus_label():
+    """Both game.html and jubilee_tv.html contain clear Jubilee bonus label."""
+    import re
+    with open(GAME_HTML) as f:
+        game_html = f.read()
+    # Phone chip has JavaScript: title="Year of Jubilee bonus in N rounds" with BONUS IN N text
+    assert re.search(r'Year of Jubilee bonus in', game_html)
+    # The old label "Rounds until the Year of Jubilee" should not be present
+    assert not re.search(r'Rounds until the Year of Jubilee', game_html)
+
+    with open(JUBILEE_TV_HTML) as f:
+        tv_html = f.read()
+    # TV should have JUBILEE BONUS IN N label in the center pills
+    assert 'JUBILEE BONUS IN' in tv_html
