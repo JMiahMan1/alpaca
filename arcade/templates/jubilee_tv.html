@@ -834,13 +834,14 @@
       TV.clock.note(d.room.server_time, sent); TV.playing();
       var room = d.room;
       $("tv-code").textContent = room.code || PINNED;
-      $("tv-round").textContent = room.round || 1;
-      // Display round_limit in the TV header
+      // Display ROUND X / Y in the top pill; show round_limit when set
       var rlStr = "";
       if (room.round_limit !== undefined && room.round_limit !== null) {
         rlStr = " / " + room.round_limit;
       }
-      $("tv-round-limit").textContent = rlStr;
+      $("tv-round").textContent = "ROUND " + (room.round || 1) + rlStr;
+      // Hide the limit pill when round_limit is unlimited / not set
+      $("tv-round-limit").hidden = rlStr === "";
       $("tv-ruleset").textContent = (room.ruleset || "classic").toUpperCase();
       document.body.className = room.status === "playing" ? "playing" : room.status === "lobby" ? "lobbying" : "";
       var was = lastStatus; lastStatus = room.status;
