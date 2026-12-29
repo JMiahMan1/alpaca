@@ -2032,4 +2032,3 @@ def test_generate_video_face_profiles_composition_failure_falls_back(
     assert first["end_image"] == _1px
     assert second["init_image"] == _1px
     assert second["end_image"] == _1px
-
