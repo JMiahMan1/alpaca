@@ -13,6 +13,7 @@ import re
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.request
@@ -8972,16 +8973,25 @@ def _frames_from_blob(raw: bytes, out_dir: Path, index: int) -> list[Path]:
     return written
 
 
-def _stitch_takes(takes: list, model: str, output_format: str, fps: int) -> dict[str, Any]:
+def _stitch_takes(
+    takes: list,
+    model: str,
+    output_format: str,
+    fps: int,
+    *,
+    ephemeral: bool = False,
+    keep_audio: bool = True,
+) -> dict[str, Any]:
     """Join several FLF2V takes into one clip, dropping duplicate boundary frames.
 
     Frames stitch with Pillow (always present here); whole container clips need
     ffmpeg, which the proxy image does not ship, so a build without it falls back
-    to the frame path instead of returning a broken join.
+    to the frame path instead of returning a broken join. When ``ephemeral`` is
+    True, nothing is persisted into ``video_clips_dir()`` and all temporary work
+    files live in a short-lived TemporaryDirectory removed on exit.
     """
-    workdir = video_clips_dir() / f".stitch-{uuid.uuid4().hex[:8]}"
-    workdir.mkdir(parents=True, exist_ok=True)
-    try:
+    with tempfile.TemporaryDirectory(prefix="alpaca-stitch-") as tmp_dir:
+        workdir = Path(tmp_dir)
         clip_blobs: list[bytes] = []
         frame_lists: list[list[Path]] = []
         for index, (items, _answer) in enumerate(takes):
@@ -8998,7 +9008,8 @@ def _stitch_takes(takes: list, model: str, output_format: str, fps: int) -> dict
                 frame_lists.append(frames)
 
         stitched_frames = stitch_frame_lists(frame_lists) if frame_lists else []
-        saved = None
+        out_bytes: bytes | None = None
+        out_format = output_format
         if output_format == "video" and len(clip_blobs) == len(takes):
             if not shutil.which("ffmpeg"):
                 raise HTTPException(
@@ -9013,23 +9024,49 @@ def _stitch_takes(takes: list, model: str, output_format: str, fps: int) -> dict
                 clip_paths.append(path)
             joined = stitch_video_files(clip_paths, workdir / "stitched.mp4")
             if joined is not None:
-                saved = _save_clip_bytes(joined.read_bytes(), model, "video")
-            if saved is None:
+                out_bytes = joined.read_bytes()
+                out_format = "video"
+            if out_bytes is None:
                 raise HTTPException(
                     status_code=502,
                     detail="Video stitching failed: ffmpeg could not join the generated clips.",
                 )
 
-        if saved is None and stitched_frames:
+        if out_bytes is None and stitched_frames:
             encoded = encode_gif(stitched_frames, workdir / "stitched.gif", fps)
             if encoded is not None:
-                saved = _save_clip_bytes(encoded.read_bytes(), model, "gif")
+                out_bytes = encoded.read_bytes()
+                out_format = "gif"
 
-        if saved is None:
+        if out_bytes is None:
             # Nothing could be joined: hand back the first take rather than an error.
             items, answer = takes[0]
-            items = _persist_take_items(items, model, output_format)
+            items = _persist_take_items(items, model, output_format, keep_audio=keep_audio, ephemeral=ephemeral)
             return {**answer, "data": items, "stitched": False}
+
+        if ephemeral:
+            _suffix, mime = _guess_container(out_bytes)
+            if out_format == "gif":
+                mime = "image/gif"
+            elif out_format == "video" and mime == "application/octet-stream":
+                mime = "video/mp4"
+            return {
+                "id": f"stitch-{uuid.uuid4().hex[:8]}",
+                "object": "video",
+                "model": model,
+                "stitched": True,
+                "segments": len(takes),
+                "data": [
+                    {
+                        "mime": mime,
+                        "b64_json": base64.b64encode(out_bytes).decode("ascii"),
+                    }
+                ],
+            }
+
+        saved = _save_clip_bytes(out_bytes, model, out_format)
+        if saved is None:
+            raise HTTPException(status_code=502, detail="Could not save stitched video clip.")
 
         return {
             "id": f"stitch-{uuid.uuid4().hex[:8]}",
@@ -9042,14 +9079,10 @@ def _stitch_takes(takes: list, model: str, output_format: str, fps: int) -> dict
                     "url": saved["url"],
                     "filename": saved["filename"],
                     "mime": saved["mime"],
-                    "b64_json": base64.b64encode(
-                        (video_clips_dir() / saved["filename"]).read_bytes()
-                    ).decode("ascii"),
+                    "b64_json": base64.b64encode(out_bytes).decode("ascii"),
                 }
             ],
         }
-    finally:
-        shutil.rmtree(workdir, ignore_errors=True)
 
 
 async def _poll_sd_video_job(sd_url: str, job_id: str, headers: dict) -> dict:
@@ -9136,36 +9169,34 @@ def _transcode_video_to_mp4(raw: bytes, src_suffix: str, keep_audio: bool = True
     """Convert non-universal containers (sd-server AVI or VP8 WebM) into H.264 MP4."""
     if not raw or not shutil.which("ffmpeg"):
         return None
-    workdir = video_clips_dir() / f".transcode-{uuid.uuid4().hex[:8]}"
-    workdir.mkdir(parents=True, exist_ok=True)
     try:
-        src = workdir / f"in{src_suffix}"
-        dst = workdir / "out.mp4"
-        src.write_bytes(raw)
-        audio_flags = ["-c:a", "aac", "-b:a", "128k"] if keep_audio else ["-an"]
-        done = subprocess.run(
-            [
-                "ffmpeg", "-nostdin", "-v", "error", "-y",
-                "-i", str(src),
-                "-c:v", "libx264", "-preset", "fast", "-crf", "18",
-                "-pix_fmt", "yuv420p",
-                *audio_flags,
-                "-movflags", "+faststart",
-                str(dst),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        if done.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
-            return dst.read_bytes()
-        logger.warning("ffmpeg %s->MP4 transcode returned %s: %s", src_suffix, done.returncode, (done.stderr or "")[:400])
-        return None
+        with tempfile.TemporaryDirectory(prefix="alpaca-transcode-") as tmp_dir:
+            workdir = Path(tmp_dir)
+            src = workdir / f"in{src_suffix}"
+            dst = workdir / "out.mp4"
+            src.write_bytes(raw)
+            audio_flags = ["-c:a", "aac", "-b:a", "128k"] if keep_audio else ["-an"]
+            done = subprocess.run(
+                [
+                    "ffmpeg", "-nostdin", "-v", "error", "-y",
+                    "-i", str(src),
+                    "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                    "-pix_fmt", "yuv420p",
+                    *audio_flags,
+                    "-movflags", "+faststart",
+                    str(dst),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if done.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
+                return dst.read_bytes()
+            logger.warning("ffmpeg %s->MP4 transcode returned %s: %s", src_suffix, done.returncode, (done.stderr or "")[:400])
+            return None
     except Exception as e:
         logger.warning("ffmpeg %s->MP4 transcode failed: %r", src_suffix, e)
         return None
-    finally:
-        shutil.rmtree(workdir, ignore_errors=True)
 
 
 def _video_profile_info(requested_model: str) -> tuple[dict[str, Any], bool]:
@@ -9237,32 +9268,40 @@ def _persist_take_items(
     output_format: str,
     *,
     keep_audio: bool = True,
+    ephemeral: bool = False,
 ) -> list[dict]:
-    """Save a finished take's first decodable media blob and attach clip metadata.
+    """Prepare a finished take's first decodable media blob and optionally save it.
 
-    Every finished generation (single take, stitched result, or stitch fallback)
-    is persisted so the saved-clips gallery can list and serve it. Non-universal
-    video containers (sd-server AVI or VP8 WebM) are transcoded to H.264 MP4
-    when ffmpeg is available so iOS, Android, Safari, and desktop browsers play
-    them reliably.
+    Non-universal video containers (sd-server AVI or VP8 WebM) are transcoded
+    to H.264 MP4 when ffmpeg is available so iOS, Android, Safari, and desktop
+    browsers play them reliably. When ``ephemeral`` is True (for example,
+    Private Gallery clips that are encrypted client-side before storage),
+    nothing is written to ``video_clips_dir()``.
     """
     enriched: list[dict] = []
+    processed = False
     saved = None
     for item in items:
         if not isinstance(item, dict):
             continue
         current = dict(item)
         blob = _b64_to_bytes(current.get("b64_json") or "")
-        if blob and saved is None:
-            suffix, _mime = _guess_container(blob)
+        if blob and not processed:
+            processed = True
+            suffix, mime = _guess_container(blob)
             if output_format == "video" and suffix in (".avi", ".webm"):
                 mp4_bytes = _transcode_video_to_mp4(blob, suffix, keep_audio=keep_audio)
                 if mp4_bytes:
                     blob = mp4_bytes
                     current["b64_json"] = base64.b64encode(mp4_bytes).decode("ascii")
-                    current["mime"] = "video/mp4"
-            saved = _save_clip_bytes(blob, model, output_format)
-        if saved:
+                    mime = "video/mp4"
+            if ephemeral:
+                current["mime"] = "image/gif" if output_format == "gif" else (mime if mime != "application/octet-stream" else "video/mp4")
+                current.pop("url", None)
+                current.pop("filename", None)
+            else:
+                saved = _save_clip_bytes(blob, model, output_format)
+        if saved and not ephemeral:
             current.setdefault("url", saved["url"])
             current.setdefault("filename", saved["filename"])
             current.setdefault("mime", saved["mime"])
@@ -9323,28 +9362,35 @@ async def generate_videos(request: Request) -> JSONResponse:
         # render literal parameter JSON text across the generated video.
         prompt_text = _SD_EXTRA_ARGS_RE.sub("", str(payload.get("prompt", "") or "")).strip()
         with_audio = bool(payload.get("with_audio", False))
+        ephemeral = bool(payload.get("ephemeral", False))
         audio_prompt = str(payload.get("audio_prompt") or "").strip()
         if with_audio and audio_prompt:
             prompt_text = f"{prompt_text}. Audio: {audio_prompt}" if prompt_text else audio_prompt
 
         request_id = str(uuid.uuid4())[:8]
+        recorded_payload = (
+            {"ephemeral": True, "mode": payload.get("mode"), "output_format": payload.get("output_format", "video")}
+            if ephemeral
+            else payload
+        )
         register_active_request(
             request_id,
             requested_model or "stable-diffusion",
             "video_generation",
-            payload,
+            recorded_payload,
             request_source=getattr(request.state, "request_source", "unknown"),
             client_ip=get_client_ip(request),
         )
 
         logger.info(
-            "Forwarding video generation request: model=%s mode=%s output_format=%s keyframes=%d ref_images=%d with_audio=%s",
+            "Forwarding video generation request: model=%s mode=%s output_format=%s keyframes=%d ref_images=%d with_audio=%s ephemeral=%s",
             requested_model,
             payload.get("mode"),
             payload.get("output_format", "video"),
             len(payload.get("keyframes") or []),
             len(payload.get("ref_images") or []),
             with_audio,
+            ephemeral,
         )
         sd_url = os.getenv("SD_SERVER_URL", "http://localhost:8081")
         headers = {
@@ -9374,6 +9420,12 @@ async def generate_videos(request: Request) -> JSONResponse:
                 keyframes = list(ref_images)
             ref_images = []
 
+        # Plan stitch segments before deriving per-segment frames so total
+        # duration_seconds is divided across segments instead of multiplying it.
+        segments = plan_motion_stitch(keyframes) if len(keyframes) >= 2 else []
+        if not segments:
+            segments = [dict(init_image=init_image, end_image=end_image)]
+
         default_fps = int(video_defaults.get("fps") or (24 if is_ltx else 8))
         fps = int(payload.get("fps") or default_fps)
 
@@ -9381,7 +9433,8 @@ async def generate_videos(request: Request) -> JSONResponse:
         if raw_frames is not None:
             video_frames = _snap_video_frames(int(raw_frames), is_ltx)
         elif payload.get("duration_seconds") is not None:
-            derived = round(float(payload["duration_seconds"]) * fps) + 1
+            per_segment_s = max(1.0, float(payload["duration_seconds"]) / max(1, len(segments)))
+            derived = round(per_segment_s * fps) + 1
             video_frames = _snap_video_frames(derived, is_ltx, cap_derived=True)
         else:
             default_frames = int(video_defaults.get("video_frames") or (49 if is_ltx else 33))
@@ -9451,17 +9504,24 @@ async def generate_videos(request: Request) -> JSONResponse:
         if not client_sd_httpx:
             raise HTTPException(status_code=503, detail="SD HTTP client is not initialized.")
 
-        # Segments: one start->end pair per adjacent keyframe, or the single
-        # init/end pair, or one plain text-to-video take. Generating each pair
-        # separately is what turns ordered keyframes into continuous motion.
-        segments = plan_motion_stitch(keyframes) if len(keyframes) >= 2 else []
-        if not segments:
-            segments = [dict(init_image=init_image, end_image=end_image)]
+        # Use one coherent seed across multi-keyframe segments so style and
+        # lighting stay consistent when bridging gaps between photos.
+        if len(segments) > 1 and "seed" not in native_payload:
+            native_payload["seed"] = int(uuid.uuid4().int & 0x7FFFFFFF)
+
+        _KEYFRAME_BRIDGE_CUE = (
+            "Smooth, realistic continuous motion bridging naturally from the opening frame "
+            "to the closing frame, preserving subject identity, anatomy, lighting, and "
+            "background without warping or sudden jumps."
+        )
 
         async def _one_take(segment: dict) -> tuple[list[dict], dict]:
             """Submit one vid_gen job and follow it to a finished result."""
             take = dict(native_payload)
-            take["prompt"] = prompt_text
+            seg_prompt = prompt_text
+            if is_ltx and segment.get("init_image") and segment.get("end_image"):
+                seg_prompt = f"{seg_prompt}. {_KEYFRAME_BRIDGE_CUE}" if seg_prompt else _KEYFRAME_BRIDGE_CUE
+            take["prompt"] = seg_prompt
             for field in ("init_image", "end_image"):
                 value = segment.get(field)
                 if value:
@@ -9510,12 +9570,19 @@ async def generate_videos(request: Request) -> JSONResponse:
         # GIF, join the frame lists and encode once.
         if len(takes) == 1:
             items, answer = takes[0]
-            items = _persist_take_items(items, requested_model, output_format, keep_audio=with_audio)
+            items = _persist_take_items(items, requested_model, output_format, keep_audio=with_audio, ephemeral=ephemeral)
             result_data = {**answer, "data": items}
             if items and items[0].get("mime"):
                 result_data["mime"] = items[0]["mime"]
         else:
-            result_data = _stitch_takes(takes, requested_model, output_format, int(native_payload.get("fps") or default_fps))
+            result_data = _stitch_takes(
+                takes,
+                requested_model,
+                output_format,
+                int(native_payload.get("fps") or default_fps),
+                ephemeral=ephemeral,
+                keep_audio=with_audio,
+            )
             if result_data.get("data") and result_data["data"][0].get("mime"):
                 result_data["mime"] = result_data["data"][0]["mime"]
         return JSONResponse(content=result_data)
@@ -9527,9 +9594,10 @@ async def generate_videos(request: Request) -> JSONResponse:
             active_sd_requests = max(0, active_sd_requests - 1)
             active_sd_requests_lock.notify_all()
 
-        # Record the generated video/GIF into the request history for the UI.
+        # Record the generated video/GIF into the request history for the UI
+        # (never retain private ephemeral media in memory or history).
         media_items = []
-        if result_data:
+        if result_data and not ephemeral:
             for item in result_data.get("data", []) or []:
                 b64 = item.get("b64_json")
                 url = item.get("url")
@@ -9545,7 +9613,7 @@ async def generate_videos(request: Request) -> JSONResponse:
             if result_data is not None:
                 complete_active_request(
                     request_id,
-                    final_response=f"Generated {len(media_items)} media item(s).",
+                    final_response="Generated ephemeral media." if ephemeral else f"Generated {len(media_items)} media item(s).",
                     prompt_tokens=0,
                     completion_tokens=0,
                 )

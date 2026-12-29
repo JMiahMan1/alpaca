@@ -15,6 +15,7 @@ not installed (pytest.importorskip).
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import os
@@ -1586,3 +1587,94 @@ async function videoLoadClips() {}
     lines = [line for line in proc.stdout.splitlines() if line.strip()]
     result = json.loads(lines[-1])
     assert result["calls"] == [["no such clip", "error"]]
+
+
+def test_ephemeral_video_skips_disk_and_redacts_history(proxy_client, proxy, monkeypatch, tmp_path):
+    """Private Gallery clips marked ephemeral=True must never write to video_clips_dir or request history."""
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+    monkeypatch.setattr(proxy, "video_clips_dir", lambda: clips_dir)
+    monkeypatch.setattr(proxy, "ensure_sd_model_loaded", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy, "let_people_go_first", AsyncMock(return_value=None))
+    reg_mock = MagicMock()
+    monkeypatch.setattr(proxy, "register_active_request", reg_mock)
+    monkeypatch.setattr(proxy, "complete_active_request", MagicMock())
+    monkeypatch.setattr(proxy, "_video_profile_info", lambda _m: ({"fps": 24, "width": 768, "height": 512}, True))
+
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+    _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"data": [{"b64_json": base64.b64encode(fake_mp4).decode("ascii")}]},
+    )
+
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "reference",
+            "prompt": "Secret private prompt",
+            "ref_images": ["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="],
+            "duration_seconds": 3,
+            "ephemeral": True,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["data"][0]["b64_json"]
+    assert "url" not in body["data"][0]
+    assert "filename" not in body["data"][0]
+    assert list(clips_dir.iterdir()) == []
+    # Request history must NOT contain the private prompt or input photos.
+    recorded_payload = reg_mock.call_args[0][3]
+    assert recorded_payload.get("ephemeral") is True
+    assert "prompt" not in recorded_payload
+    assert "ref_images" not in recorded_payload
+
+
+def test_multi_keyframe_divides_duration_and_adds_continuity_cue(proxy_client, proxy, monkeypatch, tmp_path):
+    """3 keyframes with duration_seconds=5 produces two ~2.5s segments with a coherent seed and continuity cue."""
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+    monkeypatch.setattr(proxy, "video_clips_dir", lambda: clips_dir)
+    monkeypatch.setattr(proxy, "ensure_sd_model_loaded", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy, "let_people_go_first", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy, "register_active_request", MagicMock())
+    monkeypatch.setattr(proxy, "complete_active_request", MagicMock())
+    monkeypatch.setattr(proxy, "_video_profile_info", lambda _m: ({"fps": 24, "width": 768, "height": 512}, True))
+
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+    monkeypatch.setattr(proxy.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(proxy, "stitch_video_files", lambda _paths, out: (out.write_bytes(fake_mp4), out)[1])
+
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"data": [{"b64_json": base64.b64encode(fake_mp4).decode("ascii")}]},
+    )
+
+    px = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "keyframes",
+            "prompt": "Gentle smile",
+            "keyframes": [px, px, px],
+            "duration_seconds": 5,
+            "ephemeral": True,
+        },
+    )
+    assert resp.status_code == 200
+    assert client.post.await_count == 2
+    sent_0 = client.post.call_args_list[0].kwargs["json"]
+    sent_1 = client.post.call_args_list[1].kwargs["json"]
+    # 5s / 2 segments = 2.5s * 24fps + 1 = 61 -> snapped to 8k+1 = 65 frames per segment (NOT 121!)
+    assert sent_0["video_frames"] == 65
+    assert sent_1["video_frames"] == 65
+    assert sent_0["seed"] == sent_1["seed"]
+    assert "bridging naturally" in sent_0["prompt"]
+    assert list(clips_dir.iterdir()) == []
+    body = resp.json()
+    assert "url" not in body["data"][0]
+    assert "filename" not in body["data"][0]
