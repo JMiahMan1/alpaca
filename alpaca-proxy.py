@@ -9346,39 +9346,70 @@ async def _compose_reference_start_frame(
     prompt_text: str,
     width: int,
     height: int,
+    face_profiles: list[list[str]] | None = None,
 ) -> str | None:
     """Combine 2+ separate reference photos (people, places, things) into one starting frame.
 
     Uses the installed Qwen image-edit model via sd-server's ``/v1/images/edits``
     endpoint entirely in memory so Private Gallery couples can combine separate
     photos of themselves and a place/setting into one living video instead of
-    morphing one photo into another. Returns a ``data:image/png;base64,...`` URL
-    or ``None`` when no edit model is available or composition fails.
+    morphing one photo into another. When ``face_profiles`` is given (two spouse
+    groups of 1-4 photos each), the profile face photos are added as ``face``
+    reference images so the composed frame keeps both spouses' likenesses; only
+    the two provided profile groups supply face identity. Returns a
+    ``data:image/png;base64,...`` URL or ``None`` when no edit model is available
+    or composition fails.
     """
-    if not client_sd_httpx or len(ref_images) < 2:
+    if not client_sd_httpx:
         return None
     edit_model = _default_scene_composite_model()
     if not edit_model:
         return None
 
+    # Qwen image-edit reads a small set of references per call. Cap the total so
+    # the couple's two spouse groups plus the scene references stay bounded.
+    _MAX_COMPOSITE_IMAGES = 4
     files: list[tuple[str, tuple[str, bytes, str]]] = []
-    for idx, item in enumerate(ref_images[:4]):
+    roles: list[str] = []
+
+    def _add_image(item: str, role: str) -> None:
+        if len(files) >= _MAX_COMPOSITE_IMAGES:
+            return
         raw = _decode_image_data(item)
         if not raw:
-            continue
+            return
         suffix, mime = _guess_container(raw)
         if mime == "application/octet-stream":
             suffix, mime = ".png", "image/png"
-        files.append(("image[]", (f"ref-{idx}{suffix}", raw, mime)))
+        files.append((f"image__{role}", (f"ref-{len(files)}{suffix}", raw, mime)))
+        roles.append(role)
+
+    for idx, item in enumerate(ref_images[:3]):
+        _add_image(item, "person" if idx == 0 else "scene")
+
+    # Face profiles: only the two spouse groups supply face identity references.
+    if face_profiles:
+        for group in face_profiles[:2]:
+            if isinstance(group, list) and group:
+                _add_image(group[0], "face")
+
     if len(files) < 2:
         return None
 
-    files = normalize_edit_image_parts(files, None)
+    files = normalize_edit_image_parts(files, roles)
+    face_clause = ""
+    if face_profiles:
+        face_clause = (
+            " Two face reference photos name the people whose likenesses must be "
+            "preserved exactly; render each face as in the profile photos and keep "
+            "hair, clothes, and background untouched."
+        )
     scene_desc = prompt_text.strip() or "all subjects together naturally in the scene"
     comp_prompt = (
         "Photorealistic candid still photograph combining the people, places, and elements "
         f"from the provided reference photos into one cohesive natural scene: {scene_desc}. "
         "Preserve each person's exact likeness, natural anatomy, realistic lighting, and sharp focus."
+        + face_clause
     )
     data: dict[str, Any] = {
         "model": edit_model,
@@ -9440,6 +9471,19 @@ async def generate_videos(request: Request) -> JSONResponse:
         payload = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON payload.") from None
+
+    # Decode and validate optional face_profiles up front, before any model or
+    # slot work, so malformed input fails fast (400) without touching the GPU.
+    face_profiles = payload.get("face_profiles")
+    if face_profiles is not None:
+        if not isinstance(face_profiles, list) or len(face_profiles) > 2:
+            raise HTTPException(status_code=400, detail="face_profiles must be a list of up to 2 spouse groups")
+        for group in face_profiles:
+            if not isinstance(group, list) or len(group) == 0 or len(group) > 4:
+                raise HTTPException(status_code=400, detail="each face_profile group must contain 1-4 images")
+            for img in group:
+                if not _normalize_media_data_url(img):
+                    raise HTTPException(status_code=400, detail="invalid image data in face_profiles")
 
     # 1. Resolve model and LoRAs (never run fill_image_defaults on video models,
     #    which would inject image-model step counts into the video prompt).
@@ -9545,7 +9589,10 @@ async def generate_videos(request: Request) -> JSONResponse:
             if len(ref_images) == 1:
                 init_image = ref_images[0]
             elif caller_mode == "reference":
-                composed = await _compose_reference_start_frame(sd_url, ref_images, prompt_text, width, height)
+                composed = await _compose_reference_start_frame(
+                    sd_url, ref_images, prompt_text, width, height,
+                    face_profiles=face_profiles,
+                )
                 if composed:
                     init_image = composed
                 else:
@@ -9553,6 +9600,18 @@ async def generate_videos(request: Request) -> JSONResponse:
             else:
                 keyframes = list(ref_images)
             ref_images = []
+
+        # With face profiles supplied, fold the couple's profile faces into the
+        # LTX starting frame/keyframes before animation so the generated motion
+        # keeps both spouses' likenesses. Composition is best-effort: on failure
+        # or when unavailable the keyframes are used untouched (current behavior).
+        if face_profiles and is_ltx and keyframes and not init_image:
+            composed = await _compose_reference_start_frame(
+                sd_url, [keyframes[0]], prompt_text, width, height,
+                face_profiles=face_profiles,
+            )
+            if composed:
+                keyframes[0] = composed
 
         await _to_the_end(ensure_sd_model_loaded(requested_model))
 
