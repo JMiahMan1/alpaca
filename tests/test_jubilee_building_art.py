@@ -9,8 +9,6 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).resolve().parent.parent
 GAME_PAGE = ROOT / "arcade" / "family_games" / "jubilee" / "game.html"
 TV_PAGE = ROOT / "arcade" / "templates" / "jubilee_tv.html"
