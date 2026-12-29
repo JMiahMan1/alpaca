@@ -2032,3 +2032,60 @@ def test_generate_video_face_profiles_composition_failure_falls_back(
     assert first["end_image"] == _1px
     assert second["init_image"] == _1px
     assert second["end_image"] == _1px
+
+
+def test_generate_video_beloved_lora_requires_header_and_forwards_to_vid_gen(
+    proxy_client, proxy, monkeypatch, stub_sd_load
+):
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-123", "object": "video", "status": "completed", "data": [{"b64_json": "fake"}]},
+    )
+    denied = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "ltx-2", "prompt": "x", "duration_seconds": 4, "with_audio": False, "output_format": "video", "lora": ["sulphur_kissing"]},
+    )
+    assert denied.status_code == 403
+    assert not client.post.called
+
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        headers={"X-Beloved-Request": "1"},
+        json={
+            "model": "ltx-2",
+            "prompt": "x",
+            "duration_seconds": 4,
+            "with_audio": False,
+            "output_format": "video",
+            "lora": ["sulphur_kissing", "better_human_motion_ltx"],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    forwarded = client.post.call_args.kwargs["json"]
+    assert forwarded["lora"] == [
+        {"path": "/router-models/companions/lora/sulphur_kissing.safetensors", "multiplier": 0.7},
+        {"path": "/router-models/companions/lora/better_human_motion_ltx.safetensors", "multiplier": 0.6},
+    ]
+
+
+def test_generate_video_rejects_image_lora_and_none(proxy_client, proxy, monkeypatch, stub_sd_load):
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-123", "object": "video", "status": "completed", "data": [{"b64_json": "fake"}]},
+    )
+    bad = proxy_client.post(
+        "/v1/videos/generations",
+        headers={"X-Beloved-Request": "1"},
+        json={"model": "ltx-2", "prompt": "x", "lora": ["private_detail_v1"]},
+    )
+    assert bad.status_code == 400
+    assert not client.post.called
+
+    plain = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "ltx-2", "prompt": "x", "lora": "none"},
+    )
+    assert plain.status_code == 200, plain.text
+    assert "lora" not in client.post.call_args.kwargs["json"]
