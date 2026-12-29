@@ -524,10 +524,7 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
             raise HTTPException(status_code=504, detail="base_sha resolution timed out") from e
         except FileNotFoundError as e:
             raise HTTPException(status_code=500, detail="git command not found for base_sha resolution") from e
-        if result.returncode == 0 and result.stdout.strip():
-            base_sha = result.stdout.strip()
-        else:
-            base_sha = None
+        base_sha = result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
 
     # Validate explicit base_sha only: commit existence and ancestry checks
     # must not apply to HEAD-resolved values (test worktrees may have no commits).
