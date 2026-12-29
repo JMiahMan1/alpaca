@@ -2601,7 +2601,7 @@
                                     <span>🎵 Audio Studio</span>
                                     <span style="font-size:0.7rem; padding:0.15rem 0.5rem; border-radius:12px; background:rgba(167, 139, 250, 0.2); color:#a78bfa; border:1px solid rgba(167, 139, 250, 0.3);">Voice &amp; Music</span>
                                 </h3>
-                                <p style="font-size: 0.78rem; color: #94a3b8; margin:0;">Kokoro-82M narration and MusicGen clips, generated on-device. Models load on demand and unload automatically to keep VRAM free.</p>
+                                <p style="font-size: 0.78rem; color: #94a3b8; margin:0;">Breeze TTS 2 lifelike speech and ACE-Step full songs, with Kokoro and MusicGen as the fast fallbacks - all generated on-device. Models load on demand and unload automatically to keep VRAM free.</p>
                             </div>
                             <div id="audio-status-chip" style="font-size:0.72rem; padding:0.35rem 0.7rem; border-radius:10px; background:#090d16; border:1px solid rgba(255,255,255,0.08); color:#94a3b8;">
                                 checking audio-server…
@@ -2612,19 +2612,40 @@
                     <div class="audio-studio-grid">
                         <!-- TTS pane -->
                         <div class="card" style="border-left:4px solid #34d399;">
-                            <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">🗣️ Text-to-Speech <span style="font-weight:400; font-size:0.7rem; color:#94a3b8;">Kokoro-82M · 24 kHz</span></h3>
+                            <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">🗣️ Text-to-Speech <span id="tts-engine-note" style="font-weight:400; font-size:0.7rem; color:#94a3b8;">Kokoro-82M · 24 kHz</span></h3>
                             <textarea id="tts-text" rows="5" placeholder="Type narration text here…" style="width:100%; box-sizing:border-box; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.6rem; font-size:0.85rem; resize:vertical;"></textarea>
                             <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.55rem; align-items:center;">
-                                <label style="font-size:0.75rem; color:#94a3b8;">Voice</label>
-                                <select id="tts-voice" style="flex:1; min-width:140px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;"></select>
-                                <label style="font-size:0.75rem; color:#94a3b8;">Speed <span id="tts-speed-val">1.0×</span></label>
-                                <input type="range" id="tts-speed" min="0.5" max="2" step="0.05" value="1" style="width:110px;">
+                                <label for="tts-engine" style="font-size:0.75rem; color:#94a3b8;">Engine</label>
+                                <select id="tts-engine" style="flex:1; min-width:140px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;"></select>
                             </div>
-                            <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.45rem; align-items:center;">
-                                <label style="font-size:0.75rem; color:#94a3b8;" title="Re-timbre the Kokoro voice above into a custom voice. Pick a Kokoro voice of similar pitch (e.g. am_michael for a male voice).">Custom voice</label>
-                                <select id="tts-clone" style="flex:1; min-width:140px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;">
-                                    <option value="">None (Kokoro only)</option>
-                                </select>
+                            <!-- Breeze TTS 2: a described voice, or a saved voice to imitate -->
+                            <div id="tts-breeze-controls" hidden>
+                                <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.45rem; align-items:center;">
+                                    <label for="tts-how" style="font-size:0.75rem; color:#94a3b8;" title="Describe the voice in plain words, the way you would describe a person. Breeze TTS 2 turns the description into a voice.">Voice description</label>
+                                    <input type="text" id="tts-how" maxlength="2000" placeholder="e.g. A warm woman in her thirties, a gentle storyteller" style="flex:1; min-width:140px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem; font-size:0.8rem;">
+                                </div>
+                                <div style="font-size:0.72rem; color:#64748b; margin-top:0.3rem;">Direct a line in the text too: <span style="color:#94a3b8;">(laugh)</span>, <span style="color:#94a3b8;">(sigh)</span>, <span style="color:#94a3b8;">(whisper)</span> change how it is delivered.</div>
+                                <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.45rem; align-items:center;">
+                                    <label for="tts-ref" style="font-size:0.75rem; color:#94a3b8;" title="Speak in the voice of a saved recording instead of a description. The recording must carry the exact words it spoke.">Saved voice</label>
+                                    <select id="tts-ref" style="flex:1; min-width:140px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;">
+                                        <option value="">Describe the voice above</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <!-- Kokoro: the fast fallback -->
+                            <div id="tts-kokoro-controls">
+                                <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.55rem; align-items:center;">
+                                    <label style="font-size:0.75rem; color:#94a3b8;">Voice</label>
+                                    <select id="tts-voice" style="flex:1; min-width:140px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;"></select>
+                                    <label style="font-size:0.75rem; color:#94a3b8;">Speed <span id="tts-speed-val">1.0×</span></label>
+                                    <input type="range" id="tts-speed" min="0.5" max="2" step="0.05" value="1" style="width:110px;">
+                                </div>
+                                <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.45rem; align-items:center;">
+                                    <label style="font-size:0.75rem; color:#94a3b8;" title="Re-timbre the Kokoro voice above into a custom voice. Pick a Kokoro voice of similar pitch (e.g. am_michael for a male voice).">Custom voice</label>
+                                    <select id="tts-clone" style="flex:1; min-width:140px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;">
+                                        <option value="">None (Kokoro only)</option>
+                                    </select>
+                                </div>
                             </div>
                             <button id="btn-tts-run" class="btn btn-green" style="margin-top:0.7rem;">🔊 Generate Speech</button>
                             <div id="tts-meta" style="font-size:0.72rem; color:#94a3b8; margin-top:0.5rem;"></div>
@@ -2633,6 +2654,10 @@
                         <!-- Music pane -->
                         <div class="card" style="border-left:4px solid #f59e0b;">
                             <h3 style="font-size:0.95rem; margin-bottom:0.6rem; display:flex; align-items:center; gap:0.4rem;">🎼 Music Generator <span id="music-engine" style="font-weight:400; font-size:0.7rem; color:#94a3b8;"></span></h3>
+                            <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.55rem; align-items:center;">
+                                <label for="music-engine-select" style="font-size:0.75rem; color:#94a3b8;">Engine</label>
+                                <select id="music-engine-select" style="flex:1; min-width:140px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;"></select>
+                            </div>
                             <textarea id="music-prompt" rows="3" placeholder="Describe the music: e.g. upbeat synthwave chase theme, driving arpeggios…" style="width:100%; box-sizing:border-box; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.6rem; font-size:0.85rem; resize:vertical;"></textarea>
                             <div id="music-presets" style="display:flex; flex-wrap:wrap; gap:0.3rem; margin-top:0.45rem;"></div>
                             <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.55rem; align-items:center;">
@@ -2654,6 +2679,13 @@
                                 </select>
                                 <label style="font-size:0.75rem; color:#94a3b8;">Seed (optional)</label>
                                 <input type="number" id="music-seed" placeholder="random" style="width:90px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;">
+                            </div>
+                            <!-- ACE-Step only: tempo and key, which MusicGen ignores -->
+                            <div id="music-acestep-controls" hidden style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.45rem; align-items:center;">
+                                <label style="font-size:0.75rem; color:#94a3b8;" title="Tempo in beats per minute. Left empty the engine picks one.">BPM</label>
+                                <input type="number" id="music-bpm" min="30" max="300" step="1" placeholder="auto" style="width:90px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;">
+                                <label style="font-size:0.75rem; color:#94a3b8;" title="Key and scale, e.g. Am or F# minor. Left empty the engine picks one.">Key</label>
+                                <input type="text" id="music-key" maxlength="20" placeholder="auto" style="width:110px; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem; font-size:0.8rem;">
                             </div>
                             <textarea id="music-lyrics" rows="6" hidden aria-label="The words to sing" placeholder="[Verse]&#10;Your first lines&#10;&#10;[Chorus]&#10;The lines that come back" style="width:100%; box-sizing:border-box; margin-top:0.55rem; background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.6rem; font-size:0.85rem; resize:vertical;"></textarea>
                             <button id="btn-music-run" class="btn btn-amber" style="margin-top:0.7rem;">🎶 Generate Music</button>
@@ -2710,6 +2742,19 @@
                         <div id="audio-output-empty" style="font-size:0.8rem; color:#64748b;">Generated audio appears here.</div>
                         <div id="audio-player-box" style="display:none;">
                             <audio id="audio-player" controls style="width:100%;"></audio>
+                            <div id="music-stem-row" hidden style="margin-top:0.6rem;">
+                                <div style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
+                                    <label for="music-stem-track" style="font-size:0.75rem; color:#94a3b8;" title="Take one part out of the song playing above.">Stem</label>
+                                    <select id="music-stem-track" style="background:#090d16; border:1px solid rgba(255,255,255,0.12); border-radius:8px; color:#e2e8f0; padding:0.4rem;">
+                                        <option value="vocals">Vocals</option>
+                                        <option value="drums">Drums</option>
+                                        <option value="bass">Bass</option>
+                                        <option value="instruments">Other (everything but the voice)</option>
+                                    </select>
+                                    <button id="btn-stem-run" type="button" class="btn btn-secondary btn-sm">✂️ Extract stem</button>
+                                </div>
+                                <div id="music-stem-meta" role="status" style="font-size:0.72rem; color:#94a3b8; margin-top:0.4rem;"></div>
+                            </div>
                             <div style="margin-top:0.5rem; display:flex; gap:0.6rem; flex-wrap:wrap;">
                                 <a id="audio-download" download="alpaca-audio.wav" class="btn btn-secondary btn-sm">⬇️ Download WAV</a>
                                 <button id="btn-audio-unload" class="btn btn-secondary btn-sm">🧹 Unload models / free VRAM</button>

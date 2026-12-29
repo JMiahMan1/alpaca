@@ -1,6 +1,19 @@
 # Audio, Voice, and Podcast Studio
 
-This document covers Podcast Studio, Piper voices, OpenVoice cloning, speaker identification, and seamless audio loops. See [AGENTS.md](../AGENTS.md) for the quick reference. For Image Studio / stable-diffusion.cpp, see [Image Studio](image_studio.md).
+This document covers Audio Studio, Podcast Studio, Piper voices, OpenVoice cloning, speaker identification, and seamless audio loops. See [AGENTS.md](../AGENTS.md) for the quick reference. For Image Studio / stable-diffusion.cpp, see [Image Studio](image_studio.md).
+
+## Audio Studio (`#view-audio` tab, `/api/audio/*` bridge routes in `web/app.py`)
+
+The dashboard's speech and music panel. Each half pairs a lifelike engine with a fast fallback, and the bridge routes forward to the audio-server (and, for the two lifelike engines, to the proxy).
+
+- **Speech: Breeze TTS 2 or Kokoro-82M.** The engine picker defaults to Breeze TTS 2 when the stack can serve it and to Kokoro when it cannot. A Breeze voice is a natural-language `how` description or a saved voice reference (`ref_b64` + `ref_text`, or a `profile_id` resolved against the saved profiles); a line can be directed inline with `(laugh)`, `(sigh)`, `(whisper)`. Kokoro keeps its voice, speed and OpenVoice clone controls, shown only for the Kokoro engine.
+  - `POST /api/audio/talk` takes either one `{text, how | ref_b64 + ref_text | profile_id, speaker?}` line or a whole `{speakers, lines}` conversation, and forwards it to the proxy's `/v1/audio/talk`. One line comes back in the player shape (`{audio_b64, mime, meta}`); a conversation comes back as the engine's own `{lines, voices, details}`.
+- **Music: ACE-Step 1.5 or MusicGen.** The engine picker defaults to ACE-Step when the song engine is set up (`music.sings`) and to MusicGen when it is not. ACE-Step writes a whole song (up to 240 s) from `caption`, `lyrics` (left out is instrumental, `"auto"` lets the engine write the words), `bpm`, `key` and `seed`; MusicGen stays a clip of 30 s or less that cannot sing.
+  - `POST /api/audio/song` forwards a song to the proxy's `/v1/audio/music` and answers `{audio_b64, mime, meta}` with the engine's details (seed, duration, key, bpm, cards) decoded from the `X-Song` header.
+  - **Stems** (`{task_type: "separate", source_b64, track}` on the same route) take vocals, drums, bass or instruments (the song without its voice) out of a finished song; the proxy sends that to the audio-server's `/song`, which separates it with demucs on the cards.
+- **Both lifelike engines go through the proxy**, which clears both GPU cards of language models first and gives the job the same turn as a picture, so neither engine is pinned to one card and they run alongside whatever is already resident.
+- `GET /api/audio/status` passes the audio-server health through (Kokoro `tts`, MusicGen `music`, VRAM) and adds a `breeze` section (`online`, `via`, `max_lines`, `max_chars`); `online` is true only when the health body is real and a proxy is reachable. ACE-Step availability is the audio-server's own `music.sings` flag.
+- Sheet music (`POST /api/audio/music/sheets`) and the mixing desk (`POST /api/audio/music/mix`) bridge unchanged; see the Music section below.
 
 ## Podcast Studio (`#view-podcast` tab, `web/podcast_mixer.py` + 4 `/api/podcast/*` routes)
 
