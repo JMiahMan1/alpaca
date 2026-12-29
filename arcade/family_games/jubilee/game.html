@@ -468,6 +468,9 @@
   }
   @media (max-width: 480px) {
     .jb-chip { flex-shrink: 1; white-space: normal; }
+    #jb-top { padding: 1px 4px; gap: 5px; }
+    #jb-action { gap: 4px; }
+    #jb-action .jb-btn { min-height: 42px; padding: 7px 12px; font-size: 13px; }
   }
   @media (max-width: 440px) {
     .jb-logo small { display: none; }
@@ -3499,7 +3502,7 @@ $('jb-exit').innerHTML = ui('close');
     #jb-main { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; justify-content: flex-start; }
     #jb-board-wrap { flex: 0 0 auto; }
     #jb-side { flex: 1 0 auto; }
-    #jb-panel { flex: 1 0 170px; min-height: 170px; }
+    #jb-panel { flex: 1 1 120px; min-height: 110px; }
     #jb-tabbody { flex: 1 1 0; }
   }
   @media (max-width: 819px) and (orientation: portrait) and (max-height: 860px) {
