@@ -356,6 +356,11 @@ def init_worktree(path: Path) -> str:
     (path / "base.txt").write_text("base\n", encoding="utf-8")
     subprocess.run(["git", "add", "-A"], cwd=path, check=True)
     subprocess.run(["git", "commit", "-qm", "base"], cwd=path, check=True)
+    # Origin remote plus an origin/main ref so the origin/merge-base worktree
+    # preflight can resolve in tests just as it does on real host-linked worktrees.
+    subprocess.run(["git", "branch", "-m", "main"], cwd=path, check=True)
+    subprocess.run(["git", "remote", "add", "origin", str(path)], cwd=path, check=True)
+    subprocess.run(["git", "push", "-q", "origin", "main"], cwd=path, check=True)
     return str(path)
 
 

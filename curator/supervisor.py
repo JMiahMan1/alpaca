@@ -1076,6 +1076,16 @@ class GitRepo:
         result = self._git("merge-base", "--is-ancestor", sha, ref)
         return result.returncode == 0
 
+    def origin_url(self) -> str | None:
+        """The URL of the origin remote, or None when it is not configured."""
+        result = self._git("remote", "get-url", "origin")
+        return result.stdout.strip() or None if result.returncode == 0 else None
+
+    def merge_base_with(self, ref: str) -> str | None:
+        """The merge-base of HEAD and ``ref``, or None when it cannot be resolved."""
+        result = self._git("merge-base", "HEAD", ref)
+        return result.stdout.strip() or None if result.returncode == 0 else None
+
     def log_oneline(self, count: int = 5) -> list[str]:
         result = self._git("log", "--oneline", f"-{count}")
         return [line for line in result.stdout.splitlines() if line.strip()] if result.returncode == 0 else []
@@ -1838,6 +1848,37 @@ class Supervisor:
             raise RuntimeError(
                 f"base_sha {base_sha[:12]} is not an ancestor of the worktree HEAD in {worktree}: "
                 "the base must be a commit the branch descends from"
+            )
+
+    def _origin_base_ref(self, worktree: str) -> str:
+        """origin/main for Alpaca, origin/microservices for SharedLLM worktrees."""
+        project = project_from_worktree(worktree) or ""
+        return "origin/microservices" if "SharedLLM" in project else "origin/main"
+
+    def _validate_worktree_preflight(self, worktree: str) -> None:
+        """Fail clearly before launching a worker when the worktree cannot be checked.
+
+        A real git worktree with resolvable HEAD, a resolvable origin remote, and a
+        merge-base between HEAD and the required origin branch is required. Without
+        them checks such as check_changed.sh (git merge-base HEAD origin/main) fail
+        permanently and the job loops in verification forever instead of finishing.
+        """
+        git = self.git(worktree)
+        if not git.head():
+            raise RuntimeError(
+                f"worktree {worktree} is not a real git worktree with resolvable HEAD: "
+                "the job cannot start until the git link is restored"
+            )
+        if not git.origin_url():
+            raise RuntimeError(
+                f"worktree {worktree} has no resolvable origin remote: "
+                "the job cannot start until origin is configured"
+            )
+        base_ref = self._origin_base_ref(worktree)
+        if not git.merge_base_with(base_ref):
+            raise RuntimeError(
+                f"worktree {worktree} HEAD has no merge-base with {base_ref}: "
+                "fetch origin or restore the branch before starting the job"
             )
 
     # ----------------------------------------------------------------- events
@@ -2737,6 +2778,22 @@ class Supervisor:
             self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "kind": "base_sha_self_referencing"})
             return {"status": "failed", "reason": reason}
         job["base_sha"] = base_sha
+        # Bug 2 pre-flight: fail clearly before launching any worker when the
+        # worktree is not a real git worktree with resolvable HEAD, origin remote,
+        # and merge-base with the required origin branch. Otherwise checks such as
+        # check_changed.sh (git merge-base HEAD origin/main) fail permanently and
+        # the job loops in verification forever.
+        try:
+            self._validate_worktree_preflight(worktree)
+        except RuntimeError as err:
+            reason = str(err)
+            self._set_state(job_id, "failed")
+            self.emit(
+                job_id,
+                "FAILED",
+                {"job_id": job_id, "reason": reason, "kind": "worktree_preflight_failed"},
+            )
+            return {"status": "failed", "reason": reason}
         # Conditional, so a cancel that lands right now is not overwritten.
         self.store.execute(
             "UPDATE jobs SET state='running', updated_at=? WHERE id=? AND state NOT IN ('cancelled', 'cancelling')",
