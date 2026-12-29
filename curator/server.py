@@ -524,12 +524,12 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
                     status_code=504, detail="base_sha resolution timed out" if result.returncode != 0 else "git command not found for base_sha resolution"
                 )
             base_sha = result.stdout.strip()
-        except subprocess.TimeoutExpired:
-            raise HTTPException(status_code=504, detail="base_sha resolution timed out")
-        except FileNotFoundError:
-            raise HTTPException(status_code=500, detail="git command not found for base_sha resolution")
+        except subprocess.TimeoutExpired as e:
+            raise HTTPException(status_code=504, detail="base_sha resolution timed out") from e
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=500, detail="git command not found for base_sha resolution") from e
         except Exception as e:
-            raise HTTPException(status_code=500, detail=f"base_sha resolution failed: {e}")
+            raise HTTPException(status_code=500, detail=f"base_sha resolution failed: {e}") from e
 
     return RunRequest(
         brief_path=str(path),
