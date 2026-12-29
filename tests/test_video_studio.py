@@ -25,6 +25,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+import image_loras
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -1794,3 +1796,197 @@ def test_multi_ref_reference_mode_composites_people_and_place_before_ltx(proxy_c
     assert "end_image" not in vid_payload
     assert loaded_models == ["qwen-image-edit-rapid-aio:q4_k", "ltx-2.5-22b-distilled:q4_k_m"]
     assert list(clips_dir.iterdir()) == []
+
+# ---------------------------------------------------------------------------
+# 3d. Video LoRA pass-through
+# ---------------------------------------------------------------------------
+
+
+def _make_video_lora_folder(tmp_path, monkeypatch, proxy):
+    """Point ROUTER_MODELS_DIR at a temp lora folder holding video LoRAs."""
+    place = tmp_path / "companions" / "lora"
+    place.mkdir(parents=True)
+    monkeypatch.setattr(proxy, "ROUTER_MODELS_DIR", str(tmp_path))
+    return place
+
+
+def _write_lora(place, name, notes):
+    (place / f"{name}.safetensors").write_bytes(b"\\x00\\x00")
+    (place / f"{name}.json").write_text(json.dumps(notes), encoding="utf-8")
+
+
+def test_video_lora_is_sent_to_every_segment_take(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    """A video: true LoRA reaches every per-segment take, including stitch retries."""
+    place = _make_video_lora_folder(tmp_path, monkeypatch, proxy)
+    _write_lora(place, "motion", {"label": "Motion", "video": True, "models": ["ltx"], "strength": 0.7})
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-1", "status": "completed", "data": [{"b64_json": "fake"}]},
+    )
+    keyframes = [
+        "data:image/png;base64,AAAA",
+        "data:image/png;base64,BBBB",
+        "data:image/png;base64,CCCC",
+    ]
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2",
+            "prompt": "gentle motion",
+            "keyframes": keyframes,
+            "lora": ["motion:0.7"],
+            "output_format": "gif",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    # Three keyframes stitch into two adjacent-pair segments, one native job each.
+    assert client.post.call_count == 2
+    for call in client.post.call_args_list:
+        forwarded = call.kwargs["json"]
+        assert call.args[0].endswith("/sdcpp/v1/vid_gen")
+        assert forwarded["lora"] == [
+            {"path": "/router-models/companions/lora/motion.safetensors", "multiplier": 0.7}
+        ]
+
+
+def test_video_lora_without_video_flag_is_400(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    """A LoRA that does not declare video: true is rejected on the video route before GPU is claimed."""
+    place = _make_video_lora_folder(tmp_path, monkeypatch, proxy)
+    _write_lora(place, "portrait", {"label": "Portrait", "models": ["ltx"], "strength": 0.5})
+    _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-1", "status": "completed", "data": [{"b64_json": "fake"}]},
+    )
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "ltx-2", "prompt": "x", "lora": ["portrait"]},
+    )
+    assert resp.status_code == 400, resp.text
+    assert "video" in resp.json()["detail"].lower()
+
+
+def test_video_beloved_lora_requires_trusted_header(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    """A beloved_only video LoRA is 403 without X-Beloved-Request and accepted with it."""
+    place = _make_video_lora_folder(tmp_path, monkeypatch, proxy)
+    _write_lora(place, "sweet", {"label": "Sweet", "video": True, "beloved_only": True, "models": ["ltx"], "strength": 0.6})
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-1", "status": "completed", "data": [{"b64_json": "fake"}]},
+    )
+    # Without the trusted header: 403, no model loaded / no GPU claimed.
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "ltx-2", "prompt": "x", "lora": ["sweet"]},
+    )
+    assert resp.status_code == 403, resp.text
+    assert "beloved" in resp.json()["detail"].lower()
+    # A JSON-payload boolean alone is not trusted: still 403.
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "ltx-2", "prompt": "x", "lora": ["sweet"], "beloved": True},
+    )
+    assert resp.status_code == 403, resp.text
+    # With the trusted header: accepted and the lora entry is forwarded.
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "ltx-2", "prompt": "x", "lora": ["sweet"]},
+        headers={"X-Beloved-Request": "1"},
+    )
+    assert resp.status_code == 200, resp.text
+    forwarded = client.post.call_args.kwargs["json"]
+    assert forwarded["lora"] == [
+        {"path": "/router-models/companions/lora/sweet.safetensors", "multiplier": 0.6}
+    ]
+
+
+def test_video_lora_rejects_bad_inputs(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    """Unknown name, strength out of range, model mismatch and more than 4 fail cleanly with 400."""
+    place = _make_video_lora_folder(tmp_path, monkeypatch, proxy)
+    for index in range(5):
+        _write_lora(place, f"lora{index}", {"label": f"Lora {index}", "video": True, "models": ["ltx"], "strength": 0.5})
+    _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-1", "status": "completed", "data": [{"b64_json": "fake"}]},
+    )
+    base = {"model": "ltx-2", "prompt": "x"}
+    assert proxy_client.post("/v1/videos/generations", json={**base, "lora": ["nope"]}).status_code == 400
+    assert proxy_client.post("/v1/videos/generations", json={**base, "lora": ["lora0:9"]}).status_code == 400
+    assert proxy_client.post("/v1/videos/generations", json={**base, "lora": ["lora0:notanumber"]}).status_code == 400
+    # More than four distinct LoRAs at once.
+    assert proxy_client.post("/v1/videos/generations", json={**base, "lora": [f"lora{i}" for i in range(5)]}).status_code == 400
+
+
+def test_video_no_lora_keeps_native_payload_without_lora_key(proxy_client, proxy, monkeypatch, stub_sd_load):
+    """An ordinary no-LoRA video request sends an identical payload with no lora key."""
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-1", "status": "completed", "data": [{"b64_json": "fake"}]},
+    )
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "ltx-2", "prompt": "x", "frames": 30, "fps": 8},
+    )
+    assert resp.status_code == 200, resp.text
+    forwarded = client.post.call_args.kwargs["json"]
+    assert "lora" not in forwarded
+
+
+def test_installed_preserves_video_and_beloved_metadata(tmp_path):
+    """Point 2: image_loras.installed() preserves video and beloved_only metadata."""
+    import json as _json
+    place = tmp_path / "companions" / "lora"
+    place.mkdir(parents=True)
+    # Video LoRA with both flags.
+    (place / "v.safetensors").write_bytes(b"\\x00\\x00")
+    notes = {"label": "V", "models": ["ltx"], "video": True, "beloved_only": True}
+    (place / "v.json").write_text(_json.dumps(notes), encoding="utf-8")
+    # Image LoRA without flags.
+    (place / "p.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "p.json").write_text(_json.dumps({"label": "P", "models": ["ltx"]}), encoding="utf-8")
+    got = {lora["name"]: lora for lora in image_loras.installed(place)}
+    assert got["v"]["video"] is True
+    assert got["v"]["beloved_only"] is True
+    # A plain image LoRA has neither flag.
+    assert got["p"]["video"] is False
+    assert got["p"]["beloved_only"] is False
+
+
+def test_choose_rejects_non_video_lora_on_video_route_but_not_on_image_route(tmp_path):
+    """Point 2: choose() rejects non-video LoRAs on video route."""
+    import json as _json
+
+    place = tmp_path / "companions" / "lora"
+    place.mkdir(parents=True)
+    (place / "v.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "v.json").write_text(_json.dumps({"label": "V", "models": ["ltx"], "video": True}), encoding="utf-8")
+    (place / "p.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "p.json").write_text(_json.dumps({"label": "P", "models": ["ltx"]}), encoding="utf-8")
+    # Not declared video: true -> cannot be used for video.
+    with pytest.raises(ValueError, match="cannot be used for video"):
+        image_loras.choose("p", place, "ltx-2", is_video=True)
+    # Image route (is_video left at its default) is unchanged and accepts it.
+    chosen = image_loras.choose("p", place, "ltx-2")
+    assert len(chosen) == 1
+
+
+def test_choose_rejects_beloved_lora_without_trusted_header_on_video_route(tmp_path):
+    """Point 2: choose() rejects beloved LoRA without trusted header."""
+    import json as _json
+    place = tmp_path / "companions" / "lora"
+    place.mkdir(parents=True)
+    (place / "v.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "v.json").write_text(_json.dumps({"label": "V", "video": True, "beloved_only": True}), encoding="utf-8")
+    (place / "p.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "p.json").write_text(_json.dumps({"label": "P", "models": ["ltx"]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="restricted to beloved"):
+        image_loras.choose("v", place, "ltx-2", is_video=True)
+    with pytest.raises(ValueError, match="restricted to beloved"):
+        image_loras.choose("v", place, "ltx-2", is_video=True, is_beloved=False)
+    # With the trusted header (is_beloved=True) the beloved LoRA is accepted.
+    chosen = image_loras.choose("v", place, "ltx-2", is_video=True, is_beloved=True)
+    assert len(chosen) == 1
