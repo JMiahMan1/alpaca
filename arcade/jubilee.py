@@ -2034,8 +2034,9 @@ def update_settings(code: Any, player_id: Any, payload: dict[str, Any] | None = 
         # Preserve existing round_limit when the key is omitted from the payload
         # (avoids the omitted-field-clobbers-stored-setting pattern)
         existing_round_limit = room["rules"].get("round_limit")
+        round_limit_was_set = "round_limit" in room["rules"]
         room["rules"] = _build_rules(payload)
-        if "round_limit" not in payload and existing_round_limit is not None:
+        if "round_limit" not in payload and round_limit_was_set:
             room["rules"]["round_limit"] = existing_round_limit
         room["updated_at"] = time.time()
         _log(room, "The host amends the ledger's rules")

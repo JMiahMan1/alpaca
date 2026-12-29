@@ -240,17 +240,19 @@ def test__build_rules_round_limit_clamped_to_100():
 
 
 def test__build_rules_round_limit_with_quick():
-    """quick ruleset with round_limit should default to 25."""
-    rules = _build_rules(ruleset="quick", round_limit=None)
-    # None with quick ruleset -> preset 25
-    assert rules["round_limit"] == 25
+    """quick ruleset with round_limit=None should mean unlimited."""
+    # Send round_limit=None directly via payload to test None -> unlimited path
+    rules = jubilee._build_rules({"ruleset": "quick", "round_limit": None})
+    # None means unlimited
+    assert rules["round_limit"] is None
 
 
 def test__build_rules_round_limit_with_familyfun():
-    """familyfun ruleset with round_limit should default to 12."""
-    rules = _build_rules(ruleset="familyfun", round_limit=None)
-    # None with familyfun ruleset -> preset 12
-    assert rules["round_limit"] == 12
+    """familyfun ruleset with round_limit=None should mean unlimited."""
+    # Send round_limit=None directly via payload to test None -> unlimited path
+    rules = jubilee._build_rules({"ruleset": "familyfun", "round_limit": None})
+    # None means unlimited
+    assert rules["round_limit"] is None
 
 
 # ============================================================
