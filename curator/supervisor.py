@@ -2685,7 +2685,6 @@ class Supervisor:
                 self.emit(job_id, "CANCELLED", {"job_id": job_id, "was": "running"})
             return {"status": "cancelled"}
         worktree = job["worktree"]
-        git = self.git(worktree)
         # BUG 1: the base commit is captured and validated at job creation, never
         # inferred from git.head() here. A later attempt must not persist a
         # worker commit (or a rebuilt-.git HEAD) as the base, which would make
