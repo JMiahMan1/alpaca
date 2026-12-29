@@ -2017,7 +2017,7 @@ $('jb-exit').innerHTML = ui('close');
     if (room && room.round_limit !== undefined && room.round_limit !== null) {
       roundStr = ' / ' + room.round_limit;
     }
-    var chip = '' + (room ? room.round : 1) + roundStr;
+    var chip = 'ROUND ' + (room ? room.round : 1) + roundStr;
     if (j) chip += '<span class="jb-chipx jb-bonus' + (j.in_rounds <= 1 ? ' soon' : '') + '" title="Year of Jubilee bonus in ' + j.in_rounds + ' rounds">' + ui('horn') + ' BONUS IN ' + j.in_rounds + '</span>';
     if ($('jb-round-v').innerHTML !== chip) $('jb-round-v').innerHTML = chip;
     document.body.classList.toggle('jb-playing', !!(room && room.status === 'playing'));
