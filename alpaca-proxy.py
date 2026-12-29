@@ -9741,7 +9741,13 @@ async def generate_videos(request: Request) -> JSONResponse:
         if ref_audios:
             native_payload["ref_audios"] = ref_audios
         if loras:
-            native_payload["lora"] = loras
+            native_payload["lora"] = [
+                {
+                    **lora,
+                    "path": str(lora["path"]).removeprefix(image_loras.ENGINE_FOLDER + "/"),
+                }
+                for lora in loras
+            ]
 
         if not client_sd_httpx:
             raise HTTPException(status_code=503, detail="SD HTTP client is not initialized.")

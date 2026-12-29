@@ -2064,8 +2064,8 @@ def test_generate_video_beloved_lora_requires_header_and_forwards_to_vid_gen(
     assert resp.status_code == 200, resp.text
     forwarded = client.post.call_args.kwargs["json"]
     assert forwarded["lora"] == [
-        {"path": "/router-models/companions/lora/sulphur_kissing.safetensors", "multiplier": 0.7},
-        {"path": "/router-models/companions/lora/better_human_motion_ltx.safetensors", "multiplier": 0.6},
+        {"path": "sulphur_kissing.safetensors", "multiplier": 0.7},
+        {"path": "better_human_motion_ltx.safetensors", "multiplier": 0.6},
     ]
 
 
