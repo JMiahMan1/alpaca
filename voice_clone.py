@@ -25,6 +25,9 @@ it as synthetic.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import io
 import itertools
 import json
 import logging
@@ -960,6 +963,313 @@ def target_se(pid: str):
     import torch
 
     return torch.load(os.path.join(_pdir(pid), "se.pt"), map_location="cpu", weights_only=True)
+
+
+# --------------------------------------------------------------------------- #
+# Learn from clips (POST /api/voices/learn)                             #
+# --------------------------------------------------------------------------- #
+
+LEARN_MAX_CLIPS = 20
+LEARN_MAX_TOTAL_S = 120.0
+LEARN_MIN_CLIP_S = 1.0
+LEARN_MIN_SPEECH_S = 1.0
+LEARN_MIN_SPEECH_RATIO = 0.5
+LEARN_MIN_SNR_DB = 20.0
+LEARN_MAX_CLIPPING_PCT = 0.2
+
+_PID_RE = re.compile(r"[a-z0-9-]{3,64}")
+
+
+def _wav_samples(raw: bytes) -> tuple:
+    """Decode a WAV file to float32 samples at its own rate.
+
+    The learn path takes WAV input only (the endpoint rejects other mime
+    types), so this is a strict reader: anything that is not a PCM WAV
+    raises ValueError with a plain reason.
+    """
+    import wave as wavemod
+
+    import numpy as np
+
+    try:
+        with wavemod.open(io.BytesIO(raw), "rb") as w:
+            if w.getcomptype() != "NONE":
+                raise ValueError("compressed WAV")
+            rate = w.getframerate()
+            width = w.getsampwidth()
+            n = w.getnframes()
+            if rate <= 0 or n <= 0:
+                raise ValueError("no samples")
+            frames = w.readframes(n)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"not a WAV file ({exc})") from exc
+    if width == 1:
+        data = np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0
+    elif width == 2:
+        data = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+    elif width == 4:
+        data = np.frombuffer(frames, dtype="<i4").astype(np.float32) / 2147483648.0
+    else:
+        raise ValueError(f"unsupported WAV sample width {width}")
+    return data, int(rate)
+
+
+def _resample_to_sr(samples, sr: int):
+    import numpy as np
+
+    if sr == SR:
+        return samples
+    n = max(round(len(samples) * SR / sr), 1)
+    pos = np.arange(n) * (sr / SR)
+    return np.interp(pos, np.arange(len(samples)), samples).astype(np.float32)
+
+
+def inspect_learn_clip(clip: dict) -> dict:
+    """Quality-check one learned clip.
+
+    Returns {"ok": True, ...} with the decoded speech and its report, or
+    {"ok": False, "id": ..., "reason": ...} for a clip that must be skipped.
+    """
+    cid = str(clip.get("id") or "clip")
+    audio_b = clip.get("audio")
+    if not isinstance(audio_b, (bytes, bytearray)) or not audio_b:
+        return {"ok": False, "id": cid, "reason": "audio is missing"}
+    transcript = clip.get("transcript")
+    if not isinstance(transcript, str) or not transcript.strip():
+        return {"ok": False, "id": cid, "reason": "missing or empty transcript"}
+    duration_s = clip.get("duration_s")
+    if duration_s is not None and (isinstance(duration_s, bool) or not isinstance(duration_s, (int, float))
+                                    or not math.isfinite(float(duration_s)) or float(duration_s) <= 0.0):
+        return {"ok": False, "id": cid, "reason": "duration_s must be a positive number"}
+    try:
+        samples, rate = _wav_samples(bytes(audio_b))
+    except ValueError as exc:
+        return {"ok": False, "id": cid, "reason": f"not a WAV recording: {exc}"}
+    import numpy as np
+
+    if rate != SR:
+        samples = _resample_to_sr(samples, rate)
+    audio = np.asarray(samples, dtype=np.float32)
+    duration = len(audio) / SR
+    if duration_s is not None and abs(float(duration_s) - duration) > max(0.5, 0.05 * duration):
+        return {"ok": False, "id": cid,
+                "reason": f"duration_s ({float(duration_s):g}) does not match the audio ({duration:.1f}s)"}
+    if duration < LEARN_MIN_CLIP_S:
+        return {"ok": False, "id": cid, "reason": f"too short ({duration:.1f}s)"}
+    a = analyze(audio)
+    rep = a["report"]
+    if _as_number(rep.get("clipping_pct"), 0.0) > LEARN_MAX_CLIPPING_PCT:
+        return {"ok": False, "id": cid,
+                "reason": f"clipping ({rep['clipping_pct']}%) is too high"}
+    speech_s = _as_number(rep.get("speech_s"), 0.0)
+    if speech_s <= 0.0:
+        return {"ok": False, "id": cid, "reason": "silent or without usable speech"}
+    if speech_s < LEARN_MIN_SPEECH_S:
+        return {"ok": False, "id": cid,
+                "reason": f"only {speech_s:.1f}s of speech; at least {LEARN_MIN_SPEECH_S:.0f}s is needed for an embedding"}
+    ratio = speech_s / duration if duration > 0 else 0.0
+    if ratio < LEARN_MIN_SPEECH_RATIO:
+        return {"ok": False, "id": cid,
+                "reason": f"low speech ratio ({ratio:.0%}); at least {LEARN_MIN_SPEECH_RATIO:.0%} is needed"}
+    if _as_number(rep.get("snr_db"), 0.0) < LEARN_MIN_SNR_DB:
+        return {"ok": False, "id": cid,
+                "reason": f"low SNR ({rep['snr_db']} dB); at least {LEARN_MIN_SNR_DB:.0f} dB is needed"}
+    return {"ok": True, "id": cid, "audio": bytes(audio_b), "transcript": transcript,
+            "duration_s": duration, "source": clip.get("source"), "speech": a["speech"], "report": rep}
+
+
+def _wav_bytes(audio) -> bytes:
+    """Encode float samples as a mono 16-bit WAV at the converter rate."""
+    import wave as wavemod
+
+    import numpy as np
+
+    buf = io.BytesIO()
+    with wavemod.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        samples = np.clip(np.asarray(audio, dtype=np.float64), -1.0, 1.0)
+        w.writeframes((samples * 32767.0).astype("<i2").tobytes())
+    return buf.getvalue()
+
+
+def _install_profile_dir(pid: str, populate) -> None:
+    """Install a profile directory atomically.
+
+    The new directory is built beside the target under a hidden name, so a
+    failure while writing leaves nothing behind. An existing profile is
+    swapped out by two renames, with the old directory restored if the second
+    fails, so a refresh never leaves the target missing or half-written.
+    """
+    final = _pdir(pid)
+    parent = os.path.dirname(final)
+    if not os.path.isdir(parent):
+        os.makedirs(parent, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix=f".learn-{pid}-", dir=parent)
+    try:
+        populate(tmp)
+        if os.path.isdir(final):
+            trash = os.path.join(parent, f".learn-old-{pid}-{secrets.token_hex(4)}")
+            os.rename(final, trash)
+            try:
+                os.rename(tmp, final)
+            except Exception:
+                os.rename(trash, final)
+                raise
+            shutil.rmtree(trash, ignore_errors=True)
+        else:
+            os.rename(tmp, final)
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
+def learn_profile(profile_id=None, name=None, clips=None) -> dict:
+    """Build (or refresh) a voice-clone profile from learned clips.
+
+    `clips` is a list of {id?, audio, transcript, duration_s?, source?}. Each
+    clip is quality-checked; unusable ones are skipped with a reason. When
+    enough usable speech exists the profile is created (profile_id omitted)
+    or refreshed (profile_id given, existing files and metadata preserved).
+    The first usable clip becomes the Breeze TTS 2 reference (ref_b64 plus
+    its exact transcript in meta.json).
+    """
+    if not isinstance(clips, list) or not clips:
+        raise ValueError("clips must be a non-empty list")
+    if len(clips) > LEARN_MAX_CLIPS:
+        raise ValueError(f"learn accepts at most {LEARN_MAX_CLIPS} clips, got {len(clips)}")
+    usable: list[dict] = []
+    rejected: list[dict] = []
+    seen_ids: set[str] = set()
+    seen_audio: set[str] = set()
+    for i, clip in enumerate(clips):
+        if not isinstance(clip, dict):
+            raise ValueError(f"clip {i + 1} must be an object")
+        cid = str(clip.get("id") or f"clip-{i + 1}")
+        info = inspect_learn_clip(clip)
+        if not info["ok"]:
+            rejected.append({"id": cid, "reason": info["reason"]})
+            continue
+        if cid in seen_ids:
+            rejected.append({"id": cid, "reason": "duplicate clip id"})
+            continue
+        digest = hashlib.sha256(info["audio"]).hexdigest()
+        if digest in seen_audio:
+            rejected.append({"id": cid, "reason": "duplicate clip"})
+            continue
+        seen_ids.add(cid)
+        seen_audio.add(digest)
+        info["id"] = cid
+        usable.append(info)
+    # The budget is on the audio, so drop clips from the end until it fits.
+    while usable and sum(float(u["duration_s"]) for u in usable) > LEARN_MAX_TOTAL_S:
+        dropped = usable.pop()
+        rejected.append({"id": dropped["id"],
+                         "reason": f"clip exceeds the {LEARN_MAX_TOTAL_S:.0f}s learn budget"})
+    total_speech = sum(float(u["report"]["speech_s"]) for u in usable)
+    if total_speech < MIN_TOTAL_SPEECH_S:
+        return {
+            "profile_id": profile_id if isinstance(profile_id, str) else None,
+            "usable_s": round(total_speech, 1),
+            "clips_used": [],
+            "clips_rejected": rejected,
+            "warnings": [f"only {total_speech:.0f}s of usable speech; about {MIN_TOTAL_SPEECH_S:.0f}s is needed for a clone"],
+            "ready_for_clone": False,
+            "reference": None,
+        }
+
+    # Resolve the target: an existing profile is refreshed in place, a new
+    # one is created under a generated id.
+    existing = None
+    if profile_id is not None:
+        if not isinstance(profile_id, str) or not _PID_RE.fullmatch(profile_id):
+            raise KeyError(profile_id)
+        try:
+            existing = get_profile(profile_id)
+        except KeyError as exc:
+            raise KeyError(profile_id) from exc
+        pid = profile_id
+        name = str(existing.get("name") or "Learned voice") if name is None else _check_name(name, exclude_id=pid)
+    else:
+        if not isinstance(name, str) or not name.strip():
+            name = "Learned voice"
+        name = _check_name(name)
+        slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40] or "voice"
+        pid = f"{slug}-{secrets.token_hex(3)}"
+
+    import numpy as np
+    import torch
+
+    takes = [u["speech"] for u in usable]
+    per_take_windows, take_ses, all_windows = [], [], []
+    for t in takes:
+        ws = _embed_windows(_windows(t))
+        per_take_windows.append(ws)
+        take_ses.append(torch.stack(ws).mean(0).cpu())
+        all_windows.extend(ws)
+    se = torch.stack(all_windows).mean(0).cpu()
+    spread = _self_spread(per_take_windows)
+    # Measured from the concatenated speech, not from a take: the pitch a
+    # clone has to land on is the speaker's, not a given recording's.
+    person_f0, pitch_note = None, None
+    try:
+        person_f0 = median_f0(np.concatenate(takes), SR)
+    except Exception as exc:
+        pitch_note = f"pitch could not be measured ({exc}); this clone will not be pitch-corrected"
+        logger.warning(f"[voice_clone] {pitch_note}")
+
+    # An existing profile keeps its identity and any other stored fields;
+    # the clip-derived fields are overwritten by this build.
+    meta = dict(existing) if existing is not None else {}
+    meta["id"] = pid
+    meta["name"] = name
+    if existing is None:
+        meta["created"] = int(time.time())
+    total = sum(len(t) for t in takes) / SR
+    meta["speech_s"] = round(total, 1)
+    meta["recordings"] = [{**u["report"], "prompt_id": u["id"]} for u in usable]
+    meta["warnings"] = sorted(
+        {w for u in usable for w in u["report"]["warnings"]} | ({pitch_note} if pitch_note else set())
+    )
+    meta["engine"] = "openvoice-v2"
+    meta["intraspeaker_spread"] = round(float(spread), 4)
+    meta["take_count"] = len(takes)
+    meta["median_f0_hz"] = round(person_f0, 1) if person_f0 else None
+    # A profile's first usable clip doubles as a Breeze TTS 2 voice reference:
+    # the reference audio (base64) plus the exact words (the clip transcript).
+    ref = usable[0]
+    meta["ref_b64"] = base64.b64encode(_wav_bytes(ref["speech"])).decode("ascii")
+    meta["ref_text"] = ref["transcript"]
+
+    def populate(dirpath: str) -> None:
+        os.makedirs(os.path.join(dirpath, "recordings"), exist_ok=True)
+        for i, t in enumerate(takes, 1):
+            with open(os.path.join(dirpath, "recordings", f"{i:02d}.wav"), "wb") as fh:
+                fh.write(_wav_bytes(t))
+        torch.save(se, os.path.join(dirpath, "se.pt"))
+        torch.save(torch.stack(take_ses), os.path.join(dirpath, "takes.pt"))
+        with open(os.path.join(dirpath, "meta.json"), "w", encoding="utf-8") as fh:
+            json.dump(meta, fh, indent=1)
+
+    _install_profile_dir(pid, populate)
+    logger.info(f"[voice_clone] learned profile from {len(usable)} clips, {total:.0f}s speech")
+    return {
+        "profile_id": pid,
+        "usable_s": round(total, 1),
+        "clips_used": [u["id"] for u in usable],
+        "clips_rejected": rejected,
+        "warnings": meta["warnings"],
+        "ready_for_clone": True,
+        "reference": {
+            "id": pid,
+            "clip_id": ref["id"],
+            "duration_s": round(float(ref["duration_s"]), 1),
+            "source": ref["source"],
+        },
+    }
 
 
 # --------------------------------------------------------------------------- #
