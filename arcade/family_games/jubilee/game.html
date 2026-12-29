@@ -504,7 +504,20 @@
   .invited #jb-own { display: block; width: 100%; margin-top: 12px; }
   .invited #jb-join-block { margin-top: 18px; }
   .invited #jb-join { flex: 1 1 auto !important; min-height: 60px; font-size: 20px; }
-  @media (max-width: 359px) {
+  /* Extra-compact layout for very narrow portrait phones (e.g. 320x640) */
+  @media (max-width: 360px) {
+    #jb-board-wrap { width: min(calc(100vw - 12px), 30dvh, 520px) !important; }
+    #jb-action { min-height: 34px; gap: 3px; }
+    #jb-action .jb-btn { min-height: 32px; padding: 4px 8px; font-size: 11px; }
+    #jb-players { gap: 3px; padding: 1px 2px 1px; }
+    .jb-player { min-width: 100px; padding: 3px 6px 3px 3px; }
+    .jb-player .face { width: 30px; height: 30px; font-size: 16px; }
+    .jb-player .nm { font-size: 10px; max-width: 65px; }
+    .jb-player .cash { font-size: 10px; }
+    #jb-tray { font-size: 10px; }
+    #jb-panel { border-radius: 12px; }
+    #jb-tabs { min-height: 36px; }
+    .jb-tab { min-height: 36px; font-size: 11.5px; padding: 6px 4px; }
     .jb-rulesets.seg .jb-ruleset b { font-size: 12.5px; }
     .jb-rulesets.seg { gap: 5px; }
   }
