@@ -59,17 +59,17 @@ def test__build_rules_explicit_50():
 
 
 def test__build_rules_unlimited_none():
-    """round_limit=None means unlimited (uses preset)."""
-    rules = _build_rules(round_limit=None)
-    # None triggers the preset per ruleset; here ruleset defaults to classic -> 25
-    assert rules["round_limit"] == 25
+    """round_limit=None means unlimited (returns None)."""
+    payload = {"ruleset": "classic", "round_limit": None}
+    rules = jubilee._build_rules(payload)
+    assert rules["round_limit"] is None
 
 
 def test__build_rules_unlimited_explicit_none():
-    """round_limit=None with ruleset specified still uses preset logic."""
-    rules = _build_rules(ruleset="familyfun", round_limit=None)
-    # familyfun preset is 12
-    assert rules["round_limit"] == 12
+    """round_limit=None with ruleset specified still returns None."""
+    payload = {"ruleset": "familyfun", "round_limit": None}
+    rules = jubilee._build_rules(payload)
+    assert rules["round_limit"] is None
 
 
 def test__build_rules_unlimited_zero():
