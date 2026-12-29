@@ -325,6 +325,39 @@ def test_learn_creates_profile_end_to_end(client, learn_env):
     assert any(p["id"] == pid for p in listing["voices"])
 
 
+def test_learn_profile_is_usable_by_api_tts_clone(client, learn_env):
+    """A profile built from learned clips must re-timbres through the existing
+    /api/tts clone path: get_profile and target_se read the real profile dir
+    (meta.json and se.pt written by the learn build); only the synthesis side
+    (Kokoro pipeline, source embedding, converter, pitch) is faked."""
+    from unittest.mock import AsyncMock, Mock, patch
+
+    import test_audio_server_unit as unit
+
+    r = client.post("/api/voices/learn", json={"consent": True, "clips": [_wav_clip_json(8.0, cid=f"c{i}", seed=i) for i in range(4)]})
+    assert r.status_code == 200, r.text
+    pid = r.json()["profile_id"]
+
+    with (
+        patch.object(audio, "_ensure_model", AsyncMock(return_value=unit._pipe(seconds=0.3))),
+        patch.object(audio.voice_clone, "converted_voice_f0", lambda *a, **k: {}),
+        patch.object(audio.voice_clone, "source_se", Mock(return_value=object())),
+        patch.object(audio.voice_clone, "convert", Mock(side_effect=lambda a, *rest: a)),
+        patch.object(audio.voice_clone, "correct_pitch", Mock(side_effect=lambda a, s, t: (a, {"corrected": False}))),
+        patch.object(audio.voice_clone, "clone_similarity", Mock(return_value=None)),
+    ):
+        resp = client.post("/api/tts", json={"text": "One. Two.", "clone": pid, "sentence_pause_s": 0.0})
+    assert resp.status_code == 200, resp.text
+    clone_meta = resp.json()["meta"]["clone"]
+    assert clone_meta["id"] == pid
+    assert clone_meta["tau"] == audio.voice_clone.DEFAULT_TAU
+
+    # The Breeze TTS 2 reference rides along in the voice listing, so a /talk
+    # caller can pass the learned profile's reference audio and exact words on.
+    entry = next(p for p in client.get("/api/voices").json()["voices"] if p["id"] == pid)
+    assert entry["ref_b64"] and entry["ref_text"]
+
+
 # --------------------------------------------------------------------------- #
 # Privacy and atomicity
 # --------------------------------------------------------------------------- #
