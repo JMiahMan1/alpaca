@@ -178,24 +178,33 @@ def test_year_of_jubilee_at_7_14_21_still_finishes_at_25():
     - Match still finishes cleanly at round 25 with highest net worth winning."""
     code, _ = _room(ruleset="classic", round_limit=25, jubilee_year=True)
     room = jubilee._rooms[code]
+    assert room["rules"]["jubilee_year"] is True
+    assert room["rules"]["round_limit"] == 25
 
-    # Manually set turn_counts to simulate reaching rounds 7, 14, 21
     n = len(room["players"])
-    # After 7 full rounds: all players have 7 turns
-    room["turn_counts"] = [7] * n
+    seat = room["turn"]
+    # Simulate completing each full round via _advance_turn, which triggers
+    # Year of Jubilee when the completed round count hits 7/14/21.
+    # All players must have completed the round; advance the last player from
+    # target-1 to target so _full_rounds crosses the boundary.
+    for target in (7, 14, 21):
+        room["turn_counts"] = [target] * n
+        room["turn_counts"][seat] = target - 1
+        room["turn"] = seat
+        room["status"] = "playing"
+        jubilee._advance_turn(room, seat)
+        assert room.get("jubilees") == target // 7
+        assert room.get("last_jubilee") is not None
+        assert room["last_jubilee"]["n"] == target // 7
+        # Jubilee must not end the match before the round limit.
+        assert room["status"] == "playing"
+        assert room.get("result") is None
 
-    # Year of Jubilee should trigger at round 7
-    jubilee._is_over(room)
-    # Since we're at exactly 7 and round_limit is 25, it should not finish
-
-    # Now set to 21
-    room["turn_counts"] = [21] * n
-    jubilee._is_over(room)
-    # Should still not finish at 21 since round_limit is 25
-
-    # Set to 25 - should finish
+    # Finish the 25th round: no extra Jubilee, but the round limit ends the match.
     room["turn_counts"] = [25] * n
+    room["turn"] = seat
     jubilee._is_over(room)
+    assert room.get("jubilees") == 3
     assert room["status"] == "finished"
     assert room["result"] == "round-limit"
     # Winner should be the player with highest net worth

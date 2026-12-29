@@ -3522,6 +3522,7 @@ def _snapshot_unlocked(room: dict[str, Any], player_id: Any = None, stage: bool 
         "phase": room["phase"],
         "rules": dict(room["rules"]),
         "ruleset": room["rules"]["ruleset"],
+        "round_limit": room["rules"].get("round_limit"),
         "pot": int(room["pot"]),
         "round": round_no,
         "match_no": room["match_no"],

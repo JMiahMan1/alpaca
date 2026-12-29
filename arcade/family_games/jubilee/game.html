@@ -1220,6 +1220,7 @@ var state = {
   meSeat: null, busy: false, pollTimer: null,
   endedShown: false, scorePosted: false,
   ruleset: "classic",
+  roundLimitKey: "round_limit_25",
   toggles: { jackpot: false, double_go: false, no_auction: false,
              sword_drill: true, feast: true, jubilee_year: true, kingdom_win: false },
   token: "ark",
@@ -1297,6 +1298,7 @@ $('jb-exit').innerHTML = ui('close');
           rlGrp.querySelectorAll('.jb-toggle').forEach(function (b) { b.classList.remove('on'); });
           var defaultBtn = rlGrp.querySelector('.jb-toggle[data-rule="' + defaultKey + '"]');
           if (defaultBtn) defaultBtn.classList.add('on');
+          state.roundLimitKey = defaultKey;
         }
         renderRulesets(); renderToggles();
       });
@@ -1315,7 +1317,19 @@ $('jb-exit').innerHTML = ui('close');
     var defaultKey = (ruleset === 'familyfun') ? 'round_limit_12' : 'round_limit_25';
     var defaultBtn = rlGrp.querySelector('.jb-toggle[data-rule="' + defaultKey + '"]');
     if (defaultBtn) defaultBtn.classList.add('on');
+    state.roundLimitKey = defaultKey;
   }
+
+  // Round limit selector: mutually exclusive choice stored in state.
+  document.querySelectorAll('#jb-round-limit .jb-toggle').forEach(function (btn) {
+    tap(btn, function () {
+      var grp = $('jb-round-limit');
+      grp.querySelectorAll('.jb-toggle').forEach(function (b) { b.classList.remove('on'); });
+      btn.classList.add('on');
+      state.roundLimitKey = btn.getAttribute('data-rule');
+      kit.haptic(10);
+    });
+  });
 
   var RULE_HELP = {
     jackpot: '🍯 Taxes and fines go into a pot. Rest on the Sabbath to collect it all.',
