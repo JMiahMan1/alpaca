@@ -8,8 +8,22 @@ uses synthetic WAV fixtures built from generated speech-like tones.
 from __future__ import annotations
 
 import base64
+import importlib.util
 import sys
 from pathlib import Path
+
+# The worktree's own .venv carries numpy; make it importable when plain pytest
+# runs without PYTHONPATH (as the supervisor does).
+if importlib.util.find_spec("numpy") is None:
+    _venv_sp = (
+        Path(__file__).resolve().parents[1]
+        / ".venv"
+        / "lib"
+        / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        / "site-packages"
+    )
+    if _venv_sp.is_dir():
+        sys.path.insert(0, str(_venv_sp))
 
 import numpy as np
 import pytest
