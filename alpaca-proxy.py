@@ -9085,13 +9085,30 @@ def _stitch_takes(
         }
 
 
+class _TransientSdTake(HTTPException):
+    """A video take lost to an sd-server restart or eviction (for example a voice or a song
+    took the cards mid-render). The take is worth another try; the finished ones are kept."""
+
+
+#: How many times one lost take is tried again, and the pause that lets sd-server come back.
+_TAKE_MAX_RETRIES = 2
+_TAKE_RETRY_PAUSE_S = 5.0
+
+
 async def _poll_sd_video_job(sd_url: str, job_id: str, headers: dict) -> dict:
     """Follow one native video job until it finishes, fails or is cancelled."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _SD_VIDEO_POLL_MAX_S
     last: dict = {"id": job_id, "status": "queued"}
     while loop.time() < deadline:
-        resp = await client_sd_httpx.get(f"{sd_url}/sdcpp/v1/jobs/{job_id}", headers=headers, timeout=30.0)
+        try:
+            resp = await client_sd_httpx.get(f"{sd_url}/sdcpp/v1/jobs/{job_id}", headers=headers, timeout=30.0)
+        except httpx.TransportError as exc:
+            # sd-server went away mid-render (restarted or evicted for another model).
+            raise _TransientSdTake(status_code=502, detail=f"sd-server went away during the render: {exc.__class__.__name__}") from exc
+        if resp.status_code == 404:
+            # A restarted sd-server no longer knows the job.
+            raise _TransientSdTake(status_code=502, detail="sd-server lost the video job (restarted)")
         if resp.status_code >= 400:
             raise HTTPException(status_code=502, detail=f"sd-server job lookup failed: {resp.text}")
         data = resp.json()
@@ -9102,7 +9119,7 @@ async def _poll_sd_video_job(sd_url: str, job_id: str, headers: dict) -> dict:
             return data
         if status in ("failed", "cancelled", "canceled"):
             reason = data.get("error") or data.get("message") or status
-            raise HTTPException(status_code=502, detail=f"sd-server video job {status}: {reason}")
+            raise _TransientSdTake(status_code=502, detail=f"sd-server video job {status}: {reason}")
         await asyncio.sleep(_SD_VIDEO_POLL_STEP_S)
     raise HTTPException(status_code=504, detail=f"sd-server video job {job_id} did not finish in time ({last.get('status')})")
 
@@ -9309,6 +9326,102 @@ def _persist_take_items(
     return enriched or list(items)
 
 
+def _default_scene_composite_model() -> str:
+    """Return the fastest installed Qwen image-edit model for multi-reference scene composition."""
+    rapid = ""
+    fallback = ""
+    for name, _blob, _meta in iter_all_sd_models():
+        low = name.lower()
+        if "qwen-image-edit" in low:
+            if "rapid" in low:
+                rapid = rapid or name
+            else:
+                fallback = fallback or name
+    return rapid or fallback
+
+
+async def _compose_reference_start_frame(
+    sd_url: str,
+    ref_images: list[str],
+    prompt_text: str,
+    width: int,
+    height: int,
+) -> str | None:
+    """Combine 2+ separate reference photos (people, places, things) into one starting frame.
+
+    Uses the installed Qwen image-edit model via sd-server's ``/v1/images/edits``
+    endpoint entirely in memory so Private Gallery couples can combine separate
+    photos of themselves and a place/setting into one living video instead of
+    morphing one photo into another. Returns a ``data:image/png;base64,...`` URL
+    or ``None`` when no edit model is available or composition fails.
+    """
+    if not client_sd_httpx or len(ref_images) < 2:
+        return None
+    edit_model = _default_scene_composite_model()
+    if not edit_model:
+        return None
+
+    files: list[tuple[str, tuple[str, bytes, str]]] = []
+    for idx, item in enumerate(ref_images[:4]):
+        raw = _decode_image_data(item)
+        if not raw:
+            continue
+        suffix, mime = _guess_container(raw)
+        if mime == "application/octet-stream":
+            suffix, mime = ".png", "image/png"
+        files.append(("image[]", (f"ref-{idx}{suffix}", raw, mime)))
+    if len(files) < 2:
+        return None
+
+    files = normalize_edit_image_parts(files, None)
+    scene_desc = prompt_text.strip() or "all subjects together naturally in the scene"
+    comp_prompt = (
+        "Photorealistic candid still photograph combining the people, places, and elements "
+        f"from the provided reference photos into one cohesive natural scene: {scene_desc}. "
+        "Preserve each person's exact likeness, natural anatomy, realistic lighting, and sharp focus."
+    )
+    data: dict[str, Any] = {
+        "model": edit_model,
+        "prompt": comp_prompt,
+        "size": f"{width}x{height}",
+        "response_format": "b64_json",
+    }
+    fill_image_defaults(data, edit_model, as_text=True)
+    native_params = extract_sd_native_params(data)
+    if await get_sd_capabilities() is not None:
+        data["prompt"] = apply_sd_native_params(str(data.get("prompt", "")), native_params)
+    else:
+        flat, clean_prompt = _flatten_sd_native_params(str(data.get("prompt", "")), native_params)
+        data["prompt"] = clean_prompt
+        for key, value in flat.items():
+            data.setdefault(key, str(value))
+
+    headers = {"Accept": "application/json", "User-Agent": "alpaca-proxy/1.0"}
+    try:
+        await _to_the_end(ensure_sd_model_loaded(edit_model))
+        resp = await make_on_the_cards(
+            lambda: ensure_sd_model_loaded(edit_model),
+            lambda: client_sd_httpx.post(
+                f"{sd_url}/v1/images/edits",
+                data=data,
+                files=files,
+                headers=headers,
+                timeout=httpx.Timeout(600.0, connect=30.0),
+            ),
+            _leave_picture_server,
+        )
+        if resp.status_code >= 400:
+            logger.warning("Multi-ref scene composite returned HTTP %s; falling back to keyframes.", resp.status_code)
+            return None
+        body = resp.json()
+        b64_img = ((body.get("data") or [{}])[0] or {}).get("b64_json") if isinstance(body, dict) else None
+        if isinstance(b64_img, str) and b64_img.strip():
+            return _normalize_media_data_url(b64_img)
+    except Exception as exc:
+        logger.warning("Multi-ref scene composite failed (%r); falling back to keyframes.", exc)
+    return None
+
+
 @app.post("/v1/videos/generations")
 async def generate_videos(request: Request) -> JSONResponse:
     """OpenAI-compatible video generations endpoint.
@@ -9355,7 +9468,6 @@ async def generate_videos(request: Request) -> JSONResponse:
     try:
         my_turn = await sd_execution_lock.acquire()
         await let_people_go_first()
-        await _to_the_end(ensure_sd_model_loaded(requested_model))
 
         # Keep prompt clean natural language: strip any stray <sd_cpp_extra_args> block
         # because /sdcpp/v1/vid_gen passes prompt directly to Gemma-4 and would otherwise
@@ -9410,15 +9522,39 @@ async def generate_videos(request: Request) -> JSONResponse:
         if len(keyframes) == 1 and not init_image:
             init_image = keyframes[0]
 
+        default_w = int(video_defaults.get("width") or (768 if is_ltx else 512))
+        default_h = int(video_defaults.get("height") or 512)
+        explicit_size = payload.get("size") or payload.get("resolution")
+        if payload.get("width") and payload.get("height"):
+            width, height = int(payload["width"]), int(payload["height"])
+        elif explicit_size:
+            size_w, size_h = _parse_size_wh(explicit_size, default_w, default_h)
+            width = int(payload.get("width") or size_w)
+            height = int(payload.get("height") or size_h)
+        else:
+            first_photo = init_image or (keyframes[0] if keyframes else (ref_images[0] if ref_images else None))
+            width, height = _aspect_matched_video_size(first_photo, default_w, default_h)
+
         # LTX-2.5 image-to-video uses init_image (and optional end_image), not ref_images.
-        # Map caller ref_images to init_image (1 photo) or ordered keyframes (2+ photos)
-        # so the generated video actually animates the chosen photo(s) rather than running T2V.
+        # For 1 ref photo -> direct init_image animation.
+        # For 2+ ref photos in reference mode -> composite them into one cohesive
+        # starting scene (people + places + things) via Qwen image-edit first so
+        # subjects appear together instead of morphing into each other.
+        caller_mode = str(payload.get("mode") or "reference").strip().lower()
         if is_ltx and ref_images and not init_image and not keyframes:
             if len(ref_images) == 1:
                 init_image = ref_images[0]
+            elif caller_mode == "reference":
+                composed = await _compose_reference_start_frame(sd_url, ref_images, prompt_text, width, height)
+                if composed:
+                    init_image = composed
+                else:
+                    keyframes = list(ref_images)
             else:
                 keyframes = list(ref_images)
             ref_images = []
+
+        await _to_the_end(ensure_sd_model_loaded(requested_model))
 
         # Plan stitch segments before deriving per-segment frames so total
         # duration_seconds is divided across segments instead of multiplying it.
@@ -9439,19 +9575,6 @@ async def generate_videos(request: Request) -> JSONResponse:
         else:
             default_frames = int(video_defaults.get("video_frames") or (49 if is_ltx else 33))
             video_frames = _snap_video_frames(default_frames, is_ltx)
-
-        default_w = int(video_defaults.get("width") or (768 if is_ltx else 512))
-        default_h = int(video_defaults.get("height") or 512)
-        explicit_size = payload.get("size") or payload.get("resolution")
-        if payload.get("width") and payload.get("height"):
-            width, height = int(payload["width"]), int(payload["height"])
-        elif explicit_size:
-            size_w, size_h = _parse_size_wh(explicit_size, default_w, default_h)
-            width = int(payload.get("width") or size_w)
-            height = int(payload.get("height") or size_h)
-        else:
-            first_photo = init_image or (keyframes[0] if keyframes else (ref_images[0] if ref_images else None))
-            width, height = _aspect_matched_video_size(first_photo, default_w, default_h)
 
         # Build native sd-server /sdcpp/v1/vid_gen payload.
         # Do NOT send "model" as a string: sd-server validates "model" as a model_config object
@@ -9515,7 +9638,7 @@ async def generate_videos(request: Request) -> JSONResponse:
             "background without warping or sudden jumps."
         )
 
-        async def _one_take(segment: dict) -> tuple[list[dict], dict]:
+        async def _attempt_take(segment: dict) -> tuple[list[dict], dict]:
             """Submit one vid_gen job and follow it to a finished result."""
             take = dict(native_payload)
             seg_prompt = prompt_text
@@ -9543,7 +9666,8 @@ async def generate_videos(request: Request) -> JSONResponse:
             )
             if resp.status_code >= 400:
                 logger.error(f"sd-server error {resp.status_code}: {resp.text}")
-                raise HTTPException(status_code=502, detail=f"sd-server error: {resp.text}")
+                error_cls = _TransientSdTake if resp.status_code >= 500 else HTTPException
+                raise error_cls(status_code=502, detail=f"sd-server error: {resp.text}")
             answer = resp.json() or {}
             job_id = answer.get("id") or answer.get("job_id") or answer.get("task_id")
             status = str(answer.get("status", "")).lower()
@@ -9553,6 +9677,27 @@ async def generate_videos(request: Request) -> JSONResponse:
             if not items:
                 raise HTTPException(status_code=502, detail="sd-server returned no video or frames")
             return items, answer
+
+        async def _one_take(segment: dict) -> tuple[list[dict], dict]:
+            """One take, tried again when sd-server was restarted or evicted underneath it.
+
+            Only the lost take is redone: takes that already finished stay finished, so a
+            long multi-photo render survives a voice or a song borrowing the cards.
+            """
+            for attempt in range(_TAKE_MAX_RETRIES + 1):
+                try:
+                    return await _attempt_take(segment)
+                except (_TransientSdTake, httpx.TransportError) as exc:
+                    if attempt >= _TAKE_MAX_RETRIES:
+                        raise
+                    logger.warning(
+                        "Video take lost (%s); trying it again (%d of %d) once sd-server is back.",
+                        exc.__class__.__name__,
+                        attempt + 1,
+                        _TAKE_MAX_RETRIES,
+                    )
+                    await asyncio.sleep(_TAKE_RETRY_PAUSE_S)
+            raise HTTPException(status_code=502, detail="sd-server video take failed")
 
         try:
             takes = [await _one_take(segment) for segment in segments]

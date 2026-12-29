@@ -1678,3 +1678,119 @@ def test_multi_keyframe_divides_duration_and_adds_continuity_cue(proxy_client, p
     body = resp.json()
     assert "url" not in body["data"][0]
     assert "filename" not in body["data"][0]
+
+
+def test_lost_take_is_retried_and_finished_takes_are_kept(proxy_client, proxy, monkeypatch, tmp_path):
+    """sd-server evicted mid-take (a voice or song took the cards): only that take is redone."""
+    import httpx
+
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+    monkeypatch.setattr(proxy, "video_clips_dir", lambda: clips_dir)
+    monkeypatch.setattr(proxy, "ensure_sd_model_loaded", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy, "let_people_go_first", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy, "register_active_request", MagicMock())
+    monkeypatch.setattr(proxy, "complete_active_request", MagicMock())
+    monkeypatch.setattr(proxy, "_video_profile_info", lambda _m: ({"fps": 24, "width": 768, "height": 512}, True))
+    monkeypatch.setattr(proxy, "_TAKE_RETRY_PAUSE_S", 0.0)
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+    monkeypatch.setattr(proxy.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(proxy, "stitch_video_files", lambda _paths, out: (out.write_bytes(fake_mp4), out)[1])
+
+    posts = {"n": 0}
+
+    async def _flaky_post(url, **kwargs):
+        posts["n"] += 1
+        # Take 1 ok, take 2 loses the server once, then succeeds.
+        if posts["n"] == 2:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"data": [{"b64_json": base64.b64encode(fake_mp4).decode("ascii")}]}
+        return resp
+
+    client = MagicMock()
+    client.post = AsyncMock(side_effect=_flaky_post)
+    client.get = AsyncMock()
+    monkeypatch.setattr(proxy, "client_sd_httpx", client)
+
+    px = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "keyframes",
+            "prompt": "Smooth transition",
+            "keyframes": [px, px, px],
+            "duration_seconds": 4,
+            "ephemeral": True,
+        },
+    )
+    assert resp.status_code == 200
+    # 2 segments: take 1 once, take 2 twice (one lost + one retry) = 3 posts; take 1 was NOT redone.
+    assert posts["n"] == 3
+
+
+def test_multi_ref_reference_mode_composites_people_and_place_before_ltx(proxy_client, proxy, monkeypatch, tmp_path):
+    """2+ ref_images in reference mode composite into one starting scene via Qwen image-edit before LTX-2.5."""
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+    monkeypatch.setattr(proxy, "video_clips_dir", lambda: clips_dir)
+    loaded_models: list[str] = []
+
+    async def _fake_load(model_name):
+        loaded_models.append(model_name)
+
+    monkeypatch.setattr(proxy, "ensure_sd_model_loaded", _fake_load)
+    monkeypatch.setattr(proxy, "let_people_go_first", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy, "register_active_request", MagicMock())
+    monkeypatch.setattr(proxy, "complete_active_request", MagicMock())
+    monkeypatch.setattr(proxy, "_video_profile_info", lambda _m: ({"fps": 24, "width": 768, "height": 512}, True))
+    monkeypatch.setattr(proxy, "_default_scene_composite_model", lambda: "qwen-image-edit-rapid-aio:q4_k")
+    monkeypatch.setattr(proxy, "get_sd_capabilities", AsyncMock(return_value=None))
+
+    fake_png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    composed_b64 = base64.b64encode(fake_png).decode("ascii")
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+
+    calls: list[tuple[str, dict]] = []
+
+    async def _fake_post(url, **kwargs):
+        calls.append((url, kwargs))
+        resp = MagicMock()
+        resp.status_code = 200
+        if url.endswith("/v1/images/edits"):
+            resp.json.return_value = {"data": [{"b64_json": composed_b64}]}
+        else:
+            resp.json.return_value = {"data": [{"b64_json": base64.b64encode(fake_mp4).decode("ascii")}]}
+        return resp
+
+    client = MagicMock()
+    client.post = AsyncMock(side_effect=_fake_post)
+    client.get = AsyncMock()
+    monkeypatch.setattr(proxy, "client_sd_httpx", client)
+
+    px = "data:image/png;base64," + composed_b64
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "reference",
+            "prompt": "Walking hand in hand along the mountain trail",
+            "ref_images": [px, px, px],
+            "duration_seconds": 4,
+            "ephemeral": True,
+        },
+    )
+    assert resp.status_code == 200
+    assert len(calls) == 2
+    assert calls[0][0].endswith("/v1/images/edits")
+    assert len(calls[0][1]["files"]) == 3
+    assert calls[1][0].endswith("/sdcpp/v1/vid_gen")
+    vid_payload = calls[1][1]["json"]
+    assert vid_payload["init_image"] == f"data:image/png;base64,{composed_b64}"
+    assert "end_image" not in vid_payload
+    assert loaded_models == ["qwen-image-edit-rapid-aio:q4_k", "ltx-2.5-22b-distilled:q4_k_m"]
+    assert list(clips_dir.iterdir()) == []
