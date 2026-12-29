@@ -532,6 +532,34 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
             )
         base_sha = result.stdout.strip()
 
+    # Validate the resolved base_sha names a real commit that is an ancestor of
+    # the worktree HEAD: an invalid base must fail fast at submission instead of
+    # looping forever in verification (BUG 1). Applies to explicit values too.
+    base_exists = subprocess.run(
+        ["git", "cat-file", "-e", f"{base_sha}^{{commit}}"],
+        cwd=str(worktree), capture_output=True, text=True, timeout=10,
+    )
+    if base_exists.returncode != 0:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"base_sha {base_sha[:12]} is not a commit in worktree {worktree}: "
+                "it must name an existing commit before the job is queued"
+            ),
+        )
+    base_ancestor = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", base_sha, "HEAD"],
+        cwd=str(worktree), capture_output=True, text=True, timeout=10,
+    )
+    if base_ancestor.returncode != 0:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"base_sha {base_sha[:12]} is not an ancestor of HEAD in worktree {worktree}: "
+                "the base must be a commit the branch descends from"
+            ),
+        )
+
     return RunRequest(
         brief_path=str(path),
         worktree=str(worktree),
