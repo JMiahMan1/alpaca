@@ -886,6 +886,8 @@
   .jb-deed .band { display: block; height: auto; border: 0; margin: 0; border-radius: 0; padding: 7px 10px; font-size: 13.5px; font-weight: 900; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,.45); }
   .jb-deed .meta { display: flex; justify-content: space-between; gap: 6px; padding: 7px 10px 8px; font-size: 12px; font-weight: 800; color: #4b3b78; }
   .jb-deed .mtag { color: #b91c1c; display: inline-flex; align-items: center; gap: 3px; } .jb-deed .mtag .jb-ui { width: 12px; height: 12px; }
+  .jb-deed .jb-deed-built { display: inline-flex; align-items: center; gap: 4px; }
+  .jb-deed .jb-deed-ic { display: inline-flex; } .jb-deed .jb-deed-ic svg { display: block; }
   .jb-deed.mortgaged { opacity: .7; }
   .jb-empty { padding: 14px; border-radius: 12px; border: 1px dashed var(--line); color: #cbb9ff; font-weight: 700; font-size: 13.5px; line-height: 1.45; }
   /* Four or more beside the board: two in a row, so a name stays in one piece. */
@@ -2177,6 +2179,23 @@ $('jb-exit').innerHTML = ui('close');
       '</svg>';
     return out;
   }
+  /* One small House or Hotel mark for a deed card: a hotel for five, a house
+     for one to four, nothing for an empty street. */
+  function deedHouseIcon(n) {
+    if (!n) return '';
+    if (n === 5) {
+      return '<span class="jb-deed-ic" aria-hidden="true"><svg class="house-icon hotel-icon" viewBox="0 0 24 24" width="12" height="12">'
+        + '<path d="M0 -10 L12 -4 L12 10 L-12 10 Z" fill="#991b1b" stroke="#7f1d1d" stroke-width="0.8"/>'
+        + '<path d="M0 -10 L12 -4 L-12 -4" fill="#dc2626" stroke="#7f1d1d" stroke-width="0.5"/>'
+        + '<rect x="-5" y="0" width="10" height="6" fill="#fbbf24" stroke="#b45309" stroke-width="0.5"/>'
+        + '</svg></span>';
+    }
+    return '<span class="jb-deed-ic" aria-hidden="true"><svg class="house-icon" viewBox="0 0 24 24" width="12" height="12">'
+      + '<path d="M0 -8 L8 -2 L8 8 L-8 8 Z" fill="#057854" stroke="#0f172a" stroke-width="0.8"/>'
+      + '<path d="M0 -8 L8 -2 L-8 -2" fill="#22c55e" stroke="#0f172a" stroke-width="0.5"/>'
+      + '<rect x="-3" y="1" width="6" height="4" fill="#fef08a" stroke="#b45309" stroke-width="0.5"/>'
+      + '</svg></span>';
+  }
   function manageRow(sp) {
     var room = state.room, you = (room && room.you) || {};
     var why = you.build && Object.prototype.hasOwnProperty.call(you.build, String(sp.i)) ? you.build[String(sp.i)] : null;
@@ -2482,7 +2501,7 @@ $('jb-exit').innerHTML = ui('close');
       var rent = sp.kind === 'street' && sp.rents ? 'Rent $' + fmt(sp.rents[Math.min(sp.houses || 0, 5)]) : '';
       html += '<button class="jb-deed' + (sp.mortgaged ? ' mortgaged' : '') + '" data-deed="' + sp.i + '">'
         + '<span class="band" style="background:' + spaceColor(sp) + '">' + esc(sp.name) + '</span>'
-        + '<span class="meta"><span>' + built + '</span>' + (sp.mortgaged ? '<span class="mtag">' + ui('lock') + ' Mortgaged</span>' : rent ? '<span>' + rent + '</span>' : '') + '</span></button>';
+        + '<span class="meta"><span class="jb-deed-built">' + deedHouseIcon(sp.houses || 0) + '<span>' + built + '</span></span>' + (sp.mortgaged ? '<span class="mtag">' + ui('lock') + ' Mortgaged</span>' : rent ? '<span>' + rent + '</span>' : '') + '</span></button>';
     });
     return html + '</div><div class="jb-bankline">Bank: ' + fmt(room.bank_houses) + ' houses · ' + fmt(room.bank_hotels) + ' hotels left</div>' + tableTalk();
   }

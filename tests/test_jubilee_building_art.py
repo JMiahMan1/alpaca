@@ -19,19 +19,27 @@ def _page_text(path: Path) -> str:
 
 
 def _find_function(content: str, name: str) -> str:
-    """Extract a function definition and its body from JavaScript."""
-    # Look for: function name(args) { ... }
-    # Use a simple pattern that matches the function and its content
-    pattern = r"function\s+" + re.escape(name) + r"\s*\([^)]*\)\s*\{([^{}]*+(?:\{[^{}]*+\})*[^{}]*)+\)"
-    match = re.search(pattern, content)
-    if match:
-        return match.group(0)
-    # Fallback: try simpler pattern
-    pattern = r"function\s+" + re.escape(name) + r"\s*\([^)]*\)\s*\{[^}]*\}"
-    match = re.search(pattern, content, re.DOTALL)
-    if match:
-        return match.group(0)
-    raise AssertionError(f"function {name} not found")
+    """Extract a named function and its body, counting braces and skipping strings."""
+    start = re.search(r"function\s+" + re.escape(name) + r"\s*\([^)]*\)\s*\{", content)
+    assert start, f"function {name} not found"
+    i, depth, quote = start.end() - 1, 0, None
+    while i < len(content):
+        ch = content[i]
+        if quote:
+            if ch == "\\":
+                i += 1
+            elif ch == quote:
+                quote = None
+        elif ch in "'\"`":
+            quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return content[start.start():i + 1]
+        i += 1
+    raise AssertionError(f"function {name} was never closed")
 
 
 class TestHouseSvgInGameHtml:
@@ -100,6 +108,22 @@ class TestHouseDotsSvg:
         func = _find_function(content, "houseDots")
         assert 'viewBox="0 0 24 24"' in func, "houseDots icons should have proper viewBox"
         assert 'width="12" height="12"' in func, "houseDots icons should have proper dimensions"
+
+
+class TestDeedCardIcons:
+    """Tests for compact House/Hotel icons on the Properties/Lands deed cards."""
+
+    def test_deedHouseIcon_renders_hotel_and_house_svg(self):
+        content = _page_text(GAME_PAGE)
+        func = _find_function(content, "deedHouseIcon")
+        assert '<svg class="house-icon hotel-icon"' in func, "deedHouseIcon should render a hotel SVG"
+        assert '<svg class="house-icon"' in func, "deedHouseIcon should render a house SVG"
+        assert "#991b1b" in func and "#057854" in func, "deedHouseIcon should use hotel and house colors"
+
+    def test_renderPropTab_uses_deedHouseIcon(self):
+        content = _page_text(GAME_PAGE)
+        func = _find_function(content, "renderPropTab")
+        assert "deedHouseIcon(" in func, "deed cards should show the compact House/Hotel icon"
 
 
 class TestDropHouseInTvHtml:
@@ -171,6 +195,6 @@ class TestSvgSyntaxError:
         content = _page_text(GAME_PAGE)
         func = _find_function(content, "houseDots")
         # Count svg tags
-        open_svg = func.count('<svg class="house-icon"')
+        open_svg = func.count("<svg")
         close_svg = func.count("</svg>")
         assert open_svg == close_svg, f"Unmatched <svg> tags in houseDots: {open_svg} open, {close_svg} close"
