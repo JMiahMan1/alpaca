@@ -2485,7 +2485,10 @@ def _replay_record(req: dict) -> dict:
     Keeping only these fields is the point: the response body and the image
     blobs are megabytes and are never read back by the resubmit path.
     """
-    return {k: req[k] for k in _RESUBMIT_FIELDS if k in req}
+    out = {k: req[k] for k in _RESUBMIT_FIELDS if k in req}
+    if isinstance(out.get("prompt"), str):
+        out["prompt"] = sanitize_prompt(out["prompt"])
+    return out
 
 
 def _remember_for_resubmit(request_id: str, req: dict) -> None:
@@ -2514,10 +2517,13 @@ def _for_persistence(req: dict) -> dict:
     how many tokens, and whether it failed. The count is kept so the record
     still says an image was produced.
     """
-    images = req.get("images")
+    out = dict(req)
+    if isinstance(out.get("prompt"), str):
+        out["prompt"] = sanitize_prompt(out["prompt"])
+    images = out.get("images")
     if not images:
-        return dict(req)
-    out = {k: v for k, v in req.items() if k != "images"}
+        return out
+    out = {k: v for k, v in out.items() if k != "images"}
     out["image_count"] = len(images)
     return out
 
@@ -2664,7 +2670,50 @@ def sanitize_prompt(text: str) -> str:
         r'\1 = "[REDACTED]"',
         text,
     )
+    # 3. Inline media data URLs: never keep base64 image/video payloads in history.
+    text = re.sub(
+        r"data:[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]+",
+        "[image omitted]",
+        text,
+        flags=re.IGNORECASE,
+    )
     return text
+
+
+def _prompt_content_text(content):
+    """Plain, image-free text for request history from OpenAI message content.
+
+    Multimodal content is a list of parts (text plus image_url data URLs); the
+    base64 image bytes must never reach the monitor, resubmit cache or disk.
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                ptype = str(part.get("type") or "").lower()
+                if ptype in ("text", "input_text") and isinstance(part.get("text"), str):
+                    parts.append(part["text"])
+                elif ptype in ("image_url", "input_image", "image") or "image_url" in part:
+                    parts.append("[image]")
+                elif isinstance(part.get("text"), str):
+                    parts.append(part["text"])
+                else:
+                    parts.append("[attachment]")
+            else:
+                parts.append("[attachment]")
+        return " ".join(p for p in parts if p)
+    if isinstance(content, dict):
+        ptype = str(content.get("type") or "").lower()
+        if ptype in ("image_url", "input_image", "image") or "image_url" in content:
+            return "[image]"
+        if isinstance(content.get("text"), str):
+            return content["text"]
+        return "[attachment]"
+    return str(content or "")
 
 
 def register_active_request(
@@ -2683,7 +2732,7 @@ def register_active_request(
         for m in msgs:
             role = m.get("role", "user")
             content = m.get("content", "")
-            formatted_msgs.append(f"{role.upper()}: {content}")
+            formatted_msgs.append(f"{role.upper()}: {_prompt_content_text(content)}")
         prompt_str = "\n".join(formatted_msgs)
     elif "prompt" in payload:
         prompt_str = str(payload["prompt"])
@@ -2749,6 +2798,8 @@ def complete_active_request(
     with active_request_details_lock:
         if request_id in active_request_details:
             req = active_request_details.pop(request_id)
+            if isinstance(req.get("prompt"), str):
+                req["prompt"] = sanitize_prompt(req["prompt"])
             if final_response:
                 req["response"] = final_response
             if final_thinking:
@@ -10470,13 +10521,15 @@ async def admin_requests_clear():
     """Clear recently completed requests buffer (memory + disk)."""
     with active_request_details_lock:
         completed_requests.clear()
+    with resubmittable_requests_lock:
+        resubmittable_requests.clear()
     # Also remove the persisted file so a future restart doesn't reload stale data.
     try:
         if os.path.exists(_COMPLETED_REQUESTS_PATH):
             os.remove(_COMPLETED_REQUESTS_PATH)
     except Exception:
         pass
-    return {"status": "success", "message": "Completed requests history cleared."}
+    return {"status": "success", "message": "Completed requests history and resubmit cache cleared."}
 
 
 @app.delete("/admin/requests/{request_id}")

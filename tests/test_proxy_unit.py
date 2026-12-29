@@ -5870,3 +5870,55 @@ def test_the_penalty_on_repeated_phrases_reaches_the_engine():
     payload = {}
     alpaca_proxy.apply_direct_llama_fields(payload, {"dry_multiplier": 0.8, "dry_allowed_length": 6, "unknown": 1})
     assert payload == {"dry_multiplier": 0.8, "dry_allowed_length": 6}
+
+
+def test_sanitize_prompt_hides_inline_image_data_urls():
+    text = "USER: Describe this. data:image/jpeg;base64,AAAA1234+/= end"
+    cleaned = alpaca_proxy.sanitize_prompt(text)
+    assert cleaned == "USER: Describe this. [image omitted] end"
+    assert "AAAA1234" not in cleaned
+
+
+def test_multimodal_chat_history_and_resubmit_never_store_image_data(history):
+    alpaca_proxy.register_active_request(
+        "vision-1", "qwen3-vl-8b-abliterated:q4-k-m", "openai_chat",
+        {"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Describe this photo."},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA1234+/="}},
+        ]}]},
+    )
+    active_prompt = alpaca_proxy.active_request_details["vision-1"]["prompt"]
+    assert active_prompt == "USER: Describe this photo. [image]"
+    assert "AAAA1234" not in active_prompt
+
+    alpaca_proxy.complete_active_request("vision-1")
+    completed = json.dumps(alpaca_proxy.completed_requests)
+    resubmit = json.dumps(alpaca_proxy.resubmittable_requests)
+    persisted = history.read_text()
+    for stored in (completed, resubmit, persisted):
+        assert "data:image" not in stored
+        assert "AAAA1234" not in stored
+    assert json.loads(persisted)[0]["prompt"] == "USER: Describe this photo. [image]"
+    assert alpaca_proxy.resubmittable_requests["vision-1"]["prompt"] == "USER: Describe this photo. [image]"
+
+
+def test_legacy_image_data_url_prompt_is_redacted_on_persist():
+    record = alpaca_proxy._for_persistence({
+        "request_id": "legacy",
+        "prompt": "old prompt data:image/png;base64,AAAA1234+/= tail",
+    })
+    assert "data:image" not in json.dumps(record)
+    assert "AAAA1234" not in json.dumps(record)
+    assert record["prompt"] == "old prompt [image omitted] tail"
+    assert alpaca_proxy._for_persistence({"request_id": "ok"}) == {"request_id": "ok"}
+
+
+def test_admin_clear_also_clears_resubmit_cache(history):
+    alpaca_proxy.register_active_request("r1", "m", "chat", {"prompt": "hello"})
+    alpaca_proxy.complete_active_request("r1")
+    assert alpaca_proxy.completed_requests and alpaca_proxy.resubmittable_requests
+    result = asyncio.run(alpaca_proxy.admin_requests_clear())
+    assert result["status"] == "success"
+    assert alpaca_proxy.completed_requests == []
+    assert alpaca_proxy.resubmittable_requests == {}
+    assert not history.exists()
