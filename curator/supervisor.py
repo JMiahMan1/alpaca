@@ -1947,7 +1947,13 @@ class Supervisor:
         # worker launches.
         base_sha = (base_sha or "").strip() or None
         if base_sha is None:
-            base_sha = self.git(worktree).head()
+            # Capture the base from the worktree HEAD now, while no worker has
+            # run. A broken or missing worktree leaves base_sha empty and _run
+            # fails it clearly before any worker launches (BUG 1).
+            try:
+                base_sha = self.git(worktree).head()
+            except Exception:
+                base_sha = None
         if base_sha:
             self._validate_base_sha(worktree, base_sha)
         self.store.execute(

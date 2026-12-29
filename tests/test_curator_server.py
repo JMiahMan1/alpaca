@@ -227,9 +227,10 @@ def wait_for(predicate, timeout=5.0):
 @pytest.fixture
 def worktree(tmp_path, monkeypatch):
     root = tmp_path / "worktrees"
-    (root / "repo").mkdir(parents=True)
     monkeypatch.setenv("CURATOR_WORKTREE_ROOTS", str(root))
-    return root / "repo"
+    wt = root / "repo"
+    init_worktree(wt)
+    return wt
 
 
 def job_client(api, tmp_path, runner):
