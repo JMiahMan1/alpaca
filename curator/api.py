@@ -4769,6 +4769,7 @@ class CuratorAPI(WorkTallyMixin, TurnedBackMixin):
                 needs_vision=request.needs_vision,
                 small_fix=request.small_fix,
                 owner_scope=request.owner_scope,
+                base_sha=request.base_sha,
                 step=1,
                 step_size=step_size,
             )

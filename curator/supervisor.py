@@ -1043,6 +1043,20 @@ class GitRepo:
         result = self._git("rev-parse", "HEAD")
         return result.stdout.strip() or None if result.returncode == 0 else None
 
+    def has_commit(self, sha: str) -> bool:
+        """True when ``sha`` names an existing commit object in this repo."""
+        if not sha:
+            return False
+        result = self._git("cat-file", "-e", f"{sha}^{{commit}}")
+        return result.returncode == 0
+
+    def is_ancestor(self, sha: str, ref: str = "HEAD") -> bool:
+        """True when ``sha`` is an ancestor of ``ref`` (or ``ref`` itself)."""
+        if not sha:
+            return False
+        result = self._git("merge-base", "--is-ancestor", sha, ref)
+        return result.returncode == 0
+
     def log_oneline(self, count: int = 5) -> list[str]:
         result = self._git("log", "--oneline", f"-{count}")
         return [line for line in result.stdout.splitlines() if line.strip()] if result.returncode == 0 else []
@@ -1783,6 +1797,26 @@ class Supervisor:
 
         return GitRepo(worktree, subprocess_runner)
 
+    def _validate_base_sha(self, worktree: str, base_sha: str) -> None:
+        """Fail clearly when ``base_sha`` is not a real ancestor commit.
+
+        A base that does not exist, or is not an ancestor of the worktree HEAD,
+        makes every later ``commits_since`` read wrong and the job verify
+        forever. Resolved once here so the error names the worktree and the
+        bad sha instead of surfacing as an endless verification loop.
+        """
+        git = self.git(worktree)
+        if not git.has_commit(base_sha):
+            raise RuntimeError(
+                f"base_sha {base_sha[:12]} is not a commit in the worktree {worktree}: "
+                "it must name an existing commit before the job is queued"
+            )
+        if not git.is_ancestor(base_sha, "HEAD"):
+            raise RuntimeError(
+                f"base_sha {base_sha[:12]} is not an ancestor of the worktree HEAD in {worktree}: "
+                "the base must be a commit the branch descends from"
+            )
+
     # ----------------------------------------------------------------- events
     def emit(self, job_id: str, event_type: str, payload: dict[str, Any] | None = None, *, dedupe: str | None = None) -> None:
         """Persist the event, then project its compatibility line.
@@ -1905,6 +1939,17 @@ class Supervisor:
         resolved_step_size = step_size if step_size is not None else resolve_step_size(self.store)
         if resolved_step_size <= 0:
             raise RuntimeError(f"step_size must be a positive integer, got {resolved_step_size!r}")
+        # Resolve and validate the base commit before the job is queued, so a
+        # worker commit can never become the base on a later attempt (BUG 1).
+        # An explicit base_sha is validated; a missing one is captured from the
+        # worktree HEAD now, while no worker has run. A worktree whose git is
+        # broken leaves base_sha empty and _run fails it clearly before any
+        # worker launches.
+        base_sha = (base_sha or "").strip() or None
+        if base_sha is None:
+            base_sha = self.git(worktree).head()
+        if base_sha:
+            self._validate_base_sha(worktree, base_sha)
         self.store.execute(
             "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
             " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
@@ -2635,10 +2680,35 @@ class Supervisor:
             return {"status": "cancelled"}
         worktree = job["worktree"]
         git = self.git(worktree)
-        base_sha = job.get("base_sha") or git.head()
-        if not job.get("base_sha"):
-            self.store.execute("UPDATE jobs SET base_sha=? WHERE id=?", (base_sha, job_id))
-            job["base_sha"] = base_sha
+        # BUG 1: the base commit is captured and validated at job creation, never
+        # inferred from git.head() here. A later attempt must not persist a
+        # worker commit (or a rebuilt-.git HEAD) as the base, which would make
+        # every commits_since read zero and verify forever. A missing base fails
+        # clearly before any worker launches.
+        base_sha = (job.get("base_sha") or "").strip()
+        if not base_sha:
+            reason = (
+                "job has no base_sha: it was created before the base was captured, "
+                "or the worktree git link is broken; resolve the base at submission"
+            )
+            self._set_state(job_id, "failed")
+            self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "kind": "base_sha_missing"})
+            return {"status": "failed", "reason": reason}
+        own_shas = {
+            str(row["sha"])
+            for row in self.store.fetchall(
+                "SELECT json_extract(payload_json,'$.sha') AS sha FROM job_events"
+                " WHERE job_id=? AND type='COMMIT' AND json_extract(payload_json,'$.sha') IS NOT NULL",
+                (job_id,),
+            )
+            if row["sha"]
+        }
+        if base_sha in own_shas:
+            reason = f"base_sha {base_sha[:12]} is one of this job's own commits; it must predate the worker"
+            self._set_state(job_id, "failed")
+            self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "kind": "base_sha_self_referencing"})
+            return {"status": "failed", "reason": reason}
+        job["base_sha"] = base_sha
         # Conditional, so a cancel that lands right now is not overwritten.
         self.store.execute(
             "UPDATE jobs SET state='running', updated_at=? WHERE id=? AND state NOT IN ('cancelled', 'cancelling')",

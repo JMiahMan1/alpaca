@@ -2626,6 +2626,7 @@ def create_app(
             owner_scope=run.owner_scope,
             harness=run.harness,
             title=run.title,
+            base_sha=run.base_sha,
             step=1,
             step_size=step_size,
         )
