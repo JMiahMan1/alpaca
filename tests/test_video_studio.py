@@ -1907,6 +1907,7 @@ def test_video_lora_rejects_bad_inputs(proxy_client, proxy, monkeypatch, stub_sd
     place = _make_video_lora_folder(tmp_path, monkeypatch, proxy)
     for index in range(5):
         _write_lora(place, f"lora{index}", {"label": f"Lora {index}", "video": True, "models": ["ltx"], "strength": 0.5})
+    _write_lora(place, "wanonly", {"label": "WanOnly", "video": True, "models": ["wan"], "strength": 0.5})
     _mock_sd_client(
         proxy,
         monkeypatch,
@@ -1916,6 +1917,8 @@ def test_video_lora_rejects_bad_inputs(proxy_client, proxy, monkeypatch, stub_sd
     assert proxy_client.post("/v1/videos/generations", json={**base, "lora": ["nope"]}).status_code == 400
     assert proxy_client.post("/v1/videos/generations", json={**base, "lora": ["lora0:9"]}).status_code == 400
     assert proxy_client.post("/v1/videos/generations", json={**base, "lora": ["lora0:notanumber"]}).status_code == 400
+    # Model mismatch.
+    assert proxy_client.post("/v1/videos/generations", json={**base, "lora": ["wanonly"]}).status_code == 400
     # More than four distinct LoRAs at once.
     assert proxy_client.post("/v1/videos/generations", json={**base, "lora": [f"lora{i}" for i in range(5)]}).status_code == 400
 
