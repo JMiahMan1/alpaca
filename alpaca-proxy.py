@@ -9470,6 +9470,11 @@ async def _compose_reference_start_frame(
         "response_format": "b64_json",
     }
     fill_image_defaults(data, edit_model, as_text=True)
+    if "rapid" in str(edit_model).lower():
+        # The rapid model profile is six steps; some name spellings miss the
+        # profile lookup and fall back to 20 steps, which outlives the request.
+        data["steps"] = "6"
+        data["cfg_scale"] = "1"
     native_params = extract_sd_native_params(data)
     if await get_sd_capabilities() is not None:
         data["prompt"] = apply_sd_native_params(str(data.get("prompt", "")), native_params)
@@ -9489,7 +9494,7 @@ async def _compose_reference_start_frame(
                 data=data,
                 files=files,
                 headers=headers,
-                timeout=httpx.Timeout(600.0, connect=30.0),
+                timeout=httpx.Timeout(900.0, connect=30.0),
             ),
             _leave_picture_server,
         )
