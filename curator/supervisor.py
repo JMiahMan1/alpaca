@@ -2044,17 +2044,34 @@ class Supervisor:
     def job(self, job_id: str) -> dict[str, Any] | None:
         return self.store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
 
-    def _set_state(self, job_id: str, state: str) -> None:
-        self.store.execute(
-            "UPDATE jobs SET state=?, updated_at=? WHERE id=?", (state, utc_now_iso(), job_id)
-        )
+    def _set_state(self, job_id: str, state: str, only_from: tuple[str, ...] | None = None) -> bool:
+        """Move a job to *state*; with *only_from*, only if it is still in one of those states.
+
+        A worker reporting a normal transition must pass ``only_from=("running",)``.
+        A watchdog (or a cancel) may have moved the job to needs_human while the
+        worker was finishing its last route; the worker must not overwrite that
+        state and restart a job that was stopped for a human.
+        """
+        if only_from is None:
+            self.store.execute(
+                "UPDATE jobs SET state=?, updated_at=? WHERE id=?", (state, utc_now_iso(), job_id)
+            )
+            changed = True
+        else:
+            marks = ", ".join("?" for _ in only_from)
+            cursor = self.store.execute(
+                f"UPDATE jobs SET state=?, updated_at=? WHERE id=? AND state IN ({marks})",
+                (state, utc_now_iso(), job_id, *only_from),
+            )
+            changed = getattr(cursor, "rowcount", 0) > 0
         # A job that reached a terminal state will never run again: its waiting
         # notes must not keep protecting a provider slot.
-        if state in TERMINAL_STATES and self.leases is not None:
+        if changed and state in TERMINAL_STATES and self.leases is not None:
             try:
                 self.leases.expire_job_notes(job_id)
             except Exception:
                 log.exception("expiring waiting notes for terminal job %s failed", job_id)
+        return changed
 
     def _note_wait(self, job_id: str, group: str, lane: int, priority: int,
                    now_epoch: float | None = None) -> None:
@@ -2703,7 +2720,10 @@ class Supervisor:
         requeues stops a job whose writer never ends.
         """
         retry_after_s = min(REQUEUE_BACKOFF_MAX_S, REQUEUE_BACKOFF_S * 2 ** min(10, self._requeues_after_attempts(job_id)))
-        self._set_state(job_id, "queued")
+        if not self._set_state(job_id, "queued", only_from=("running",)):
+            current = self.job(job_id)
+            state = str(current["state"]) if current is not None else "stopped"
+            return {"status": state, "reason": reason}
         self.emit(
             job_id, "CAPACITY_REQUEUE",
             {"job_id": job_id, "reason": reason, "attempts": 1, "retry_after_s": retry_after_s},
@@ -2722,6 +2742,10 @@ class Supervisor:
                 self._set_state(job_id, "cancelled")
                 self.emit(job_id, "CANCELLED", {"job_id": job_id, "was": "running"})
             return {"status": "cancelled"}
+        if job["state"] in TERMINAL_STATES:
+            # A watchdog, reviewer, or cancel stopped this job after the
+            # dispatcher picked it: never move a terminal job back to running.
+            return {"status": job["state"]}
         worktree = job["worktree"]
         # BUG 1: the base commit is captured and validated at job creation, never
         # inferred from git.head() here. A later attempt must not persist a
@@ -2767,11 +2791,21 @@ class Supervisor:
                 {"job_id": job_id, "reason": reason, "kind": "worktree_preflight_failed"},
             )
             return {"status": "failed", "reason": reason}
-        # Conditional, so a cancel that lands right now is not overwritten.
-        self.store.execute(
-            "UPDATE jobs SET state='running', updated_at=? WHERE id=? AND state NOT IN ('cancelled', 'cancelling')",
+        # Conditional, so a cancel or watchdog escalation that lands right now
+        # is not overwritten (including needs_human and other terminal states).
+        cursor = self.store.execute(
+            "UPDATE jobs SET state='running', updated_at=? WHERE id=? "
+            "AND state NOT IN ('cancelled', 'cancelling', 'needs_human', 'failed', 'done', 'awaiting_review', 'rejected')",
             (utc_now_iso(), job_id),
         )
+        if getattr(cursor, "rowcount", 0) <= 0:
+            current = self.job(job_id)
+            state = str(current["state"]) if current is not None else "stopped"
+            if state == "cancelling":
+                self._set_state(job_id, "cancelled")
+                self.emit(job_id, "CANCELLED", {"job_id": job_id, "was": "running"})
+                return {"status": "cancelled"}
+            return {"status": state}
         self._raise_if_stopped(job_id)
         self.emit(job_id, "JOB_STARTED", {"worktree": worktree, "base_sha": base_sha, "kind": job.get("kind")})
 
@@ -2837,7 +2871,10 @@ class Supervisor:
             worktree_lease = self.leases.acquire_worktree(worktree, job_id)
             if worktree_lease is None:
                 reason = "another job holds the worktree lease"
-                self._set_state(job_id, "failed")
+                if not self._set_state(job_id, "failed", only_from=("running",)):
+                    current = self.job(job_id)
+                    state = str(current["state"]) if current is not None else "stopped"
+                    return {"status": state, "reason": reason}
                 self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
                 return {"status": "failed", "reason": reason}
         if worktree_lease is not None:
@@ -3282,15 +3319,24 @@ class Supervisor:
                         self.router.pause(entry.transport_retries)
                         continue
                     if directive is Directive.STOP:
-                        self._set_state(job_id, "failed")
+                        reason = outcome.terminal.detail or "caller error"
+                        if not self._set_state(job_id, "failed", only_from=("running",)):
+                            current = self.job(job_id)
+                            state = str(current["state"]) if current is not None else "stopped"
+                            return {
+                                "status": state,
+                                "reason": reason,
+                                "attempts": attempts,
+                                "fallthroughs": fallthroughs,
+                            }
                         self.emit(
                             job_id,
                             "FAILED",
-                            {"job_id": job_id, "reason": outcome.terminal.detail or "caller error"},
+                            {"job_id": job_id, "reason": reason},
                         )
                         return {
                             "status": "failed",
-                            "reason": outcome.terminal.detail or "caller error",
+                            "reason": reason,
                             "attempts": attempts,
                             "fallthroughs": fallthroughs,
                         }
@@ -3450,7 +3496,10 @@ class Supervisor:
             # dispatcher re-evaluates it when a lease is released or capacity
             # changes. No leases or pending entries leak: the router released
             # nothing it held, and the worker's finally clears the pending set.
-            self._set_state(job_id, "queued")
+            if not self._set_state(job_id, "queued", only_from=("running",)):
+                current = self.job(job_id)
+                state = str(current["state"]) if current is not None else "stopped"
+                return {"status": state, "attempts": attempts, "fallthroughs": fallthroughs}
             if attempted_routes == 0 and soonest_cooldown_s == float("inf") and not local_waits:
                 # The dispatcher's capacity gate holds the job; no extra wait.
                 reason = "every eligible route was at capacity; requeued without an attempt"
@@ -3488,8 +3537,11 @@ class Supervisor:
                 "fallthroughs": fallthroughs,
                 "retry_after_s": retry_after_s,
             }
-        self._set_state(job_id, "failed")
         reason = "every eligible route recorded a terminal outcome"
+        if not self._set_state(job_id, "failed", only_from=("running",)):
+            current = self.job(job_id)
+            state = str(current["state"]) if current is not None else "stopped"
+            return {"status": state, "reason": reason, "attempts": attempts, "fallthroughs": fallthroughs}
         self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason})
         return {"status": "failed", "reason": reason, "attempts": attempts, "fallthroughs": fallthroughs}
 

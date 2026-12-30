@@ -2485,7 +2485,10 @@ def _replay_record(req: dict) -> dict:
     Keeping only these fields is the point: the response body and the image
     blobs are megabytes and are never read back by the resubmit path.
     """
-    return {k: req[k] for k in _RESUBMIT_FIELDS if k in req}
+    out = {k: req[k] for k in _RESUBMIT_FIELDS if k in req}
+    if isinstance(out.get("prompt"), str):
+        out["prompt"] = sanitize_prompt(out["prompt"])
+    return out
 
 
 def _remember_for_resubmit(request_id: str, req: dict) -> None:
@@ -2514,10 +2517,13 @@ def _for_persistence(req: dict) -> dict:
     how many tokens, and whether it failed. The count is kept so the record
     still says an image was produced.
     """
-    images = req.get("images")
+    out = dict(req)
+    if isinstance(out.get("prompt"), str):
+        out["prompt"] = sanitize_prompt(out["prompt"])
+    images = out.get("images")
     if not images:
-        return dict(req)
-    out = {k: v for k, v in req.items() if k != "images"}
+        return out
+    out = {k: v for k, v in out.items() if k != "images"}
     out["image_count"] = len(images)
     return out
 
@@ -2664,7 +2670,50 @@ def sanitize_prompt(text: str) -> str:
         r'\1 = "[REDACTED]"',
         text,
     )
+    # 3. Inline media data URLs: never keep base64 image/video payloads in history.
+    text = re.sub(
+        r"data:[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]+",
+        "[image omitted]",
+        text,
+        flags=re.IGNORECASE,
+    )
     return text
+
+
+def _prompt_content_text(content):
+    """Plain, image-free text for request history from OpenAI message content.
+
+    Multimodal content is a list of parts (text plus image_url data URLs); the
+    base64 image bytes must never reach the monitor, resubmit cache or disk.
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                ptype = str(part.get("type") or "").lower()
+                if ptype in ("text", "input_text") and isinstance(part.get("text"), str):
+                    parts.append(part["text"])
+                elif ptype in ("image_url", "input_image", "image") or "image_url" in part:
+                    parts.append("[image]")
+                elif isinstance(part.get("text"), str):
+                    parts.append(part["text"])
+                else:
+                    parts.append("[attachment]")
+            else:
+                parts.append("[attachment]")
+        return " ".join(p for p in parts if p)
+    if isinstance(content, dict):
+        ptype = str(content.get("type") or "").lower()
+        if ptype in ("image_url", "input_image", "image") or "image_url" in content:
+            return "[image]"
+        if isinstance(content.get("text"), str):
+            return content["text"]
+        return "[attachment]"
+    return str(content or "")
 
 
 def register_active_request(
@@ -2683,7 +2732,7 @@ def register_active_request(
         for m in msgs:
             role = m.get("role", "user")
             content = m.get("content", "")
-            formatted_msgs.append(f"{role.upper()}: {content}")
+            formatted_msgs.append(f"{role.upper()}: {_prompt_content_text(content)}")
         prompt_str = "\n".join(formatted_msgs)
     elif "prompt" in payload:
         prompt_str = str(payload["prompt"])
@@ -2749,6 +2798,8 @@ def complete_active_request(
     with active_request_details_lock:
         if request_id in active_request_details:
             req = active_request_details.pop(request_id)
+            if isinstance(req.get("prompt"), str):
+                req["prompt"] = sanitize_prompt(req["prompt"])
             if final_response:
                 req["response"] = final_response
             if final_thinking:
@@ -9346,39 +9397,70 @@ async def _compose_reference_start_frame(
     prompt_text: str,
     width: int,
     height: int,
+    face_profiles: list[list[str]] | None = None,
 ) -> str | None:
     """Combine 2+ separate reference photos (people, places, things) into one starting frame.
 
     Uses the installed Qwen image-edit model via sd-server's ``/v1/images/edits``
     endpoint entirely in memory so Private Gallery couples can combine separate
     photos of themselves and a place/setting into one living video instead of
-    morphing one photo into another. Returns a ``data:image/png;base64,...`` URL
-    or ``None`` when no edit model is available or composition fails.
+    morphing one photo into another. When ``face_profiles`` is given (two spouse
+    groups of 1-4 photos each), the profile face photos are added as ``face``
+    reference images so the composed frame keeps both spouses' likenesses; only
+    the two provided profile groups supply face identity. Returns a
+    ``data:image/png;base64,...`` URL or ``None`` when no edit model is available
+    or composition fails.
     """
-    if not client_sd_httpx or len(ref_images) < 2:
+    if not client_sd_httpx:
         return None
     edit_model = _default_scene_composite_model()
     if not edit_model:
         return None
 
+    # Qwen image-edit reads a small set of references per call. Cap the total so
+    # the couple's two spouse groups plus the scene references stay bounded.
+    _MAX_COMPOSITE_IMAGES = 4
     files: list[tuple[str, tuple[str, bytes, str]]] = []
-    for idx, item in enumerate(ref_images[:4]):
+    roles: list[str] = []
+
+    def _add_image(item: str, role: str) -> None:
+        if len(files) >= _MAX_COMPOSITE_IMAGES:
+            return
         raw = _decode_image_data(item)
         if not raw:
-            continue
+            return
         suffix, mime = _guess_container(raw)
         if mime == "application/octet-stream":
             suffix, mime = ".png", "image/png"
-        files.append(("image[]", (f"ref-{idx}{suffix}", raw, mime)))
+        files.append((f"image__{role}", (f"ref-{len(files)}{suffix}", raw, mime)))
+        roles.append(role)
+
+    for idx, item in enumerate(ref_images[:3]):
+        _add_image(item, "person" if idx == 0 else "scene")
+
+    # Face profiles: only the two spouse groups supply face identity references.
+    if face_profiles:
+        for group in face_profiles[:2]:
+            if isinstance(group, list) and group:
+                _add_image(group[0], "face")
+
     if len(files) < 2:
         return None
 
-    files = normalize_edit_image_parts(files, None)
+    files = normalize_edit_image_parts(files, roles)
+    face_clause = ""
+    if face_profiles:
+        face_clause = (
+            " Two face reference photos name the people whose likenesses must be "
+            "preserved exactly; render each face as in the profile photos and keep "
+            "hair, clothes, and background untouched."
+        )
     scene_desc = prompt_text.strip() or "all subjects together naturally in the scene"
     comp_prompt = (
         "Photorealistic candid still photograph combining the people, places, and elements "
         f"from the provided reference photos into one cohesive natural scene: {scene_desc}. "
         "Preserve each person's exact likeness, natural anatomy, realistic lighting, and sharp focus."
+        + face_clause
     )
     data: dict[str, Any] = {
         "model": edit_model,
@@ -9440,6 +9522,19 @@ async def generate_videos(request: Request) -> JSONResponse:
         payload = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON payload.") from None
+
+    # Decode and validate optional face_profiles up front, before any model or
+    # slot work, so malformed input fails fast (400) without touching the GPU.
+    face_profiles = payload.get("face_profiles")
+    if face_profiles is not None:
+        if not isinstance(face_profiles, list) or len(face_profiles) > 2:
+            raise HTTPException(status_code=400, detail="face_profiles must be a list of up to 2 spouse groups")
+        for group in face_profiles:
+            if not isinstance(group, list) or len(group) == 0 or len(group) > 4:
+                raise HTTPException(status_code=400, detail="each face_profile group must contain 1-4 images")
+            for img in group:
+                if not _normalize_media_data_url(img):
+                    raise HTTPException(status_code=400, detail="invalid image data in face_profiles")
 
     # 1. Resolve model and LoRAs (never run fill_image_defaults on video models,
     #    which would inject image-model step counts into the video prompt).
@@ -9545,7 +9640,10 @@ async def generate_videos(request: Request) -> JSONResponse:
             if len(ref_images) == 1:
                 init_image = ref_images[0]
             elif caller_mode == "reference":
-                composed = await _compose_reference_start_frame(sd_url, ref_images, prompt_text, width, height)
+                composed = await _compose_reference_start_frame(
+                    sd_url, ref_images, prompt_text, width, height,
+                    face_profiles=face_profiles,
+                )
                 if composed:
                     init_image = composed
                 else:
@@ -9553,6 +9651,18 @@ async def generate_videos(request: Request) -> JSONResponse:
             else:
                 keyframes = list(ref_images)
             ref_images = []
+
+        # With face profiles supplied, fold the couple's profile faces into the
+        # LTX starting frame/keyframes before animation so the generated motion
+        # keeps both spouses' likenesses. Composition is best-effort: on failure
+        # or when unavailable the keyframes are used untouched (current behavior).
+        if face_profiles and is_ltx and keyframes and not init_image:
+            composed = await _compose_reference_start_frame(
+                sd_url, [keyframes[0]], prompt_text, width, height,
+                face_profiles=face_profiles,
+            )
+            if composed:
+                keyframes[0] = composed
 
         await _to_the_end(ensure_sd_model_loaded(requested_model))
 
@@ -10411,13 +10521,15 @@ async def admin_requests_clear():
     """Clear recently completed requests buffer (memory + disk)."""
     with active_request_details_lock:
         completed_requests.clear()
+    with resubmittable_requests_lock:
+        resubmittable_requests.clear()
     # Also remove the persisted file so a future restart doesn't reload stale data.
     try:
         if os.path.exists(_COMPLETED_REQUESTS_PATH):
             os.remove(_COMPLETED_REQUESTS_PATH)
     except Exception:
         pass
-    return {"status": "success", "message": "Completed requests history cleared."}
+    return {"status": "success", "message": "Completed requests history and resubmit cache cleared."}
 
 
 @app.delete("/admin/requests/{request_id}")

@@ -69,7 +69,6 @@ def test_needs_review_stops_retrying_terminal_skips_and_backs_off_full_reviewers
     for jid, ev_type, payload in (
         ("job_skip", "AI_REVIEW_SKIPPED", {"reason": "newer_job_exists"}),
         ("job_left", "AI_REVIEW_LEFT", {"rounds": 6}),
-        ("job_unread", "AI_REVIEW_FALLBACK", {"reason": "unreadable"}),
     ):
         store.execute(
             "INSERT INTO jobs (id, state, worktree, created_at, updated_at) VALUES (?, 'awaiting_review', '/tmp', ?, ?)",
@@ -78,6 +77,16 @@ def test_needs_review_stops_retrying_terminal_skips_and_backs_off_full_reviewers
         store.append_event(jid, "ATTEMPT_STARTED", {"route_id": "r1"})
         store.append_event(jid, ev_type, payload)
         assert self_recovery.needs_review(store, {"id": jid, "updated_at": old}, now) is False
+
+    # An unreadable review fallback is retried (the review itself fails a job it cannot read).
+    jid = "job_unread"
+    store.execute(
+        "INSERT INTO jobs (id, state, worktree, created_at, updated_at) VALUES (?, 'awaiting_review', '/tmp', ?, ?)",
+        (jid, old, old),
+    )
+    store.append_event(jid, "ATTEMPT_STARTED", {"route_id": "r1"})
+    store.append_event(jid, "AI_REVIEW_FALLBACK", {"reason": "unreadable"})
+    assert self_recovery.needs_review(store, {"id": jid, "updated_at": old}, now) is True
 
     # Backoff on repeated "reviewers full" prevents 60s head-of-line spin.
     jid = "job_full"

@@ -82,6 +82,14 @@ The dashboard's speech and music panel. Each half pairs a lifelike engine with a
 - `identify` scores the **best single window**, not the mean (half a minute contains breaths and doors), and returns the ranking **even when nothing matches** - an agent needs to say "closest is X". 404 means "no voices enrolled", 422 means "not enough speech".
 - **The `openvoice` package ships no `verifier/` subpackage**, so there is no WavLM verifier available. `identify` is the seam where one would drop in: it takes audio and returns a ranking, and knows nothing about how the scores are made.
 
+## Learning a voice from identified clips (`voice_clone.py` -> `POST /api/voices/learn`)
+
+- Confidently identified interactions can feed a voice-clone profile instead of only a recognition embedding: `POST /api/voices/learn` takes `{consent, profile_id?, name?, clips: [{id?, audio_b64, mime: "audio/wav", transcript, duration_s?, source?}]}` and builds (profile_id omitted) or refreshes (profile_id given) a profile from the clips. At most 20 clips / ~120 s of speech.
+- Every clip passes quality gates first (too short, silence, low speech ratio, low SNR, clipping, duplicates); unusable clips are rejected with a clear reason instead of failing the whole request.
+- The build writes the same OpenVoice V2 layout as the read-aloud enrolment (`se.pt`, `takes.pt`, `recordings/NN.wav`, `meta.json`), so `/api/tts clone=<id>`, the voice listing and `delete_profile` work unchanged. The first usable clip also becomes the Breeze TTS 2 reference: `ref_b64` plus the exact `ref_text` in `meta.json`.
+- An update keeps the existing profile's identity and consent metadata and only overwrites the clip-derived fields; the Breeze reference is re-derived from the new clips. Writes are atomic and a failed build leaves no visible profile behind.
+- Not enough usable speech means `ready_for_clone: false` with warnings and no broken profile. Audio, base64 and transcripts are never logged, and nothing is uploaded anywhere.
+
 ## Raven / SharedLLM can drive all of it
 
 `../SharedLLM` registers `sharedllm_podcast_render`, `sharedllm_speaker_identify` and `sharedllm_list_voices` (`tool_registry.py`), routed to `EXECUTION_SVC` (`/execute/podcast_render|identify|list_voices`) by `services/execution/handlers/podcast.py`, which calls the dashboard at `ALPACA_WEB_URL` (rendering - the mixer lives there) and the audio server at `ALPACA_AUDIO_URL` (identification - OpenVoice's reference encoder only exists in the container that has torch). `tests/test_sharedllm_contract.py` pins alpaca's copy of the tool vocabulary against SharedLLM's in **both** directions, so a tool added on either side without the other fails the build.
