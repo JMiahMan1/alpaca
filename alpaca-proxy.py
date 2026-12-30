@@ -9441,7 +9441,7 @@ def _build_dgl_script(
     """Build the DGL script for the LTX-2.5 distilled two-stage pipeline.
 
     Stage 1 draws a low-resolution draft (floor(width/2) x floor(height/2)) at the
-    fixed distilled sigmas with make_rng(seed). Stage 2 loads the 2x latent spatial
+    fixed distilled sigmas with make_rng(seed + 10000). Stage 2 loads the 2x latent spatial
     upscaler, upscales the latent, then refines with sigmas[-4:] and make_rng(seed+20000).
     LoRAs are applied to the model for both stages. The first-frame (init_image) and
     optional last-frame (end_image) conditions are byte inputs via image::decode. The
@@ -9464,7 +9464,7 @@ def _build_dgl_script(
     draft_w = max(1, width // 2)
     draft_h = max(1, height // 2)
     lines.append(f"seed = {seed}")
-    lines.append("draft_rng = make_rng(seed)")
+    lines.append("draft_rng = make_rng(seed + 10000)")
     lines.append("refine_rng = make_rng(seed + 20000)")
     lines.append(f"draft_sigmas = [{', '.join(str(s) for s in _DGL_DRAFT_SIGMAS)}]")
     lines.append("refine_sigmas = draft_sigmas[-4:]")

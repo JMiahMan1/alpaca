@@ -2298,7 +2298,7 @@ def test_build_dgl_script_contains_two_stage_upscale_refine_seed_offsets(proxy):
     assert "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors" in script
     assert "upscale_latent" in script
     assert "refine_sigmas = draft_sigmas[-4:]" in script
-    assert "draft_rng = make_rng(seed)" in script
+    assert "draft_rng = make_rng(seed + 10000)" in script
     assert "refine_rng = make_rng(seed + 20000)" in script
     assert script.count("image::decode(data=") == 2  # first-frame + optional last-frame
     assert "sulphur_kissing.safetensors" in script
@@ -2403,7 +2403,7 @@ def test_generate_video_quality_high_routes_to_dgl(proxy_client, proxy, monkeypa
     assert "load_latent_upscaler" in script
     assert "upscale_latent" in script
     assert "refine_sigmas = draft_sigmas[-4:]" in script
-    assert "make_rng(seed)" in script
+    assert "make_rng(seed + 10000)" in script
     assert "seed + 20000" in script
     assert "image::decode(data=" in script
     assert "video::encode" in script and "format='mp4'" in script
