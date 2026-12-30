@@ -5516,15 +5516,23 @@ class Supervisor:
         if held_by:
             return self._newest_session_of(job, held_by)
         row = self.store.fetchone(
-            "SELECT session_id FROM attempts WHERE job_id=? AND session_id IS NOT NULL"
-            " ORDER BY started_at DESC LIMIT 1",
+            "SELECT session_id, error_class FROM attempts WHERE job_id=? AND session_id IS NOT NULL"
+            " ORDER BY started_at DESC, rowid DESC LIMIT 1",
             (job["id"],),
-        ) or self.store.fetchone(
-            "SELECT a.session_id FROM attempts a JOIN jobs j ON j.id=a.job_id"
-            " WHERE j.worktree=? AND j.id<>? AND COALESCE(j.harness, 'opencode')=? AND a.session_id IS NOT NULL"
-            " ORDER BY a.started_at DESC LIMIT 1",
-            (job["worktree"], job["id"], str(job.get("harness") or "opencode")),
         )
+        if row is not None and str(row.get("error_class") or "") == "looping":
+            # A session that already repeated the same tool call will repeat it
+            # again under the next model too. Give the next route a fresh
+            # session with the brief, notes, and commits instead of carrying
+            # the loop across every remaining route and burning the job's time.
+            return ""
+        if row is None:
+            row = self.store.fetchone(
+            "SELECT a.session_id FROM attempts a JOIN jobs j ON j.id=a.job_id"
+                " WHERE j.worktree=? AND j.id<>? AND COALESCE(j.harness, 'opencode')=? AND a.session_id IS NOT NULL"
+                " ORDER BY a.started_at DESC LIMIT 1",
+                (job["worktree"], job["id"], str(job.get("harness") or "opencode")),
+            )
         session = str(row["session_id"]) if row and row["session_id"] else ""
         if not session:
             return ""

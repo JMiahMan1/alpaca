@@ -1529,6 +1529,50 @@ def test_a_worker_doing_the_same_thing_after_a_warning_gives_way_to_the_next_mod
     assert classes and set(classes) == {"looping"}
 
 
+def test_a_looping_session_is_not_carried_to_the_next_route(store, worktree, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    harness = LoopingHarness(worktree, clock)
+    launcher = scripted_launcher([])
+    supervisor = make_supervisor(store, harness, launcher, clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    finish = finishing_worker(worktree, job_dir(tmp_path, job_id))
+
+    def stops_looping(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
+        harness.looping = False
+        return finish(entry, prompt, resume, state)
+
+    launcher.calls.clear()
+    behaviors = [looping_worker(harness, worktree), looping_worker(harness, worktree), stops_looping]
+    # The two routes give the supervisor somewhere to hand the job after the
+    # repeated loop is stopped; the next model must start fresh, not inherit
+    # the looping session and repeat it all over again.
+    plan = SimpleNamespace(ranked=[
+        SimpleNamespace(route=local_route_row(MODEL)),
+        SimpleNamespace(route=local_route_row("other-qwen")),
+    ])
+    calls = iter(behaviors)
+    carried: list[str] = []
+
+    def next_behavior(entry: Any, prompt: str, resume: bool, state: Any) -> Any:
+        carried.append(state.continue_session_id)
+        return next(calls)(entry, prompt, resume, state)
+
+    supervisor._job_launchers[job_id] = next_behavior
+    result = supervisor.run(job_id, plan)
+
+    assert result["status"] == "awaiting_review"
+    # First attempt starts fresh, the steering retry stays in the same session,
+    # and the next route after the repeated loop starts a fresh session.
+    assert carried == ["", "ses_loop", ""]
+    assert types_count(store, job_id, "LOOP_STEERED") == 1
+    assert types_count(store, job_id, "SESSION_NEW") >= 1
+
+
+def types_count(store: Store, job_id: str, name: str) -> int:
+    return sum(1 for event in store.events(job_id) if event["type"] == name)
+
+
 def test_a_second_warning_is_only_for_another_repeated_step(store, worktree, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     clock = Clock()
