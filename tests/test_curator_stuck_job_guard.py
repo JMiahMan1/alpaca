@@ -510,3 +510,53 @@ def test_worker_state_guard_preserves_watchdog_needs_human(store, worktree, harn
     assert supervisor._set_state(job_id, "queued", only_from=("needs_human",)) is True
     row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
     assert row["state"] == "queued"
+
+def test_watchdog_retires_job_at_hard_wall_age_even_after_auto_restarts(
+    store, worktree, harness, tmp_path, monkeypatch
+):
+    from curator import self_recovery as sr
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CURATOR_JOB_MAX_WALL_AGE_S", "600")
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id, start = _running_job(store, supervisor, worktree, tmp_path)
+    store.append_event(job_id, "AI_FIXUP_QUEUED", {"fixup_round": 1})
+    store.append_event(job_id, "JOB_RECOVERED", {})
+    store.execute(
+        "UPDATE job_events SET created_at=? WHERE job_id=? AND type='JOB_STARTED'",
+        (epoch_to_iso(start - 700), job_id),
+    )
+    store.append_event(job_id, "HEARTBEAT", {"last_activity_at": epoch_to_iso(start)})
+    job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+
+    action = supervisor._watchdog_check_job(job, start + 10, watchdog_config_from_env())
+
+    assert action is not None and action["action"] == "failed"
+    updated = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+    assert updated["state"] == "failed"
+    assert "age limit" in action["reason"]
+    status = sr.stop_status(store, updated, start + 20, alive=lambda _j: False)
+    assert status["asks_person"] is False
+
+
+def test_hard_verification_limit_is_not_reset_by_auto_fixup(
+    store, worktree, harness, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CURATOR_JOB_MAX_VERIFICATION_FAILURES_TOTAL", "4")
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id, start = _running_job(store, supervisor, worktree, tmp_path)
+    store.append_event(job_id, "VERIFY_FIXUP", {"native_id": MODEL_A, "reasons": ["ui-browser failed"]})
+    store.append_event(job_id, "VERIFICATION_FAILED", {"native_id": MODEL_A, "commit": "c1", "reasons": ["ui-browser failed"]})
+    store.append_event(job_id, "VERIFY_FIXUP", {"native_id": MODEL_B, "reasons": ["ui-browser failed"]})
+    store.append_event(job_id, "VERIFICATION_FAILED", {"native_id": MODEL_B, "commit": "c2", "reasons": ["ui-browser failed"]})
+    store.append_event(job_id, "AI_FIXUP_QUEUED", {"fixup_round": 1})
+    store.append_event(job_id, "ATTEMPT_STARTED", {"native_id": MODEL_B})
+    store.append_event(job_id, "HEARTBEAT", {"last_activity_at": epoch_to_iso(start)})
+    job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+
+    action = supervisor._watchdog_check_job(job, start + 120, watchdog_config_from_env())
+
+    assert action is not None
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "needs_human"
+    assert "across this job" in action["reason"]

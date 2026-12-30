@@ -29,7 +29,8 @@ STOPPED_STATES = ("needs_human", "failed")
 #: Marks where the original brief ends, so briefs never nest.
 CONTINUE_MARK = "<!-- curator:continue -->"
 #: Reasons that a second run cannot change.
-FINAL_REASONS = ("worktree or brief gone", "sent back too often", "cannot land by itself")
+AUTO_FINAL_REASONS = ("age limit", "attempt time limit")
+FINAL_REASONS = ("worktree or brief gone", "sent back too often", "cannot land by itself", *AUTO_FINAL_REASONS)
 #: Stop reasons that warrant an immediate rethink on automatic recovery instead
 #: of waiting for RETHINK_AFTER tries.
 IMMEDIATE_RETHINK_REASONS = ("total limit", "across commits/models")
@@ -178,7 +179,7 @@ def next_delay(tries: int) -> float:
 
 #: Leave reasons that mean a person must decide; no automatic try will come.
 PERSON_NEEDED_REASONS = (
-    *FINAL_REASONS,
+    *(reason for reason in FINAL_REASONS if reason not in AUTO_FINAL_REASONS),
     "stopped too long ago",
     "worktree or brief is gone",
     "no longer a git worktree",

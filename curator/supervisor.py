@@ -258,6 +258,8 @@ def watchdog_config_from_env() -> dict[str, int]:
     return {
         "max_runtime_s": _int("CURATOR_JOB_MAX_RUNTIME_S", 3600, 60),
         "max_total_runtime_s": _int("CURATOR_JOB_MAX_TOTAL_RUNTIME_S", 7200, 60),
+        "max_job_age_s": _int("CURATOR_JOB_MAX_AGE_S", 3600, 60),
+        "max_job_wall_age_s": _int("CURATOR_JOB_MAX_WALL_AGE_S", 7200, 60),
         "no_progress_s": _int("CURATOR_JOB_NO_PROGRESS_S", 1800, 60),
         "max_fallthroughs": _int("CURATOR_JOB_MAX_FALLTHROUGHS", 20, 1),
         "max_attempts": _int("CURATOR_JOB_MAX_ATTEMPTS_TOTAL", 30, 1),
@@ -2139,6 +2141,12 @@ class Supervisor:
             "SELECT id, started_at, ended_at, error_class FROM attempts WHERE job_id=? ORDER BY started_at ASC",
             (job_id,),
         )
+        attempt_work_s = 0.0
+        for attempt in attempts:
+            began = iso_to_epoch(attempt.get("started_at"))
+            ended = iso_to_epoch(attempt.get("ended_at")) if attempt.get("ended_at") else now
+            if began and ended and ended > began:
+                attempt_work_s += ended - began
         attempt_count = len(attempts) if not since else len(self.store.fetchall(
             "SELECT 1 FROM job_events WHERE job_id=? AND type='ATTEMPT_STARTED' AND sequence>?", (job_id, since)
         ))
@@ -2171,6 +2179,12 @@ class Supervisor:
             (job_id, since),
         ) or {"n": 0}
         total_verification_failures = int(total_verif_row["n"])
+        hard_verif_row = self.store.fetchone(
+            "SELECT COUNT(*) AS n FROM job_events WHERE job_id=?"
+            " AND type IN ('VERIFICATION_FAILED', 'VERIFY_FIXUP')",
+            (job_id,),
+        ) or {"n": 0}
+        hard_verification_failures = int(hard_verif_row["n"])
         newest_attempt = self.store.fetchone(
             "SELECT payload_json FROM job_events WHERE job_id=? AND type='ATTEMPT_STARTED' ORDER BY sequence DESC LIMIT 1",
             (job_id,),
@@ -2233,6 +2247,18 @@ class Supervisor:
         )
         first_started_at = (first_started_row or {}).get("created_at") or started_at
         total_runtime_s = max(runtime_s, now - (iso_to_epoch(first_started_at) or now))
+        first_ever_row = self.store.fetchone(
+            "SELECT created_at FROM job_events WHERE job_id=?"
+            " AND type IN ('JOB_STARTED', 'ATTEMPT_STARTED') ORDER BY sequence ASC LIMIT 1",
+            (job_id,),
+        )
+        first_ever_at = (
+            iso_to_epoch((first_ever_row or {}).get("created_at"))
+            or iso_to_epoch(started_at)
+            or iso_to_epoch(job.get("created_at"))
+            or now
+        )
+        job_wall_age_s = max(0.0, now - first_ever_at)
 
         if state == "running":
             if age_s >= cfg["no_progress_s"]:
@@ -2256,6 +2282,21 @@ class Supervisor:
                 reasons.append(
                     f"verification failed {total_verification_failures} times across commits/models"
                     f" (limit {cfg.get('max_verification_failures_total', 10)})"
+                )
+            if hard_verification_failures >= cfg.get("max_verification_failures_total", 10):
+                reasons.append(
+                    f"verification failed {hard_verification_failures} times across this job"
+                    f" (limit {cfg.get('max_verification_failures_total', 10)})"
+                )
+            if attempt_work_s >= cfg.get("max_job_age_s", 3600):
+                reasons.append(
+                    f"attempt time limit: worked for {int(attempt_work_s)}s across attempts"
+                    f" (limit {cfg.get('max_job_age_s', 3600)}s)"
+                )
+            if job_wall_age_s >= cfg.get("max_job_wall_age_s", 7200):
+                reasons.append(
+                    f"age limit: active for {int(job_wall_age_s)}s"
+                    f" (limit {cfg.get('max_job_wall_age_s', 7200)}s)"
                 )
         elif state == "queued":
             # Waiting for a free route is not being stuck, however long it
@@ -2289,6 +2330,8 @@ class Supervisor:
             return None
 
         reason = "; ".join(reasons)
+        age_stop = any("age limit" in item or "attempt time limit" in item for item in reasons)
+        new_state = "failed" if age_stop else "needs_human"
         logger = logging.getLogger(__name__)
         logger.warning("curator watchdog escalating job %s (%s): %s", job_id, state, reason)
         self.emit(
@@ -2311,20 +2354,28 @@ class Supervisor:
         # Only transition if the job is still in the state we observed.
         cursor = self.store.execute(
             "UPDATE jobs SET state=?, updated_at=? WHERE id=? AND state=?",
-            ("needs_human", utc_now_iso(), job_id, state),
+            (new_state, utc_now_iso(), job_id, state),
         )
         if getattr(cursor, "rowcount", 0) <= 0:
             return None
 
-        self.emit(
-            job_id,
-            "JOB_NEEDS_HUMAN",
-            {"job_id": job_id, "reason": reason, "reasons": reasons, "source": "watchdog", "previous_state": state},
-        )
+        if age_stop:
+            self.emit(
+                job_id,
+                "FAILED",
+                {"job_id": job_id, "reason": reason, "reasons": reasons, "source": "watchdog",
+                 "previous_state": state, "needs_human": False},
+            )
+        else:
+            self.emit(
+                job_id,
+                "JOB_NEEDS_HUMAN",
+                {"job_id": job_id, "reason": reason, "reasons": reasons, "source": "watchdog", "previous_state": state},
+            )
 
         # If no live supervisor/worker remains, clean up now. A live worker
         # will observe the needs_human state and exit its own watch loop.
-        if state == "running" and not self._cancel_observer_alive({"id": job_id, "state": "running"}):
+        if state == "running" and (age_stop or not self._cancel_observer_alive({"id": job_id, "state": "running"})):
             try:
                 interrupt_active_in_worktree(
                     self.harness,
@@ -2337,21 +2388,21 @@ class Supervisor:
                 )
             except Exception:
                 logger.exception("watchdog could not interrupt sessions for job %s", job_id)
-            self.close_orphaned_attempts(job_id, "needs_human")
+            self.close_orphaned_attempts(job_id, new_state)
             if self.leases is not None:
                 try:
                     self.store.execute("DELETE FROM leases WHERE owner_id=?", (job_id,))
                 except Exception:
                     logger.exception("watchdog could not release leases for job %s", job_id)
         elif state == "queued":
-            self.close_orphaned_attempts(job_id, "needs_human")
+            self.close_orphaned_attempts(job_id, new_state)
             if self.leases is not None:
                 try:
                     self.store.execute("DELETE FROM leases WHERE owner_id=?", (job_id,))
                 except Exception:
                     logger.exception("watchdog could not release leases for job %s", job_id)
 
-        return {"job_id": job_id, "state": state, "action": "needs_human", "reason": reason}
+        return {"job_id": job_id, "state": state, "action": new_state, "reason": reason}
 
     def stop_for_maintenance(self, job_id: str, deadline: float) -> dict[str, Any]:
         """Stop a running job for a maintenance drain.
