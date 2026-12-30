@@ -3152,3 +3152,39 @@ def test_video_workflow_controls_are_wired_in_dashboard_js():
     assert "video-workflow" in js
     assert "videoApplyWorkflow" in js
     assert "body.workflow = videoState.workflow" in js
+
+
+
+def test_video_generate_api_forwards_selected_loras(web, monkeypatch):
+    captured = {}
+
+    def fake_post(url, **kwargs):
+        captured["url"] = url
+        captured["json"] = kwargs.get("json")
+        return _FakeResp(200, {"status": "SUCCESS", "data": [{"url": "/tmp/lora.mp4"}]})
+
+    monkeypatch.setattr("requests.post", fake_post)
+    with web.test_client() as c:
+        resp = c.post(
+            "/api/video/generate",
+            json={
+                "workflow": "ltx-best-quality",
+                "prompt": "A quiet walk together",
+                "ref_images": ["data:image/png;base64,AAAA"],
+                "lora": [{"name": "WarpedFunbags_I2V_LTXV25", "strength": 0.8}],
+            },
+        )
+    assert resp.status_code == 200
+    body = captured["json"]
+    assert body["quality"] == "high"
+    assert body["lora"] == [{"name": "WarpedFunbags_I2V_LTXV25", "strength": 0.8}]
+    assert "workflow" not in body
+
+
+def test_video_lora_controls_are_present_in_markup_and_dashboard_js():
+    html = (REPO_ROOT / "web/templates/index.html").read_text(encoding="utf-8")
+    for needle in ('id="video-lora-box"', 'id="video-lora-list"', 'id="video-lora-note"'):
+        assert needle in html
+    js = (REPO_ROOT / "web/static/js/dashboard.js").read_text(encoding="utf-8")
+    for needle in ("loadVideoLoras", "/api/sd/loras?model=ltx-2.5", "videoState.selectedLoras", "body.lora = chosenLoras"):
+        assert needle in js

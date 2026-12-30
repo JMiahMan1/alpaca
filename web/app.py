@@ -4246,6 +4246,9 @@ def video_generate_api():
         ref_audios = payload.get("ref_audios", [])
         if ref_audios:
             json_payload["ref_audios"] = ref_audios
+        lora = payload.get("lora")
+        if lora:
+            json_payload["lora"] = lora
 
         proxy_url = os.getenv("ALPACA_PROXY_URL")
         if not proxy_url:

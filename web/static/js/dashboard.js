@@ -15105,12 +15105,14 @@ function initVideoStudio() {
     if (btn.dataset.wired) {
         refreshVideoStatus();
         void loadVideoWorkflows();
+        void loadVideoLoras();
         return;
     }
     btn.dataset.wired = '1';
     wireVideoStudio();
     refreshVideoStatus();
     void loadVideoWorkflows();
+    void loadVideoLoras();
 }
 
 function videoEl(id) { return document.getElementById(id); }
@@ -15140,7 +15142,7 @@ async function refreshVideoStatus() {
 }
 
 // One ordered list per pane; entries are data URLs so reordering is a splice.
-const videoState = { refs: [], keyframes: [], audio: null, busy: false, selectedRef: -1, selectedKeyframe: -1, workflows: [], workflow: '' };
+const videoState = { refs: [], keyframes: [], audio: null, busy: false, selectedRef: -1, selectedKeyframe: -1, workflows: [], workflow: '', loras: [], selectedLoras: {} };
 
 function videoFileToDataURL(file) {
     return new Promise((resolve, reject) => {
@@ -15497,6 +15499,83 @@ function videoApplyWorkflow(workflowId) {
     else if (outputVideo) outputVideo.checked = true;
 }
 
+function videoLoraSelection() {
+    const selected = videoState.selectedLoras || {};
+    return Object.keys(selected)
+        .filter((name) => selected[name] && selected[name].on)
+        .map((name) => ({ name, strength: selected[name].strength }));
+}
+
+function videoRenderLoras() {
+    const list = videoEl('video-lora-list');
+    if (!list) return;
+    list.innerHTML = '';
+    const loras = Array.isArray(videoState.loras) ? videoState.loras : [];
+    if (!loras.length) {
+        const empty = document.createElement('div');
+        empty.style.cssText = 'font-size:0.72rem; color:#94a3b8;';
+        empty.textContent = 'No compatible LTX-2.5 LoRAs found.';
+        list.appendChild(empty);
+        return;
+    }
+    for (const lora of loras) {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex; align-items:center; gap:0.5rem; margin-top:0.35rem;';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.id = `video-lora-${lora.name}`;
+        const current = (videoState.selectedLoras || {})[lora.name];
+        checkbox.checked = !!(current && current.on);
+        const label = document.createElement('label');
+        label.htmlFor = checkbox.id;
+        label.textContent = lora.label || lora.name;
+        label.title = lora.about || '';
+        label.style.cssText = 'flex:1; font-size:0.76rem; color:#e2e8f0;';
+        const range = document.createElement('input');
+        range.type = 'range';
+        range.min = '0.05';
+        range.max = '1.5';
+        range.step = '0.05';
+        range.value = String((current && current.strength) || lora.strength || 0.8);
+        range.style.width = '78px';
+        range.setAttribute('aria-label', `Strength for ${lora.label || lora.name}`);
+        if (!videoState.selectedLoras) videoState.selectedLoras = {};
+        const store = () => {
+            videoState.selectedLoras[lora.name] = { on: checkbox.checked, strength: parseFloat(range.value) || 0.8 };
+        };
+        checkbox.addEventListener('change', () => {
+            if (checkbox.checked) {
+                const active = Object.values(videoState.selectedLoras).filter((entry) => entry && entry.on).length;
+                if (active >= 4) {
+                    checkbox.checked = false;
+                    videoToast?.('Up to 4 LoRAs at once.', 'info');
+                    return;
+                }
+            }
+            store();
+        });
+        range.addEventListener('input', store);
+        row.append(checkbox, label, range);
+        list.appendChild(row);
+    }
+}
+
+async function loadVideoLoras() {
+    if (!videoEl('video-lora-list')) return;
+    if (!Array.isArray(videoState.loras)) videoState.loras = [];
+    if (!videoState.selectedLoras) videoState.selectedLoras = {};
+    try {
+        const resp = await fetch('/api/sd/loras?model=ltx-2.5');
+        if (!resp.ok) return;
+        const data = await resp.json().catch(() => ({}));
+        const loras = Array.isArray(data.loras) ? data.loras : [];
+        videoState.loras = loras.filter((lora) => lora && lora.video && !lora.beloved_only && lora.fits !== false);
+        videoRenderLoras();
+    } catch (err) {
+        // Leave the add-ons list empty when the LoRA catalog is unavailable.
+    }
+}
+
 function videoSetProgress(pct) {
     const bar = videoEl('video-progress');
     if (!bar) return;
@@ -15544,6 +15623,11 @@ async function generateVideo() {
         keyframes: stitchMode ? videoState.keyframes : [],
     };
     if (videoState.workflow) body.workflow = videoState.workflow;
+    const selectedLoras = videoState.selectedLoras || {};
+    const chosenLoras = Object.keys(selectedLoras)
+        .filter((name) => selectedLoras[name] && selectedLoras[name].on)
+        .map((name) => ({ name, strength: selectedLoras[name].strength }));
+    if (chosenLoras.length) body.lora = chosenLoras;
     if (videoState.audio) body.ref_audios = [videoState.audio];
 
     const btn = videoEl('video-generate-btn');
