@@ -1643,6 +1643,63 @@ def test_a_looping_session_is_not_carried_to_the_next_route(store, worktree, tmp
     assert types_count(store, job_id, "SESSION_NEW") >= 1
 
 
+class CompactingLoopHarness(LoopingHarness):
+    """A looping harness that can hand a compacted copy to the next model."""
+
+    def __init__(self, worktree: str, clock: Clock) -> None:
+        super().__init__(worktree, clock)
+        self.compactions: list[tuple[str, str]] = []
+        self.copy = "ses_compact"
+
+    def session_tokens(self, session_id: str, *, cwd: str) -> int:
+        return 1000
+
+    def compacted_copy(self, session_id: str, model: str, *, cwd: str) -> str:
+        self.compactions.append((session_id, model))
+        self.add_session(self.copy, cwd)
+        return self.copy
+
+
+def test_a_looping_terminal_compacts_and_hands_a_copy_to_another_model(store, worktree, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    harness = CompactingLoopHarness(worktree, clock)
+    launcher = scripted_launcher([])
+    supervisor = make_supervisor(store, harness, launcher, clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    finish = finishing_worker(worktree, job_dir(tmp_path, job_id))
+
+    def stops_looping(entry, prompt, resume, state):
+        harness.looping = False
+        return finish(entry, prompt, resume, state)
+
+    launcher.calls.clear()
+    behaviors = [looping_worker(harness, worktree), looping_worker(harness, worktree), stops_looping]
+    plan = SimpleNamespace(ranked=[
+        SimpleNamespace(route=local_route_row(MODEL)),
+        SimpleNamespace(route=local_route_row("other-qwen")),
+    ])
+    calls = iter(behaviors)
+    carried: list[str] = []
+    native_ids: list[str] = []
+
+    def next_behavior(entry, prompt, resume, state):
+        carried.append(state.continue_session_id)
+        native_ids.append(entry.native_id)
+        return next(calls)(entry, prompt, resume, state)
+
+    supervisor._job_launchers[job_id] = next_behavior
+    result = supervisor.run(job_id, plan)
+
+    assert result["status"] == "awaiting_review"
+    assert carried == ["", "ses_loop", "ses_compact"]
+    assert len(harness.compactions) == 1
+    assert harness.compactions[0][0] == "ses_loop"
+    assert native_ids[2] != native_ids[0]
+    assert types_count(store, job_id, "SESSION_COMPACTED") == 1
+    assert types_count(store, job_id, "SESSION_CARRIED") >= 1
+
+
 def types_count(store: Store, job_id: str, name: str) -> int:
     return sum(1 for event in store.events(job_id) if event["type"] == name)
 

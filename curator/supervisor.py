@@ -3457,6 +3457,10 @@ class Supervisor:
                     # everything read, planned and tried so far.
                     carry_why = CARRY_WHY.get(classification, f"the previous model stopped ({classification})")
                     remaining = self._fitting_first(job, remaining, keep=requested)
+                    if classification == "looping":
+                        carry_session = str(outcome.terminal.evidence.get("session_id") or "")
+                        if carry_session:
+                            carry_why = "the previous model kept looping; continuing from its compacted session on another model"
                     if classification == "verification_failed" and self.git(worktree).commits_since(job["base_sha"]):
                         # The next route starts from the committed work and
                         # the reasons, not from the top of the brief.
@@ -4187,13 +4191,17 @@ class Supervisor:
                         loop_steer = state.loop_note
                     watchdog.reset()
                     continue
+                size = self._session_size(job, state.session_id)
+                copy, _why = self._smaller_copy(job, entry, state.session_id, size)
+                if copy == state.session_id:
+                    copy = ""
                 return AttemptOutcome(
                     exit_code=exit_code,
                     terminal=TerminalResult(
                         ok=False,
                         error_class="looping",
                         detail=f"still looping after {entry.loop_steers} warnings: {state.loop_note}",
-                        evidence={"session_id": state.session_id},
+                        evidence={"session_id": copy, "full_session_id": state.session_id},
                     ),
                 )
             if restart:
