@@ -9856,7 +9856,7 @@ async def _composite_edit_call(
                 data=data,
                 files=files,
                 headers=headers,
-                timeout=httpx.Timeout(900.0, connect=30.0),
+                timeout=httpx.Timeout(2400.0, connect=30.0),
             ),
             _leave_picture_server,
         )
