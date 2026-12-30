@@ -304,3 +304,15 @@ def test_template_bonus_label():
         tv_html = f.read()
     # TV should have JUBILEE BONUS IN N label in the center pills
     assert 'JUBILEE BONUS IN' in tv_html
+
+
+def test_template_phone_header_chip_wraps_on_narrow_phone():
+    """Phone header chip can shrink/wrap on narrow phones (diagnosis-4 regression guard)."""
+    with open(GAME_HTML) as f:
+        game_html = f.read()
+    # The 480px phone media block must let the round chip shrink and wrap so it
+    # does not push header controls off-screen on a 320px viewport.
+    assert "@media (max-width: 480px)" in game_html
+    assert ".jb-chip { flex-shrink: 1; white-space: normal; flex-wrap: wrap; }" in game_html
+    # Header row must also be allowed to wrap on narrow phones.
+    assert "#jb-top { padding: 1px 4px; gap: 5px; flex-wrap: wrap; }" in game_html
