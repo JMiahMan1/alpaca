@@ -656,6 +656,18 @@ def _exclude_from_git(worktree: str, name: str) -> None:
         if pattern not in lines:
             exclude.parent.mkdir(parents=True, exist_ok=True)
             exclude.write_text("\n".join([*lines, pattern]) + "\n", encoding="utf-8")
+        # An ignore rule does not stop files that an earlier attempt already
+        # tracked from being committed again by ``git add -A``. Leave them on
+        # disk but remove them from the index so reports never enter commits,
+        # review diffs or landing patches.
+        subprocess.run(
+            ["git", "-C", worktree, "rm", "-r", "--cached", "--ignore-unmatch", "--", rel_str],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
     except (OSError, subprocess.SubprocessError):
         pass
 

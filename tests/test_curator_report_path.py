@@ -38,6 +38,25 @@ def test_the_report_folder_is_kept_out_of_git(tmp_path):
     assert (tmp_path / ".git/info/exclude").read_text().count(f"/{REPORT_DIR}/") == 1
 
 
+def test_exclude_from_git_untracks_report_files_committed_by_an_earlier_attempt(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    reports = tmp_path / REPORT_DIR
+    reports.mkdir()
+    (reports / "report.json").write_text("{}")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "-f", REPORT_DIR], check=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-q", "-m", "seed"],
+        check=True,
+    )
+    assert subprocess.run(["git", "-C", str(tmp_path), "ls-files", REPORT_DIR], capture_output=True, text=True).stdout.strip()
+
+    _exclude_from_git(str(tmp_path), REPORT_DIR)
+
+    listed = subprocess.run(["git", "-C", str(tmp_path), "ls-files", REPORT_DIR], capture_output=True, text=True).stdout.strip()
+    assert listed == ""
+    assert (reports / "report.json").exists()
+
+
 def test_a_report_with_wrong_shapes_never_crashes_the_job(tmp_path):
     import json
 
