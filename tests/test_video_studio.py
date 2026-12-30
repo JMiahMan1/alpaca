@@ -1854,7 +1854,7 @@ def test_video_lora_without_video_flag_is_400(proxy_client, proxy, monkeypatch, 
     """A LoRA that does not declare video: true is rejected on the video route before GPU is claimed."""
     place = _make_video_lora_folder(tmp_path, monkeypatch, proxy)
     _write_lora(place, "portrait", {"label": "Portrait", "models": ["ltx"], "strength": 0.5})
-    _mock_sd_client(
+    client = _mock_sd_client(
         proxy,
         monkeypatch,
         post_response={"id": "vid-1", "status": "completed", "data": [{"b64_json": "fake"}]},
@@ -1865,6 +1865,8 @@ def test_video_lora_without_video_flag_is_400(proxy_client, proxy, monkeypatch, 
     )
     assert resp.status_code == 400, resp.text
     assert "video" in resp.json()["detail"].lower()
+    # The rejection happens before any model load or GPU claim: sd-server is never called.
+    assert client.post.call_count == 0
 
 
 def test_video_beloved_lora_requires_trusted_header(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
@@ -1889,6 +1891,8 @@ def test_video_beloved_lora_requires_trusted_header(proxy_client, proxy, monkeyp
         json={"model": "ltx-2", "prompt": "x", "lora": ["sweet"], "beloved": True},
     )
     assert resp.status_code == 403, resp.text
+    # Both rejections happened before any model load or GPU claim: sd-server was never called.
+    assert client.post.call_count == 0
     # With the trusted header: accepted and the lora entry is forwarded.
     resp = proxy_client.post(
         "/v1/videos/generations",
