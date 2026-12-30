@@ -178,7 +178,7 @@ log = logging.getLogger("curator.server")
 JOB_FIELDS = {
     "brief", "brief_path", "worktree", "kind", "lane", "priority", "privacy", "model",
     "min_context", "needs_vision", "small_fix", "owner_scope", "requested_by", "harness",
-    "title", "plan_item",
+    "title", "plan_item", "base_sha",
 }
 PAID_FIELDS = {"free_only", "allow_paid", "max_cost_microusd"}
 PRIVACY_VALUES = ("private", "dev")
@@ -503,6 +503,63 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
             )
         stored_title = explicit_title or None
 
+    # Resolve base_sha: use explicit value from body, or resolve from worktree HEAD
+    explicit_base_sha = body.get("base_sha")
+    if explicit_base_sha is not None:
+        if not isinstance(explicit_base_sha, str) or not explicit_base_sha.strip():
+            raise HTTPException(status_code=422, detail="base_sha must be a non-empty string if provided")
+        base_sha = explicit_base_sha.strip()
+    else:
+        # Resolve from worktree HEAD; if the worktree has no git repo, base_sha stays None
+        # so the job can be created without an explicit base (resolved later from the model's HEAD).
+        try:
+            result = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(worktree),
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=10,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise HTTPException(status_code=504, detail="base_sha resolution timed out") from e
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=500, detail="git command not found for base_sha resolution") from e
+        base_sha = result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
+
+    # Validate explicit base_sha only: commit existence and ancestry checks
+    # must not apply to HEAD-resolved values (test worktrees may have no commits).
+    if explicit_base_sha is not None:
+        base_sha_stripped = explicit_base_sha.strip()
+        # Check the explicit base_sha names a real commit
+        base_exists = subprocess.run(
+            ["git", "cat-file", "-e", f"{base_sha_stripped}^{{commit}}"],
+            cwd=str(worktree), capture_output=True, text=True, errors="replace", timeout=10,
+        )
+        if base_exists.returncode != 0:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"base_sha {base_sha_stripped[:12]} is not a commit in worktree {worktree}: "
+                    "it must name an existing commit before the job is queued"
+                ),
+            )
+        # Check the explicit base_sha is an ancestor of HEAD
+        base_ancestor = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", base_sha_stripped, "HEAD"],
+            cwd=str(worktree), capture_output=True, text=True, errors="replace", timeout=10,
+        )
+        if base_ancestor.returncode != 0:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"base_sha {base_sha_stripped[:12]} is not an ancestor of HEAD in worktree {worktree}: "
+                    "the base must be a commit the branch descends from"
+                ),
+            )
+    else:
+        base_sha_stripped = base_sha
+
     return RunRequest(
         brief_path=str(path),
         worktree=str(worktree),
@@ -521,6 +578,7 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
         harness=harness,
         title=stored_title,
         plan_item=" ".join(raw_plan_item.split())[:500] if isinstance(raw_plan_item, str) else None,
+        base_sha=base_sha,
     )
 
 
@@ -2601,6 +2659,7 @@ def create_app(
             owner_scope=run.owner_scope,
             harness=run.harness,
             title=run.title,
+            base_sha=run.base_sha,
             step=1,
             step_size=step_size,
         )
