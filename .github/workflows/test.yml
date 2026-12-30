@@ -8,6 +8,8 @@ on:
   pull_request:
 
 # A newer commit of the same pull request replaces the run of the older one.
+  workflow_dispatch:
+
 concurrency:
   group: test-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

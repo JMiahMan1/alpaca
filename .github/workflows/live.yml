@@ -16,11 +16,11 @@ on:
       base_url:
         description: "Dashboard base URL (http://host:port)"
         required: true
-        default: "http://192.168.2.43:5000"
+        default: "http://127.0.0.1:5000"
       proxy_url:
         description: "alpaca-proxy base URL"
         required: true
-        default: "http://192.168.2.43:11434"
+        default: "http://127.0.0.1:11434"
       install_chromium:
         description: "Install Playwright Chromium (needed by the browser tests)"
         type: boolean

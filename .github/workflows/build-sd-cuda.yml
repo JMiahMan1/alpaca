@@ -3,7 +3,7 @@ name: Build and Push sd-server CUDA Image
 on:
   push:
     branches:
-      - master
+      - main
     paths:
       - 'Dockerfile.sd-server'
       - 'sd-entrypoint.sh'
