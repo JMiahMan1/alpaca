@@ -2829,3 +2829,24 @@ def test_the_checks_of_this_project_can_be_read():
 
     data = json.loads((Path(__file__).resolve().parents[1] / ".curator" / "checks.json").read_text(encoding="utf-8"))
     assert [check.name for check in ChecksFile.from_dict(data).checks] == ["lint", "no long dashes", "changed tests"]
+
+
+def test_continue_session_is_reset_after_n_looped_carries(store, worktree, harness, tmp_path):
+    """Bug 3 regression: after N looped carries of the same session on one job,
+    the session is abandoned and a fresh session starts instead of looping for ever."""
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    session_id = "sess-loop"
+
+    # Default limit is 3: the first three carries keep the session.
+    for _ in range(3):
+        assert supervisor._continue_session_bounded(job_id, session_id, "stuck loop") == session_id
+
+    # The fourth carry exceeds the limit: the session is poisoned and reset.
+    assert supervisor._continue_session_bounded(job_id, session_id, "stuck loop") == ""
+    events = [event["type"] for event in store.events(job_id)]
+    assert "CONTINUE_CYCLE_RESET" in events
+
+    # After the reset the cycle count for that key is cleared: a new session
+    # on the same job begins a fresh count instead of staying poisoned.
+    assert supervisor._continue_session_bounded(job_id, "sess-fresh", "stuck loop") == "sess-fresh"
