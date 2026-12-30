@@ -1218,6 +1218,7 @@ def test_video_studio_tab_and_controls_in_markup():
                 "video-generate-btn",
                 "video-preview",
                 "video-progress",
+                "video-workflow",
             }
 
         def handle_starttag(self, tag, attrs):
@@ -2735,7 +2736,7 @@ def test_build_dgl_script_contains_two_stage_upscale_refine_seed_offsets(proxy):
     """The DGL script implements draft + 2x latent upscale + refine at sigmas[-4:] with seed offsets."""
     script = proxy._build_dgl_script(
         _DGL_COMPONENTS,
-        ["/router-models/companions/lora/sulphur_kissing.safetensors"],
+        [("/router-models/companions/lora/sulphur_kissing.safetensors", 1.0)],
         1152,
         768,
         49,
@@ -3002,3 +3003,152 @@ def test_generate_video_quality_high_dgl_endpoint_missing_returns_502(
     assert "DGL" in detail or "dgl" in detail.lower()
     assert "404" not in detail  # actionable message, not a raw status leak
     assert not any(c[0].endswith("/sdcpp/v1/jobs/") for c in calls)
+
+def test_video_workflows_api_lists_the_built_in_workflows(web):
+    """The AI Video studio can discover its named workflows without the proxy up."""
+    client = web.test_client()
+    resp = client.get("/api/video/workflows")
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["default"] == "ltx-quick-preview"
+    ids = [item["id"] for item in data["workflows"]]
+    assert ids == [
+        "ltx-quick-preview",
+        "ltx-best-quality",
+        "ltx-photo-to-video",
+        "ltx-story-keyframes",
+        "ltx-with-sound",
+    ]
+    by_id = {item["id"]: item for item in data["workflows"]}
+    assert by_id["ltx-quick-preview"]["quality"] == "draft"
+    assert by_id["ltx-quick-preview"]["frames"] == 49
+    assert by_id["ltx-best-quality"]["quality"] == "high"
+    assert by_id["ltx-photo-to-video"]["requires_references"] == 1
+    assert by_id["ltx-story-keyframes"]["mode"] == "stitch"
+    assert by_id["ltx-with-sound"]["with_audio"] is True
+
+
+def test_video_generate_applies_quick_preview_workflow_defaults(web, monkeypatch):
+    captured = {}
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"data": [{"url": "/tmp/out.mp4"}]}
+
+    def fake_post(url, **kwargs):
+        captured["url"] = url
+        captured["json"] = kwargs["json"]
+        return FakeResp()
+
+    monkeypatch.setattr("requests.post", fake_post)
+    client = web.test_client()
+    resp = client.post("/api/video/generate", json={"prompt": "A quiet morning", "workflow": "ltx-quick-preview"})
+    assert resp.status_code == 200
+    body = captured["json"]
+    assert captured["url"].endswith("/v1/videos/generations")
+    assert body["frames"] == 49
+    assert body["fps"] == 24
+    assert body["quality"] == "draft"
+    assert "workflow" not in body
+    assert "with_audio" not in body
+
+
+def test_video_generate_workflow_defaults_can_be_overridden(web, monkeypatch):
+    captured = {}
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"data": []}
+
+    def fake_post(url, **kwargs):
+        captured["json"] = kwargs["json"]
+        return FakeResp()
+
+    monkeypatch.setattr("requests.post", fake_post)
+    client = web.test_client()
+    resp = client.post("/api/video/generate", json={
+        "prompt": "A walk in the park",
+        "workflow": "ltx-best-quality",
+        "frames": 33,
+        "fps": 12,
+        "quality": "draft",
+        "temporal_tiling": 3,
+    })
+    assert resp.status_code == 200
+    body = captured["json"]
+    assert body["frames"] == 33
+    assert body["fps"] == 12
+    assert body["quality"] == "draft"
+    assert body["temporal_tiling"] == 3
+
+
+def test_video_generate_with_sound_workflow_enables_audio(web, monkeypatch):
+    captured = {}
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"data": []}
+
+    def fake_post(url, **kwargs):
+        captured["json"] = kwargs["json"]
+        return FakeResp()
+
+    monkeypatch.setattr("requests.post", fake_post)
+    client = web.test_client()
+    resp = client.post("/api/video/generate", json={"prompt": "Evening rain", "workflow": "ltx-with-sound"})
+    assert resp.status_code == 200
+    body = captured["json"]
+    assert body["frames"] == 49
+    assert body["fps"] == 24
+    assert body["with_audio"] is True
+
+
+def test_video_generate_rejects_unknown_workflow(web, monkeypatch):
+    calls = []
+    monkeypatch.setattr("requests.post", lambda *a, **kw: calls.append((a, kw)))
+    client = web.test_client()
+    resp = client.post("/api/video/generate", json={"prompt": "Test", "workflow": "not-a-workflow"})
+    assert resp.status_code == 400
+    assert "Unknown video workflow" in resp.get_json()["error"]
+    assert calls == []
+
+
+def test_video_generate_without_workflow_keeps_original_payload_shape(web, monkeypatch):
+    captured = {}
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"data": []}
+
+    def fake_post(url, **kwargs):
+        captured["json"] = kwargs["json"]
+        return FakeResp()
+
+    monkeypatch.setattr("requests.post", fake_post)
+    client = web.test_client()
+    resp = client.post("/api/video/generate", json={"prompt": "Just a test"})
+    assert resp.status_code == 200
+    body = captured["json"]
+    assert body["frames"] == 30
+    assert body["fps"] == 8
+    assert body["temporal_tiling"] == 0
+    assert "quality" not in body
+    assert "with_audio" not in body
+    assert "workflow" not in body
+
+
+def test_video_workflow_controls_are_wired_in_dashboard_js():
+    js = (REPO_ROOT / "web/static/js/dashboard.js").read_text(encoding="utf-8")
+    assert "loadVideoWorkflows" in js
+    assert "/api/video/workflows" in js
+    assert "video-workflow" in js
+    assert "videoApplyWorkflow" in js
+    assert "body.workflow = videoState.workflow" in js

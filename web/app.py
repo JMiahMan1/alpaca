@@ -4161,6 +4161,16 @@ def video_capabilities_api():
         return jsonify({"error": str(e)}), 500
 
 
+@app.route("/api/video/workflows", methods=["GET"])
+def video_workflows_api():
+    """List the named AI Video workflows available to the video studio."""
+    try:
+        from web.video_workflows import list_video_workflows, DEFAULT_VIDEO_WORKFLOW
+    except ImportError:
+        from video_workflows import list_video_workflows, DEFAULT_VIDEO_WORKFLOW
+    return jsonify({"workflows": list_video_workflows(), "default": DEFAULT_VIDEO_WORKFLOW})
+
+
 @app.route("/api/video/generate", methods=["POST"])
 def video_generate_api():
     """Generate video or GIF via the Alpaca proxy.
@@ -4173,17 +4183,38 @@ def video_generate_api():
 
     try:
         payload = request.get_json(force=True) or {}
-        output_format = payload.get("output_format", "video")
+        workflow_id = str(payload.get("workflow") or "").strip()
+        workflow = None
+        if workflow_id:
+            try:
+                from web.video_workflows import get_video_workflow
+            except ImportError:
+                from video_workflows import get_video_workflow
+            workflow = get_video_workflow(workflow_id)
+            if workflow is None:
+                return jsonify({"error": f"Unknown video workflow: {workflow_id}"}), 400
+
+        def _value(name, fallback):
+            raw = payload.get(name)
+            if raw is None or raw == "":
+                if workflow is not None and name in workflow:
+                    return workflow[name]
+                return fallback
+            return raw
+
+        output_format = _value("output_format", "video")
         model = payload.get("model", "")
 
         # Extract parameters from payload
         init_image = payload.get("init_image")
         end_image = payload.get("end_image")
-        frames = payload.get("frames", 30)
-        fps = payload.get("fps", 8)
+        frames = _value("frames", 30)
+        fps = _value("fps", 8)
         size = payload.get("size")
         seed = payload.get("seed", "")
-        temporal_tiling = payload.get("temporal_tiling", 0)
+        temporal_tiling = _value("temporal_tiling", 0)
+        quality = str(_value("quality", "") or "").strip().lower()
+        with_audio = bool(_value("with_audio", False))
 
         # Build JSON payload for the proxy
         # Forward as JSON (proxy parses via await request.json(), not multipart)
@@ -4198,6 +4229,10 @@ def video_generate_api():
         }
         if size is not None:
             json_payload["size"] = size
+        if quality:
+            json_payload["quality"] = quality
+        if with_audio:
+            json_payload["with_audio"] = True
         ref_images = payload.get("ref_images", [])
         if ref_images:
             json_payload["ref_images"] = ref_images

@@ -15104,11 +15104,13 @@ function initVideoStudio() {
     if (!btn) return;
     if (btn.dataset.wired) {
         refreshVideoStatus();
+        void loadVideoWorkflows();
         return;
     }
     btn.dataset.wired = '1';
     wireVideoStudio();
     refreshVideoStatus();
+    void loadVideoWorkflows();
 }
 
 function videoEl(id) { return document.getElementById(id); }
@@ -15138,7 +15140,7 @@ async function refreshVideoStatus() {
 }
 
 // One ordered list per pane; entries are data URLs so reordering is a splice.
-const videoState = { refs: [], keyframes: [], audio: null, busy: false, selectedRef: -1, selectedKeyframe: -1 };
+const videoState = { refs: [], keyframes: [], audio: null, busy: false, selectedRef: -1, selectedKeyframe: -1, workflows: [], workflow: '' };
 
 function videoFileToDataURL(file) {
     return new Promise((resolve, reject) => {
@@ -15436,9 +15438,63 @@ function wireVideoStudio() {
         });
     }
 
+    videoEl('video-workflow')?.addEventListener('change', (event) => {
+        videoApplyWorkflow(event.target?.value || '');
+    });
     videoEl('video-generate-btn')?.addEventListener('click', generateVideo);
     videoEl('video-download-btn')?.addEventListener('click', downloadVideoResult);
     void videoLoadClips();
+}
+
+async function loadVideoWorkflows() {
+    const select = videoEl('video-workflow');
+    if (!select) return;
+    try {
+        const resp = await fetch('/api/video/workflows');
+        if (!resp.ok) return;
+        const data = await resp.json();
+        videoState.workflows = Array.isArray(data.workflows) ? data.workflows : [];
+        const previous = videoState.workflow;
+        select.innerHTML = '';
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = 'Custom / no workflow';
+        select.appendChild(placeholder);
+        for (const workflow of videoState.workflows) {
+            const option = document.createElement('option');
+            option.value = workflow.id;
+            option.textContent = workflow.name || workflow.id;
+            select.appendChild(option);
+        }
+        const chosen = (videoState.workflows || []).some((workflow) => workflow.id === previous)
+            ? previous
+            : (data.default || (videoState.workflows[0] && videoState.workflows[0].id) || '');
+        select.value = chosen;
+        videoApplyWorkflow(chosen);
+    } catch (err) {
+        // Manual controls still work if the workflow list cannot be loaded.
+    }
+}
+
+function videoApplyWorkflow(workflowId) {
+    const workflow = (videoState.workflows || []).find((item) => item.id === workflowId) || null;
+    videoState.workflow = workflow ? workflow.id : '';
+    const hint = videoEl('video-workflow-hint');
+    if (hint) hint.textContent = workflow ? (workflow.description || '') : 'Choose a workflow or set every option yourself.';
+    if (!workflow) return;
+    const modeInput = videoEl(workflow.mode === 'stitch' ? 'video-mode-stitch' : 'video-mode-ai');
+    if (modeInput) {
+        modeInput.checked = true;
+        if (typeof videoApplyMode === 'function') videoApplyMode();
+    }
+    const frames = videoEl('video-frames');
+    if (frames && workflow.frames) frames.value = workflow.frames;
+    const fps = videoEl('video-fps');
+    if (fps && workflow.fps) fps.value = workflow.fps;
+    const outputVideo = videoEl('video-output-video');
+    const outputGif = videoEl('video-output-gif');
+    if (workflow.output_format === 'gif' && outputGif) outputGif.checked = true;
+    else if (outputVideo) outputVideo.checked = true;
 }
 
 function videoSetProgress(pct) {
@@ -15470,6 +15526,12 @@ async function generateVideo() {
         }
     }
 
+    const activeWorkflow = (videoState.workflows || []).find((item) => item.id === videoState.workflow);
+    if (activeWorkflow && activeWorkflow.requires_references && !stitchMode && videoState.refs.length < activeWorkflow.requires_references) {
+        videoToast?.(`This workflow needs at least ${activeWorkflow.requires_references} reference image.`, 'info');
+        return;
+    }
+
     const body = {
         prompt,
         output_format: outputFormat,
@@ -15481,6 +15543,7 @@ async function generateVideo() {
         ref_images: stitchMode ? [] : videoState.refs,
         keyframes: stitchMode ? videoState.keyframes : [],
     };
+    if (videoState.workflow) body.workflow = videoState.workflow;
     if (videoState.audio) body.ref_audios = [videoState.audio];
 
     const btn = videoEl('video-generate-btn');
