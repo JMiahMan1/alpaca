@@ -1526,7 +1526,11 @@ def create_app(
             f"SELECT {resume_columns}, m.job_id IS NOT NULL AS drained FROM jobs j"
             " LEFT JOIN maintenance_jobs m ON m.job_id=j.id"
             " WHERE j.state IN ('requested', 'queued', 'running')"
-            " ORDER BY m.job_id IS NULL, CASE WHEN m.job_id IS NULL THEN j.lane END,"
+            " ORDER BY m.job_id IS NULL,"
+            " CASE WHEN m.job_id IS NULL THEN"
+            "   CASE j.state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'requested' THEN 2 ELSE 3 END"
+            " END,"
+            " CASE WHEN m.job_id IS NULL THEN j.lane END,"
             " CASE WHEN m.job_id IS NULL THEN j.priority END, j.created_at"
         )
         resumed: list[str] = []
@@ -1836,8 +1840,8 @@ def create_app(
         queue_fixup({**job, "priority": landing_priority}, str(path), 1, requested_by="landing")
 
     def landing_needs_person(job_id: str, reason: str) -> None:
-        curator.store.execute("UPDATE jobs SET state='needs_human', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
-        curator.supervisor.emit(job_id, "JOB_NEEDS_HUMAN", {"job_id": job_id, "reason": reason, "source": "landing"})
+        curator.store.execute("UPDATE jobs SET state='failed', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
+        curator.supervisor.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "source": "landing"})
 
     lander = landing.Landing(curator.store, send_back_from_landing, landing_needs_person)
     app.state.lander = lander
@@ -3284,9 +3288,11 @@ def create_app(
     ) -> dict[str, Any]:
         """List reviews needing human attention.
 
-        waiting = needs_human jobs, plus awaiting_review jobs that actually have
+        waiting = needs_human jobs plus awaiting_review jobs that actually have
         commits between their base and current HEAD. Awaiting_review jobs with
-        no commits are excluded. needs_human jobs always stay listed.
+        no commits are excluded. needs_human jobs always stay listed. The page
+        splits the list into jobs the Curator is reviewing itself and jobs that
+        truly ask a person.
         """
         clamped = max(1, min(200, limit))
         total_all = None
@@ -3310,8 +3316,13 @@ def create_app(
             job_id = row["id"]
             head_sha, repo_dir = _job_head(row)
 
-            # For awaiting_review jobs with no commits, skip them in 'waiting' state
+            # For awaiting_review jobs with no commits, skip them in 'waiting' state.
             if state != "all" and row.get("state") == "awaiting_review" and not head_sha:
+                continue
+            # A job with an active AI review lock is being reviewed automatically, not waiting for a person.
+            if state != "all" and row.get("state") == "awaiting_review" and curator.store.fetchone(
+                "SELECT 1 FROM review_locks WHERE job_id=? AND expires_at>?", (job_id, utc_now_iso())
+            ):
                 continue
 
             # A stopped job is listed only when it truly asks a person: while

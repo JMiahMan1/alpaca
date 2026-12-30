@@ -101,6 +101,7 @@ def _start_service(tmp: Path, *, db: Path, worker: Path, extra_env: dict[str, st
             "CURATOR_AVAILABILITY_S": "0",
             "CURATOR_REMINDER_POLL_S": "0",
             "PYTHONUNBUFFERED": "1",
+            "CURATOR_TOKEN": "",
         }
     )
     if extra_env:

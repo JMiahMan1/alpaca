@@ -398,7 +398,6 @@ def needs_review(store: Store, job: dict[str, Any], now: float) -> bool:
         "SELECT 1 FROM job_events WHERE job_id=? AND sequence>? AND ("
         " type='AI_REVIEW_LEFT'"
         f" OR (type='AI_REVIEW_SKIPPED' AND COALESCE(json_extract(payload_json, '$.reason'), '') IN ({skip_marks}))"
-        " OR (type='AI_REVIEW_FALLBACK' AND COALESCE(json_extract(payload_json, '$.reason'), '')='unreadable')"
         ") LIMIT 1",
         (job_id, int(work["s"]), *_TERMINAL_SKIP_REASONS),
     ):
@@ -412,7 +411,8 @@ def needs_review(store: Store, job: dict[str, Any], now: float) -> bool:
         (job_id, int(work["s"])),
     ) or {"n": 0, "total": 0, "at": None}
     if int(tried["n"]) >= MAX_REVIEW_RETRIES:
-        return False
+        last_try = tried["at"] or job.get("updated_at")
+        return now - (iso_to_epoch(last_try) or now) >= LONGEST_WAIT_S
     if tried["at"]:
         backoff_step = max(int(tried["n"]), int(tried["total"]))
         wait = min(LONGEST_WAIT_S, REVIEW_RETRY_S * 2 ** max(0, backoff_step - 1))

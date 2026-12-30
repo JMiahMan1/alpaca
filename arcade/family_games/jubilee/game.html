@@ -521,9 +521,15 @@
     .jb-logo { display: none; }            /* the code chip names the room */
     #jb-round { padding: 3px 6px; }
   }
+  @media (max-width: 480px) {
+    .jb-chip { flex-shrink: 1; white-space: normal; flex-wrap: wrap; }
+    #jb-top { padding: 1px 4px; gap: 5px; flex-wrap: wrap; }
+    #jb-action { gap: 4px; }
+    #jb-action .jb-btn { min-height: 42px; padding: 7px 12px; font-size: 13px; }
+  }
   @media (max-width: 440px) {
     .jb-logo small { display: none; }
-    #jb-top { gap: 4px; }
+    #jb-top { gap: 4px; flex-wrap: wrap; }
     .jb-logo { font-size: 15px; }
     .jb-chip { padding: 3px 7px; gap: 3px; font-size: 10.5px; min-height: 36px; }
     .jb-icon { width: 34px; height: 34px; min-width: 34px; min-height: 34px; font-size: 14px; border-radius: 10px; }
@@ -553,7 +559,20 @@
   .invited #jb-own { display: block; width: 100%; margin-top: 12px; }
   .invited #jb-join-block { margin-top: 18px; }
   .invited #jb-join { flex: 1 1 auto !important; min-height: 60px; font-size: 20px; }
-  @media (max-width: 359px) {
+  /* Extra-compact layout for very narrow portrait phones (e.g. 320x640) */
+  @media (max-width: 360px) {
+    #jb-board-wrap { width: min(calc(100vw - 12px), 30dvh, 520px) !important; }
+    #jb-action { min-height: 34px; gap: 3px; }
+    #jb-action .jb-btn { min-height: 32px; padding: 4px 8px; font-size: 11px; }
+    #jb-players { gap: 3px; padding: 1px 2px 1px; }
+    .jb-player { min-width: 100px; padding: 3px 6px 3px 3px; }
+    .jb-player .face { width: 30px; height: 30px; font-size: 16px; }
+    .jb-player .nm { font-size: 10px; max-width: 65px; }
+    .jb-player .cash { font-size: 10px; }
+    #jb-tray { font-size: 10px; }
+    #jb-panel { border-radius: 12px; }
+    #jb-tabs { min-height: 36px; }
+    .jb-tab { min-height: 36px; font-size: 11.5px; padding: 6px 4px; }
     .jb-rulesets.seg .jb-ruleset b { font-size: 12.5px; }
     .jb-rulesets.seg { gap: 5px; }
   }
@@ -630,6 +649,13 @@
         <label class="jb-label">How do you want to play?</label>
         <div class="jb-rulesets seg" id="jb-rulesets" role="radiogroup" aria-label="Rulebook"></div>
         <p class="jb-rsdesc" id="jb-rsdesc"></p>
+        <label class="jb-label">Round limit</label>
+      <div class="jb-roundlimiter seg" id="jb-round-limit" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(80px,1fr));gap:6px;margin-top:6px">
+          <button class="jb-toggle" data-rule="round_limit_12">12</button>
+          <button class="jb-toggle" data-rule="round_limit_25">25</button>
+          <button class="jb-toggle" data-rule="round_limit_50">50</button>
+          <button class="jb-toggle" data-rule="round_limit_unlimited">Unlimited</button>
+        </div>
         <button class="jb-more" id="jb-more" aria-expanded="false" aria-controls="jb-more-body">House rules &amp; specials <span class="sum" id="jb-more-sum"></span><span class="chev">▾</span></button>
         <div id="jb-more-body" hidden>
           <div class="jb-lsub">House rules</div>
@@ -1283,6 +1309,7 @@ var state = {
   meSeat: null, busy: false, pollTimer: null,
   endedShown: false, scorePosted: false,
   ruleset: "classic",
+  roundLimitKey: "round_limit_25",
   toggles: { jackpot: false, double_go: false, no_auction: false,
              sword_drill: true, feast: true, jubilee_year: true, kingdom_win: false },
   token: "ark",
@@ -1352,10 +1379,46 @@ $('jb-exit').innerHTML = ui('close');
         state.ruleset = btn.getAttribute('data-rs');
         // Quick Game plays for kingdoms; the others for the long haul.
         state.toggles.kingdom_win = state.ruleset === 'quick';
+        // Default round limit selector when ruleset changes
+        var rlGrp = $('jb-round-limit');
+        if (rlGrp) {
+          var defaultKey = state.ruleset === 'familyfun' ? 'round_limit_12' : 'round_limit_25';
+          // De-select all, then select the default
+          rlGrp.querySelectorAll('.jb-toggle').forEach(function (b) { b.classList.remove('on'); });
+          var defaultBtn = rlGrp.querySelector('.jb-toggle[data-rule="' + defaultKey + '"]');
+          if (defaultBtn) defaultBtn.classList.add('on');
+          state.roundLimitKey = defaultKey;
+        }
         renderRulesets(); renderToggles();
       });
     });
+    // Ensure round limit buttons reflect current ruleset default
+    renderRoundLimitDefaults();
   }
+
+  function renderRoundLimitDefaults() {
+    var rlGrp = $('jb-round-limit');
+    if (!rlGrp) return;
+    var ruleset = state.ruleset;
+    // Reset all buttons
+    rlGrp.querySelectorAll('.jb-toggle').forEach(function (b) { b.classList.remove('on'); });
+    // Set the default based on ruleset
+    var defaultKey = (ruleset === 'familyfun') ? 'round_limit_12' : 'round_limit_25';
+    var defaultBtn = rlGrp.querySelector('.jb-toggle[data-rule="' + defaultKey + '"]');
+    if (defaultBtn) defaultBtn.classList.add('on');
+    state.roundLimitKey = defaultKey;
+  }
+
+  // Round limit selector: mutually exclusive choice stored in state.
+  document.querySelectorAll('#jb-round-limit .jb-toggle').forEach(function (btn) {
+    tap(btn, function () {
+      var grp = $('jb-round-limit');
+      grp.querySelectorAll('.jb-toggle').forEach(function (b) { b.classList.remove('on'); });
+      btn.classList.add('on');
+      state.roundLimitKey = btn.getAttribute('data-rule');
+      kit.haptic(10);
+    });
+  });
 
   var RULE_HELP = {
     jackpot: '🍯 Taxes and fines go into a pot. Rest on the Sabbath to collect it all.',
@@ -1456,12 +1519,33 @@ $('jb-exit').innerHTML = ui('close');
     }
   }
 
+  // Determine round_limit based on ruleset and user selection
+  function roundLimitForRuleset(ruleset) {
+    if (ruleset === 'familyfun') return 12;
+    return 25;  // classic or quick
+  }
+
   tap($('jb-create'), async function () {
     var name = nameInput.value.trim();
     if (!name) { $('jb-lobby-err').textContent = 'What should we call you?'; nameInput.focus(); return; }
     $('jb-lobby-err').textContent = '';
+    // Build round_limit: default per ruleset, but allow host to override via selector
+    var roundLimitVal = null;
+    var rlBtn = document.querySelector('#jb-round-limit .jb-toggle.on');
+    if (rlBtn) {
+      var rlKey = rlBtn.getAttribute('data-rule');
+      if (rlKey === 'round_limit_unlimited') {
+        roundLimitVal = null;
+      } else {
+        roundLimitVal = parseInt(rlKey.replace('round_limit_', ''), 10);
+      }
+    } else {
+      // No selector active: use preset default for the ruleset
+      roundLimitVal = roundLimitForRuleset(state.ruleset);
+    }
     var out = await post('/api/jubilee/rooms', {
       name: name, token: state.token, ruleset: state.ruleset,
+      round_limit: roundLimitVal,
       jackpot: state.toggles.jackpot, double_go: state.toggles.double_go, no_auction: state.toggles.no_auction,
       sword_drill: state.toggles.sword_drill, feast: state.toggles.feast,
       jubilee_year: state.toggles.jubilee_year, kingdom_win: state.toggles.kingdom_win,
@@ -2027,8 +2111,12 @@ $('jb-exit').innerHTML = ui('close');
     var room = state.room;
     $('jb-code-v').textContent = room ? room.code : '····';
     var j = room && room.status === 'playing' ? room.jubilee : null;
-    var chip = '' + (room ? room.round : 1);
-    if (j) chip += '<span class="jb-chipx' + (j.in_rounds <= 1 ? ' soon' : '') + '" title="Rounds until the Year of Jubilee">' + ui('horn') + j.in_rounds + '</span>';
+    var roundStr = '';
+    if (room && room.round_limit !== undefined && room.round_limit !== null) {
+      roundStr = ' / ' + room.round_limit;
+    }
+    var chip = (room ? room.round : 1) + roundStr;
+    if (j) chip += '<span class="jb-chipx jb-bonus' + (j.in_rounds <= 1 ? ' soon' : '') + '" title="Year of Jubilee bonus in ' + j.in_rounds + ' rounds">' + ui('horn') + ' BONUS IN ' + j.in_rounds + '</span>';
     if ($('jb-round-v').innerHTML !== chip) $('jb-round-v').innerHTML = chip;
     document.body.classList.toggle('jb-playing', !!(room && room.status === 'playing'));
   }
@@ -3333,7 +3421,7 @@ $('jb-exit').innerHTML = ui('close');
     $('jb-end-standings').innerHTML = html;
     var why = { kingdom: '👑 ' + (winner.name || '') + ' rules three kingdoms!', 'last-standing': 'The last one standing.',
       'quick-game': 'Two bankruptcies end the Quick Game.', 'family-fun-full-rounds': 'Twelve full rounds - the richest household wins.',
-      'round-limit': 'The round limit - the richest household wins.' }[room.result] || '';
+      'round-limit': room.round_limit !== undefined && room.round_limit !== null ? room.round_limit + ' full rounds - the richest household wins.' : 'The round limit - the richest household wins.' }[room.result] || '';
     $('jb-end-sub').textContent = why;
     $('jb-end-awards').innerHTML = (room.awards || []).map(function (a, i) {
       return '<div class="jb-award" style="animation-delay:' + (0.5 + i * 0.18).toFixed(2) + 's"><span class="ic">' + esc(a.icon) + '</span><b>' + esc(a.title) + '</b>' +
@@ -3648,7 +3736,7 @@ $('jb-exit').innerHTML = ui('close');
     #jb-main { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; justify-content: flex-start; }
     #jb-board-wrap { flex: 0 0 auto; }
     #jb-side { flex: 1 0 auto; }
-    #jb-panel { flex: 1 0 170px; min-height: 170px; }
+    #jb-panel { flex: 1 1 120px; min-height: 110px; }
     #jb-tabbody { flex: 1 1 0; }
   }
   @media (max-width: 819px) and (orientation: portrait) and (max-height: 860px) {

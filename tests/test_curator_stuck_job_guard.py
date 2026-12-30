@@ -482,3 +482,31 @@ def test_watchdog_stops_job_after_total_verification_failures_across_commits_and
     assert decision.action == "continue"
     brief_text = sr.continue_brief(updated, action["reason"], tries=0)
     assert "contradicts a passing" in brief_text
+
+
+def test_worker_state_guard_preserves_watchdog_needs_human(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    store.execute("UPDATE jobs SET state='needs_human' WHERE id=?", (job_id,))
+
+    assert supervisor._set_state(job_id, "queued", only_from=("running",)) is False
+    row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+    assert row["state"] == "needs_human"
+
+    result = supervisor._wait_for_the_old_writer(job_id, "a writer is still active in the worktree after an interrupt")
+    assert result["status"] == "needs_human"
+    row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+    assert row["state"] == "needs_human"
+    assert "CAPACITY_REQUEUE" not in event_types(store, job_id)
+
+    restarted = supervisor._run(job_id, selection())
+    assert restarted == {"status": "needs_human"}
+    row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+    assert row["state"] == "needs_human"
+    assert "JOB_STARTED" not in event_types(store, job_id)
+
+    assert supervisor._set_state(job_id, "queued", only_from=("needs_human",)) is True
+    row = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+    assert row["state"] == "queued"

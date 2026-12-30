@@ -2247,3 +2247,241 @@ def test_video_lora_words_are_kept_in_the_prompt(proxy_client, proxy, monkeypatc
     forwarded = client.post.call_args.kwargs["json"]
     assert forwarded["prompt"].startswith("aerial drone shot:")
     assert "sunset over the bay" in forwarded["prompt"]
+
+def test_generate_video_validates_face_profiles(proxy_client):
+    """face_profiles shape and limit validation: invalid input -> 400, valid input is not rejected by validation."""
+    _1px = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+    # Not a list at all.
+    resp = proxy_client.post("/v1/videos/generations", json={"face_profiles": "not-a-list"})
+    assert resp.status_code == 400
+
+    # Too many spouse groups (> 2).
+    resp = proxy_client.post("/v1/videos/generations", json={"face_profiles": [[_1px], [_1px], [_1px]]})
+    assert resp.status_code == 400
+
+    # Empty group.
+    resp = proxy_client.post("/v1/videos/generations", json={"face_profiles": [[]]})
+    assert resp.status_code == 400
+
+    # Group with too many images (> 4).
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"face_profiles": [[_1px, _1px, _1px, _1px, _1px]]},
+    )
+    assert resp.status_code == 400
+
+    # Empty image data inside a group.
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"face_profiles": [[_1px, ""]]},
+    )
+    assert resp.status_code == 400
+
+    # Valid shapes (1 group, 2 groups) are not rejected by face_profiles validation.
+    # They proceed past validation and fail later (404: no model installed), never 400 from validation.
+    resp = proxy_client.post("/v1/videos/generations", json={"face_profiles": [[_1px]]})
+    assert resp.status_code != 400
+    resp = proxy_client.post("/v1/videos/generations", json={"face_profiles": [[_1px], [_1px]]})
+    assert resp.status_code != 400
+
+
+def test_generate_video_face_profiles_composes_start_frame_with_face_roles(
+    proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path
+):
+    """face_profiles are forwarded into the Qwen start-frame composition as face references.
+
+    The composed frame becomes the init image; face profiles are not sent raw to
+    vid_gen and nothing is written to disk.
+    """
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+    monkeypatch.setattr(proxy, "video_clips_dir", lambda: clips_dir)
+    monkeypatch.setattr(proxy, "_video_profile_info", lambda _m: ({"fps": 24, "width": 768, "height": 512}, True))
+
+    _1px = (
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    composed = "data:image/png;base64,COMPOSED-START-FRAME"
+    captured = {}
+
+    async def _fake_compose(sd_url, ref_images, prompt_text, width, height, face_profiles=None):
+        captured["ref_images"] = list(ref_images)
+        captured["face_profiles"] = face_profiles
+        return composed
+
+    monkeypatch.setattr(proxy, "_compose_reference_start_frame", _fake_compose)
+
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"data": [{"b64_json": base64.b64encode(fake_mp4).decode("ascii")}]},
+    )
+
+    face = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "reference",
+            "prompt": "the couple walks together",
+            "ref_images": [_1px, _1px],
+            "face_profiles": [[face], [face]],
+            "output_format": "video",
+        },
+    )
+    assert resp.status_code == 200
+    # The composition was invoked with the profile face photos as face references.
+    assert captured["ref_images"] == [_1px, _1px]
+    assert captured["face_profiles"] == [[face], [face]]
+    # The composed frame is the init image; face profiles are consumed client-side,
+    # not forwarded raw to sd-server's vid_gen.
+    vid_payload = client.post.call_args_list[-1].kwargs["json"]
+    assert vid_payload["init_image"] == composed
+    assert "face_profiles" not in vid_payload
+
+
+def test_generate_video_face_profiles_composes_leading_keyframe(
+    proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path
+):
+    """keyframes + face_profiles: the opening keyframe is composited with the profile faces."""
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+    monkeypatch.setattr(proxy, "video_clips_dir", lambda: clips_dir)
+    monkeypatch.setattr(proxy, "_video_profile_info", lambda _m: ({"fps": 24, "width": 768, "height": 512}, True))
+
+    _1px = (
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    composed = _1px
+    captured = {}
+
+    async def _fake_compose(sd_url, ref_images, prompt_text, width, height, face_profiles=None):
+        captured["ref_images"] = list(ref_images)
+        captured["face_profiles"] = face_profiles
+        return composed
+
+    monkeypatch.setattr(proxy, "_compose_reference_start_frame", _fake_compose)
+
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"data": [{"b64_json": base64.b64encode(fake_mp4).decode("ascii")}]},
+    )
+
+    face = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "keyframes",
+            "prompt": "the couple walks together",
+            "keyframes": [_1px, _1px],
+            "face_profiles": [[face], [face]],
+            "output_format": "video",
+        },
+    )
+    assert resp.status_code == 200
+    # Opening keyframe composited with the couple's profile faces.
+    assert captured["ref_images"] == [_1px]
+    assert captured["face_profiles"] == [[face], [face]]
+    vid_payload = client.post.call_args_list[0].kwargs["json"]
+    assert vid_payload["init_image"] == composed
+
+
+def test_generate_video_face_profiles_ephemeral_no_disk_no_face_in_record(
+    proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path
+):
+    """ephemeral + face_profiles: nothing written to disk; face data redacted from the request monitor record."""
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+    monkeypatch.setattr(proxy, "video_clips_dir", lambda: clips_dir)
+    monkeypatch.setattr(proxy, "_video_profile_info", lambda _m: ({"fps": 24, "width": 768, "height": 512}, True))
+
+    _1px = (
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    face = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+    _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"data": [{"b64_json": base64.b64encode(fake_mp4).decode("ascii")}]},
+    )
+    reg_mock = MagicMock()
+    monkeypatch.setattr(proxy, "register_active_request", reg_mock)
+    monkeypatch.setattr(proxy, "complete_active_request", MagicMock())
+
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "reference",
+            "prompt": "Secret private prompt",
+            "ref_images": [_1px],
+            "face_profiles": [[face]],
+            "ephemeral": True,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["data"][0]["b64_json"]
+    assert "url" not in body["data"][0]
+    assert "filename" not in body["data"][0]
+    assert list(clips_dir.iterdir()) == []
+    # Request history must not retain the private prompt, input photos, or face profiles.
+    recorded_payload = reg_mock.call_args[0][3]
+    assert recorded_payload.get("ephemeral") is True
+    assert "prompt" not in recorded_payload
+    assert "face_profiles" not in recorded_payload
+    assert "ref_images" not in recorded_payload
+
+
+def test_generate_video_face_profiles_composition_failure_falls_back(
+    proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path
+):
+    """When face composition is unavailable or fails, current behavior is used (keyframes from refs)."""
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+    monkeypatch.setattr(proxy, "video_clips_dir", lambda: clips_dir)
+    monkeypatch.setattr(proxy, "_video_profile_info", lambda _m: ({"fps": 24, "width": 768, "height": 512}, True))
+    monkeypatch.setattr(proxy, "_compose_reference_start_frame", AsyncMock(return_value=None))
+
+    _1px = (
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    face = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+    monkeypatch.setattr(proxy.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(
+        proxy, "stitch_video_files", lambda _paths, out: (out.write_bytes(fake_mp4), out)[1]
+    )
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"data": [{"b64_json": base64.b64encode(fake_mp4).decode("ascii")}]},
+    )
+
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "reference",
+            "prompt": "the couple walks together",
+            "ref_images": [_1px, _1px, _1px],
+            "face_profiles": [[face], [face]],
+            "output_format": "video",
+        },
+    )
+    assert resp.status_code == 200
+    # Composition returned None -> fell back to keyframes = ref_images (current behavior).
+    assert client.post.await_count == 2
+    first, second = (call.kwargs["json"] for call in client.post.call_args_list)
+    assert first["init_image"] == _1px
+    assert first["end_image"] == _1px
+    assert second["init_image"] == _1px
+    assert second["end_image"] == _1px

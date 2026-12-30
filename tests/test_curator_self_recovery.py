@@ -224,8 +224,9 @@ def test_full_reviewers_do_not_use_up_the_tries_of_a_review(world):
         event("AI_REVIEW_EXHAUSTED", NOW - 80000, reason="reviewers full")
     assert sr.needs_review(store, row, NOW)
     for _ in range(sr.MAX_REVIEW_RETRIES):
-        event("AI_REVIEW_EXHAUSTED", NOW - 70000)
+        event("AI_REVIEW_EXHAUSTED", NOW - 10)
     assert not sr.needs_review(store, row, NOW)
+    assert sr.needs_review(store, row, NOW + sr.LONGEST_WAIT_S)
 
 
 def test_a_job_sent_on_by_a_person_starts_counting_anew(world):

@@ -29,6 +29,7 @@ Endpoints:
   GET  /api/voices/prompts -> read-aloud script for recording a custom voice
   GET  /api/voices    -> custom voice profiles
   POST /api/voices    -> {name, consent, recordings: [{prompt_id, audio_b64}]} -> profile
+  POST /api/voices/learn -> {consent, clips} -> build/refresh a profile from learned clips
   PATCH  /api/voices/<id> -> {name?, base_voice?} edit a profile
   DELETE /api/voices/<id>
   POST /api/voices/identify   -> {audio_b64, threshold?} -> who is speaking
@@ -699,6 +700,79 @@ async def api_voices_create(request: Request):
     _pairing_tasks.add(search)
     search.add_done_callback(_pairing_tasks.discard)
     return {"voice": meta}
+
+
+@app.post("/api/voices/learn")
+async def api_voices_learn(request: Request):
+    """{consent: true, profile_id?, name?, clips: [{id?, audio_b64, mime?, transcript, duration_s?, source?}]}
+    -> build (or refresh) a custom voice profile from learned clips.
+
+    A clip that is not usable (bad WAV, too short, silent, low speech ratio,
+    low SNR, clipping, duplicate, missing transcript) is skipped with a
+    reason instead of failing the request. Nothing about a clip (audio,
+    base64, transcript, id) is logged.
+    """
+    data = await request.json()
+    if not isinstance(data, dict) or data.get("consent") is not True:
+        return JSONResponse({"error": "confirm this is your voice or that the speaker agreed to be cloned"},
+                            status_code=400)
+    clips_raw = data.get("clips")
+    if not isinstance(clips_raw, list) or not clips_raw:
+        return JSONResponse({"error": "clips must be a non-empty list"}, status_code=400)
+    if len(clips_raw) > voice_clone.LEARN_MAX_CLIPS:
+        return JSONResponse({"error": f"learn accepts at most {voice_clone.LEARN_MAX_CLIPS} clips, got {len(clips_raw)}"},
+                            status_code=400)
+    profile_id = data.get("profile_id")
+    if profile_id is not None and not isinstance(profile_id, str):
+        return JSONResponse({"error": "profile_id must be a string"}, status_code=400)
+    name = data.get("name")
+    if name is not None and not isinstance(name, str):
+        return JSONResponse({"error": "name must be a string"}, status_code=400)
+    clips = []
+    declared = 0.0
+    for i, c in enumerate(clips_raw):
+        if not isinstance(c, dict):
+            return JSONResponse({"error": f"clip {i + 1} must be an object"}, status_code=400)
+        audio_b64 = c.get("audio_b64")
+        if not isinstance(audio_b64, str) or not audio_b64:
+            return JSONResponse({"error": f"clip {i + 1} needs audio_b64"}, status_code=400)
+        try:
+            blob = base64.b64decode(audio_b64, validate=True)
+        except Exception:
+            return JSONResponse({"error": f"clip {i + 1} audio_b64 is not valid base64"}, status_code=400)
+        if not blob:
+            return JSONResponse({"error": f"clip {i + 1} audio_b64 decoded to zero bytes"}, status_code=400)
+        if len(blob) > voice_clone.MAX_UPLOAD_BYTES:
+            return JSONResponse({"error": f"clip {i + 1} is larger than {voice_clone.MAX_UPLOAD_BYTES // (1024 * 1024)} MB"},
+                                status_code=400)
+        if c.get("mime", "audio/wav") != "audio/wav":
+            return JSONResponse({"error": f"clip {i + 1} mime must be 'audio/wav'"}, status_code=400)
+        duration_s = c.get("duration_s")
+        if duration_s is not None:
+            if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)) or not duration_s > 0:
+                return JSONResponse({"error": f"clip {i + 1} duration_s must be a positive number"}, status_code=400)
+            declared += float(duration_s)
+            if declared > voice_clone.LEARN_MAX_TOTAL_S:
+                return JSONResponse({"error": f"learn accepts at most {voice_clone.LEARN_MAX_TOTAL_S:.0f}s of audio"},
+                                    status_code=400)
+        transcript = c.get("transcript")
+        clips.append({"id": c.get("id"), "audio": blob,
+                       "transcript": transcript if isinstance(transcript, str) else "",
+                       "duration_s": duration_s, "source": c.get("source")})
+    try:
+        async with _lock:
+            result = await asyncio.to_thread(voice_clone.learn_profile, profile_id, name, clips)
+            _state["last_used"]["tts"] = time.time()  # type: ignore[index]
+    except KeyError as e:
+        return JSONResponse({"error": f"unknown profile '{e.args[0]}'"}, status_code=404)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=422)
+    except Exception as e:
+        logger.exception("voice learn failed")
+        return JSONResponse({"error": f"voice learn failed: {e}"}, status_code=500)
+    finally:
+        _empty_cache()
+    return result
 
 
 @app.patch("/api/voices/{pid}")
