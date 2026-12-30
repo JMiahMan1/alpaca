@@ -4165,9 +4165,9 @@ def video_capabilities_api():
 def video_workflows_api():
     """List the named AI Video workflows available to the video studio."""
     try:
-        from web.video_workflows import list_video_workflows, DEFAULT_VIDEO_WORKFLOW
+        from web.video_workflows import DEFAULT_VIDEO_WORKFLOW, list_video_workflows
     except ImportError:
-        from video_workflows import list_video_workflows, DEFAULT_VIDEO_WORKFLOW
+        from video_workflows import DEFAULT_VIDEO_WORKFLOW, list_video_workflows
     return jsonify({"workflows": list_video_workflows(), "default": DEFAULT_VIDEO_WORKFLOW})
 
 
