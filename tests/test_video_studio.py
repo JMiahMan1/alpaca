@@ -2007,3 +2007,63 @@ def test_choose_rejects_beloved_lora_without_trusted_header_on_video_route(tmp_p
     # With the trusted header (is_beloved=True) the beloved LoRA is accepted.
     chosen = image_loras.choose("v", place, "ltx-2", is_video=True, is_beloved=True)
     assert len(chosen) == 1
+
+
+def test_video_lora_model_mismatch_is_400(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    """A video LoRA whose sidecar models do not match the requested video model is rejected cleanly."""
+    place = _make_video_lora_folder(tmp_path, monkeypatch, proxy)
+    _write_lora(place, "other", {"label": "Other", "video": True, "models": ["wan"], "strength": 0.5})
+    _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-1", "status": "completed", "data": [{"b64_json": "fake"}]},
+    )
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "ltx-2", "prompt": "x", "lora": ["other"]},
+    )
+    assert resp.status_code == 400, resp.text
+    detail = resp.json()["detail"].lower()
+    assert "does not work" in detail or "model" in detail
+
+
+def test_video_lora_non_video_flag_still_works_on_image_route(proxy_client, proxy, monkeypatch, tmp_path):
+    """A LoRA without video:true is rejected on the video route but remains usable on the image route."""
+    import httpx as _httpx
+
+    place = _make_video_lora_folder(tmp_path, monkeypatch, proxy)
+    _write_lora(place, "imgonly", {"label": "ImgOnly", "models": ["qwen-image"], "strength": 0.8})
+
+    async def nothing(*_a, **_k):
+        return None
+
+    async def capabilities(*_a, **_k):
+        return {"loras": []}
+
+    class Engine:
+        def __init__(self):
+            self.calls = []
+
+        async def post(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            return _httpx.Response(200, json={"data": [{"b64_json": "AA=="}]})
+
+    engine = Engine()
+    monkeypatch.setattr(proxy, "ensure_sd_model_loaded", nothing)
+    monkeypatch.setattr(proxy, "get_sd_capabilities", capabilities)
+    monkeypatch.setattr(proxy, "client_sd_httpx", engine)
+
+    # Video route rejects it.
+    video_resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "ltx-2", "prompt": "x", "lora": ["imgonly"]},
+    )
+    assert video_resp.status_code == 400, video_resp.text
+
+    # Image route still accepts it (unchanged image behavior).
+    image_resp = proxy_client.post(
+        "/v1/images/generations",
+        json={"model": "qwen-image-edit-2511:q3_k_s", "prompt": "a cat", "size": "512x512", "n": 1, "lora": ["imgonly"]},
+    )
+    assert image_resp.status_code == 200, image_resp.text
+    assert len(engine.calls) == 1
