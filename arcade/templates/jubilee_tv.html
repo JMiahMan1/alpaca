@@ -830,7 +830,12 @@
       TV.clock.note(d.room.server_time, sent); TV.playing();
       var room = d.room;
       $("tv-code").textContent = room.code || PINNED;
-      $("tv-round").textContent = room.round || 1;
+      // Display ROUND X / Y in the top pill (markup already prints "ROUND ")
+      var rlStr = "";
+      if (room.round_limit !== undefined && room.round_limit !== null) {
+        rlStr = " / " + room.round_limit;
+      }
+      $("tv-round").textContent = (room.round || 1) + rlStr;
       $("tv-ruleset").textContent = (room.ruleset || "classic").toUpperCase();
       document.body.className = room.status === "playing" ? "playing" : room.status === "lobby" ? "lobbying" : "";
       var was = lastStatus; lastStatus = room.status;
@@ -1768,8 +1773,15 @@
   }
   function centerHtml(room) {
     var p = room.players && room.players[room.turn];
-    var pills = '<span class="pill">ROUND ' + (room.round || 1) + '</span>';
-    if (room.jubilee) pills += '<span class="pill">🎺 JUBILEE IN ' + room.jubilee.in_rounds + '</span>';
+    var pills = '';
+    // Display ROUND X / Y when round_limit is set, otherwise just ROUND X
+    if (room.round_limit !== undefined && room.round_limit !== null) {
+      pills += '<span class="pill">ROUND ' + (room.round || 1) + ' / ' + room.round_limit + '</span>';
+    } else {
+      pills += '<span class="pill">ROUND ' + (room.round || 1) + '</span>';
+    }
+    // Relabel JUBILEE IN N to JUBILEE BONUS IN N
+    if (room.jubilee) pills += '<span class="pill">🎺 JUBILEE BONUS IN ' + room.jubilee.in_rounds + '</span>';
     if (room.feast_name) pills += '<span class="pill">🍇 FEAST: ' + esc(room.feast_name) + '</span>';
     if (room.kingdom_goal) pills += '<span class="pill">👑 ' + room.kingdom_goal + ' KINGDOMS WIN</span>';
     var now = "";
@@ -1914,8 +1926,9 @@
       var p = sorted[j];
       rows += '<div class="stRow' + (p.seat === winner.seat ? " winner" : "") + '"><div class="rk">' + (j + 1) + '</div><div class="nm">' + tokenBadge(p.token, seatColor(p.seat), "tkI") + '<span>' + esc(p.name) + '</span></div><div class="nw">$' + fmt(p.net_worth) + '</div></div>';
     }
+    var roundLimitStr = room.round_limit !== undefined && room.round_limit !== null ? room.round_limit + " full rounds - the richest household wins" : "full rounds - the richest household wins";
     var why = { kingdom: "👑 Three kingdoms!", "last-standing": "The last one standing", "quick-game": "Two bankruptcies end the Quick Game",
-      "family-fun-full-rounds": "Twelve full rounds: the richest household wins", "round-limit": "The round limit: the richest household wins" }[room.result] || "";
+      "family-fun-full-rounds": "Twelve full rounds: the richest household wins", "round-limit": roundLimitStr }[room.result] || "";
     var aw = "", list = room.awards || [];
     for (var k = 0; k < list.length; k++) {
       aw += '<div class="award" style="animation-delay:' + (0.6 + k * 0.2).toFixed(1) + 's"><span class="ic">' + esc(list[k].icon) + '</span><b>' + esc(list[k].title) + '</b>'

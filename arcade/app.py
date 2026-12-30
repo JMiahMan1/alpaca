@@ -1997,6 +1997,8 @@ def api_jubilee_rooms():
     # a room always got its rulebook's defaults whatever the lobby showed.
     for rule in JUBILEE_RULE_FLAGS:
         payload[rule] = body.get(rule)
+    if "round_limit" in body:
+        payload["round_limit"] = body.get("round_limit")
     code = body.get("code")
     return _jubilee_call(lambda: jubilee.join_room(code, payload) if code else jubilee.create_room(payload))
 
