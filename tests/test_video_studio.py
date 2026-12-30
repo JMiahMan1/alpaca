@@ -2070,3 +2070,97 @@ def test_video_lora_non_video_flag_still_works_on_image_route(proxy_client, prox
     )
     assert image_resp.status_code == 200, image_resp.text
     assert len(engine.calls) == 1
+
+
+def test_video_lora_fits_router_style_model_names(tmp_path):
+    """Point 2: fits() works for router-style video model names and unstated models lists.
+
+    A sidecar saying models: ["ltx"] must match the full router model ID such as
+    ltx-2.5-22b-distilled--q4_k_m, and a sidecar that does not say models at all is let
+    through, as it is for image models.
+    """
+    import json as _json
+
+    place = tmp_path / "companions" / "lora"
+    place.mkdir(parents=True)
+    (place / "drone.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "drone.json").write_text(
+        _json.dumps({"label": "Drone", "models": ["ltx"], "video": True}), encoding="utf-8"
+    )
+    (place / "any.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "any.json").write_text(_json.dumps({"label": "Any", "video": True}), encoding="utf-8")
+
+    router_name = "ltx-2.5-22b-distilled--q4_k_m"
+    # A named family part matches the full router model ID.
+    chosen = image_loras.choose("drone", place, router_name, is_video=True)
+    assert [lora["name"] for lora in chosen] == ["drone"]
+    # A sidecar without models is let through for any model.
+    chosen = image_loras.choose("any", place, router_name, is_video=True)
+    assert [lora["name"] for lora in chosen] == ["any"]
+
+
+def test_video_lora_image_defaults_never_reach_the_video_payload(
+    proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path
+):
+    """Point 2: a video LoRA's image-only defaults must not corrupt video sampling.
+
+    The forwarded vid_gen payload with the LoRA must equal the no-LoRA payload in every
+    field except the added "lora" key; steps and cfg_scale never appear at the top level.
+    """
+    place = _make_video_lora_folder(tmp_path, monkeypatch, proxy)
+    _write_lora(
+        place,
+        "drone",
+        {
+            "label": "Drone",
+            "video": True,
+            "models": ["ltx"],
+            "strength": 0.6,
+            "image_defaults": {"steps": 8, "cfg_scale": 1},
+        },
+    )
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-1", "status": "completed", "data": [{"b64_json": "fake"}]},
+    )
+    base = {"model": "ltx-2.5-22b-distilled--q4_k_m", "prompt": "sunset over the bay", "frames": 30, "fps": 8}
+
+    with_lora = proxy_client.post("/v1/videos/generations", json={**base, "lora": ["drone"]})
+    assert with_lora.status_code == 200, with_lora.text
+    without_lora = proxy_client.post("/v1/videos/generations", json={**base, "lora": "none"})
+    assert without_lora.status_code == 200, without_lora.text
+
+    assert client.post.call_count == 2
+    sent_with = client.post.call_args_list[0].kwargs["json"]
+    sent_without = client.post.call_args_list[1].kwargs["json"]
+    assert sent_with["lora"] == [
+        {"path": "/router-models/companions/lora/drone.safetensors", "multiplier": 0.6}
+    ]
+    # Every other field is identical to the ordinary no-LoRA video request.
+    assert {k: v for k, v in sent_with.items() if k != "lora"} == sent_without
+    # Image-only defaults never leak into the video payload.
+    assert "steps" not in sent_with and "cfg_scale" not in sent_with
+
+
+def test_video_lora_words_are_kept_in_the_prompt(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    """Point 2: prompt words a video LoRA brings along are preserved on the video route."""
+    place = _make_video_lora_folder(tmp_path, monkeypatch, proxy)
+    _write_lora(
+        place,
+        "aerial",
+        {"label": "Aerial", "video": True, "models": ["ltx"], "strength": 0.5, "words": "aerial drone shot:"},
+    )
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-1", "status": "completed", "data": [{"b64_json": "fake"}]},
+    )
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "ltx-2", "prompt": "sunset over the bay", "lora": ["aerial"]},
+    )
+    assert resp.status_code == 200, resp.text
+    forwarded = client.post.call_args.kwargs["json"]
+    assert forwarded["prompt"].startswith("aerial drone shot:")
+    assert "sunset over the bay" in forwarded["prompt"]
