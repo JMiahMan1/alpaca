@@ -1925,6 +1925,8 @@ def test_video_lora_rejects_bad_inputs(proxy_client, proxy, monkeypatch, stub_sd
     assert proxy_client.post("/v1/videos/generations", json={**base, "lora": ["wanonly"]}).status_code == 400
     # More than four distinct LoRAs at once.
     assert proxy_client.post("/v1/videos/generations", json={**base, "lora": [f"lora{i}" for i in range(5)]}).status_code == 400
+    # A caller cannot smuggle in a local path: only installed names resolve.
+    assert proxy_client.post("/v1/videos/generations", json={**base, "lora": ["../../secret"]}).status_code == 400
 
 
 def test_video_no_lora_keeps_native_payload_without_lora_key(proxy_client, proxy, monkeypatch, stub_sd_load):
@@ -2145,6 +2147,66 @@ def test_video_lora_image_defaults_never_reach_the_video_payload(
     assert {k: v for k, v in sent_with.items() if k != "lora"} == sent_without
     # Image-only defaults never leak into the video payload.
     assert "steps" not in sent_with and "cfg_scale" not in sent_with
+
+
+def test_video_lora_reaches_the_retried_take(proxy_client, proxy, monkeypatch, tmp_path):
+    """A take lost to an sd-server eviction is redone, and the retry carries the lora list again."""
+    import httpx
+
+    place = _make_video_lora_folder(tmp_path, monkeypatch, proxy)
+    _write_lora(place, "motion", {"label": "Motion", "video": True, "models": ["ltx"], "strength": 0.7})
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+    monkeypatch.setattr(proxy, "video_clips_dir", lambda: clips_dir)
+    monkeypatch.setattr(proxy, "ensure_sd_model_loaded", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy, "let_people_go_first", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy, "register_active_request", MagicMock())
+    monkeypatch.setattr(proxy, "complete_active_request", MagicMock())
+    monkeypatch.setattr(proxy, "_video_profile_info", lambda _m: ({"fps": 24, "width": 768, "height": 512}, True))
+    monkeypatch.setattr(proxy, "_TAKE_RETRY_PAUSE_S", 0.0)
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+    monkeypatch.setattr(proxy.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(proxy, "stitch_video_files", lambda _paths, out: (out.write_bytes(fake_mp4), out)[1])
+
+    posts: list[dict] = []
+    calls = {"n": 0}
+
+    async def _flaky_post(url, **kwargs):
+        calls["n"] += 1
+        # Record every attempted take, the lost one too, then fail take 2 once.
+        posts.append(kwargs["json"])
+        if calls["n"] == 2:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"data": [{"b64_json": base64.b64encode(fake_mp4).decode("ascii")}]}
+        return resp
+
+    client = MagicMock()
+    client.post = AsyncMock(side_effect=_flaky_post)
+    client.get = AsyncMock()
+    monkeypatch.setattr(proxy, "client_sd_httpx", client)
+
+    px = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "keyframes",
+            "prompt": "Smooth transition",
+            "keyframes": [px, px, px],
+            "duration_seconds": 4,
+            "ephemeral": True,
+            "lora": ["motion:0.7"],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    # 2 segments: take 1 once, take 2 twice (one lost + one retry) = 3 posts.
+    assert len(posts) == 3
+    for forwarded in posts:
+        assert forwarded["lora"] == [
+            {"path": "/router-models/companions/lora/motion.safetensors", "multiplier": 0.7}
+        ]
 
 
 def test_video_lora_words_are_kept_in_the_prompt(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
