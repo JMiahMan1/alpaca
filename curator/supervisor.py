@@ -2247,18 +2247,11 @@ class Supervisor:
         )
         first_started_at = (first_started_row or {}).get("created_at") or started_at
         total_runtime_s = max(runtime_s, now - (iso_to_epoch(first_started_at) or now))
-        first_ever_row = self.store.fetchone(
-            "SELECT created_at FROM job_events WHERE job_id=?"
-            " AND type IN ('JOB_STARTED', 'ATTEMPT_STARTED') ORDER BY sequence ASC LIMIT 1",
-            (job_id,),
-        )
-        first_ever_at = (
-            iso_to_epoch((first_ever_row or {}).get("created_at"))
-            or iso_to_epoch(started_at)
-            or iso_to_epoch(job.get("created_at"))
-            or now
-        )
-        job_wall_age_s = max(0.0, now - first_ever_at)
+        # Wall age measures the current work phase, not time since the job's
+        # original completion. Landing fixups reopen an already-finished job
+        # (restart_sequence advances on LANDING_FIXUP_QUEUED), so idle hours
+        # between DONE and landing must not count as active runaway time.
+        job_wall_age_s = max(0.0, now - (iso_to_epoch(first_started_at) or now))
 
         if state == "running":
             if age_s >= cfg["no_progress_s"]:

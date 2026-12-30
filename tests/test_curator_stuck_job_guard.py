@@ -583,3 +583,27 @@ def test_watchdog_hard_failure_stops_worker_route_loop(
     assert supervisor._cancel_requested(job_id) is True
     with pytest.raises(JobCancelled):
         supervisor._raise_if_stopped(job_id)
+
+def test_watchdog_landing_fixup_does_not_count_idle_time_as_wall_age(
+    store, worktree, harness, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CURATOR_JOB_MAX_WALL_AGE_S", "600")
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id, start = _running_job(store, supervisor, worktree, tmp_path)
+    # Original work finished hours ago; landing created a fresh fixup phase.
+    store.execute(
+        "UPDATE job_events SET created_at=? WHERE job_id=? AND type IN ('JOB_STARTED', 'ATTEMPT_STARTED')",
+        (epoch_to_iso(start - 20000), job_id),
+    )
+    store.append_event(job_id, "DONE", {})
+    store.append_event(job_id, "LANDING", {"detail": "clashes with newest main"})
+    store.append_event(job_id, "LANDING_FIXUP_QUEUED", {"brief": "landing brief"})
+    store.append_event(job_id, "JOB_STARTED", {})
+    store.append_event(job_id, "ATTEMPT_STARTED", {})
+    store.append_event(job_id, "HEARTBEAT", {"last_activity_at": epoch_to_iso(start)})
+    job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+
+    action = supervisor._watchdog_check_job(job, start + 10, watchdog_config_from_env())
+
+    assert action is None or "age limit" not in action.get("reason", "")
