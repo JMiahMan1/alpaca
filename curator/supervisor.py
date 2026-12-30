@@ -1840,11 +1840,6 @@ class Supervisor:
                 "the base must be a commit the branch descends from"
             )
 
-    def _origin_base_ref(self, worktree: str) -> str:
-        """origin/main for Alpaca, origin/microservices for SharedLLM worktrees."""
-        project = project_from_worktree(worktree) or ""
-        return "origin/microservices" if "SharedLLM" in project else "origin/main"
-
     def _validate_worktree_preflight(self, worktree: str) -> None:
         """Validate worktree preflight: only resolvable HEAD is required.
 
