@@ -9442,7 +9442,8 @@ def _build_dgl_script(
 
     Stage 1 draws a low-resolution draft (floor(width/2) x floor(height/2)) at the
     fixed distilled sigmas with make_rng(seed + 10000). Stage 2 loads the 2x latent spatial
-    upscaler, upscales the latent, then refines with sigmas[-4:] and make_rng(seed+20000).
+    upscaler, upscales the draft latent, then refines from that upscaled latent
+    (init_latent=upscaled) at sigmas[-4:] with make_rng(seed+20000).
     LoRAs are applied to the model for both stages. The first-frame (init_image) and
     optional last-frame (end_image) conditions are byte inputs via image::decode. The
     result is encoded to MP4 (video::encode, format='mp4') with synchronized audio only
@@ -9490,7 +9491,7 @@ def _build_dgl_script(
     lines.append("upscaled = upscale_latent(draft_latent, latent_upscaler)")
     lines.append(
         f"refined = sample(model, sigmas=refine_sigmas, rng=refine_rng, width={width}, height={height}, "
-        f"init_image=init_image, end_image=end_image)"
+        f"init_image=init_image, end_image=end_image, init_latent=upscaled)"
     )
     lines.append("")
 

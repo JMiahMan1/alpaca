@@ -2297,6 +2297,8 @@ def test_build_dgl_script_contains_two_stage_upscale_refine_seed_offsets(proxy):
     assert "load_latent_upscaler" in script
     assert "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors" in script
     assert "upscale_latent" in script
+    assert "upscaled = upscale_latent(draft_latent, latent_upscaler)" in script
+    assert "init_latent=upscaled" in script
     assert "refine_sigmas = draft_sigmas[-4:]" in script
     assert "draft_rng = make_rng(seed + 10000)" in script
     assert "refine_rng = make_rng(seed + 20000)" in script
@@ -2330,6 +2332,33 @@ def test_dgl_output_size_multiples_of_64_capped(proxy):
     w2, h2 = proxy._dgl_output_size(512, 768)  # portrait equivalent
     assert w2 % 64 == 0 and h2 % 64 == 0
     assert max(w2, h2) <= 1280
+
+
+def test_dgl_output_size_reads_dimensions_from_image_value(proxy):
+    """The init/end image overrides the given width/height with the image's own size."""
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (1280, 640), (20, 40, 60)).save(buf, format="PNG")
+    image_data_url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    # A wide 1280x640 init image drives the target aspect (clamped at 1.82), not the 768x512 fallback.
+    w, h = proxy._dgl_output_size(768, 512, image_data_url)
+    assert (w, h) == (1280, 704)
+    assert w % 64 == 0 and h % 64 == 0 and max(w, h) <= 1280
+
+    # A portrait image flips the aspect the same way.
+    buf = io.BytesIO()
+    Image.new("RGB", (640, 1280), (20, 40, 60)).save(buf, format="PNG")
+    portrait = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    w2, h2 = proxy._dgl_output_size(768, 512, portrait)
+    assert (w2, h2) == (704, 1280)
+
+    # A broken image payload falls back to the explicit width/height.
+    w3, h3 = proxy._dgl_output_size(768, 512, "data:image/png;base64,not-real-png")
+    assert (w3, h3) == proxy._dgl_output_size(768, 512)
 
 
 def _dgl_route_setup(proxy, monkeypatch, tmp_path):
@@ -2402,6 +2431,7 @@ def test_generate_video_quality_high_routes_to_dgl(proxy_client, proxy, monkeypa
     script = dgl_posts[0][1]["json"]["script"]
     assert "load_latent_upscaler" in script
     assert "upscale_latent" in script
+    assert "init_latent=upscaled" in script
     assert "refine_sigmas = draft_sigmas[-4:]" in script
     assert "make_rng(seed + 10000)" in script
     assert "seed + 20000" in script
