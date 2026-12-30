@@ -4,8 +4,9 @@ They lie in one folder as ``<name>.safetensors``. Next to one may lie ``<name>.j
 people and programs need to know about it: ``label``, ``about``, ``models`` (parts of the names
 of the models it was made for), ``strength``, ``words`` (what the prompt must begin with),
 ``with`` (names of others that come along, such as one that needs fewer steps),
-``image_defaults`` (steps and guidance it needs) and ``change`` (the photo change it was made for,
-such as ``edit.face``: that change then uses it by itself).
+``image_defaults`` (steps and guidance it needs), ``change`` (the photo change it was made for,
+such as ``edit.face``: that change then uses it by itself), ``video`` (whether it may be used
+on /v1/videos/generations), and ``beloved_only`` (whether it requires X-Beloved-Request: 1).
 """
 
 import json
@@ -52,10 +53,22 @@ def installed(folder: Path) -> list[dict[str, Any]]:
                 "with": [str(name) for name in notes.get("with") or []],
                 "image_defaults": dict(notes.get("image_defaults") or {}),
                 "change": str(notes.get("change") or ""),
+                "video": bool(notes.get("video", False)),
+                "beloved_only": bool(notes.get("beloved_only", False)),
                 "bytes": file.stat().st_size,
             }
         )
     return found
+
+
+def video_installed(folder: Path) -> list[dict[str, Any]]:
+    """The subset of installed LoRAs allowed on /v1/videos/generations.
+
+    The explicit server-side video LoRA allowlist: only add-ons whose notes
+    declare ``video: true`` may be used for video generation. This is the
+    contract that ``choose()`` enforces when ``is_video=True``.
+    """
+    return [lora for lora in installed(folder) if lora.get("video", False)]
 
 
 def fits(lora: dict[str, Any], model: str) -> bool:
@@ -88,7 +101,7 @@ def _asked(value: Any) -> list[tuple[str, Any]]:
     return asked
 
 
-def choose(value: Any, folder: Path, model: str) -> list[dict[str, Any]]:
+def choose(value: Any, folder: Path, model: str, is_video: bool = False, is_beloved: bool = False) -> list[dict[str, Any]]:
     """The add-ons a request asks for, each with its ``strength``. ValueError says what is wrong with it."""
     there = {lora["name"]: lora for lora in installed(folder)}
     chosen: dict[str, dict[str, Any]] = {}
@@ -101,6 +114,10 @@ def choose(value: Any, folder: Path, model: str) -> list[dict[str, Any]]:
             raise ValueError(
                 f"{lora['label']} was made for {' or '.join(lora['models'])} and does not work with {model}."
             )
+        if is_video and not lora.get("video"):
+            raise ValueError(f"{lora['label']} cannot be used for video generation.")
+        if lora.get("beloved_only") and not is_beloved:
+            raise ValueError(f"{lora['label']} is restricted to beloved requests.")
         try:
             strong = float(strength) if strength not in (None, "") else lora["strength"]
         except (TypeError, ValueError):

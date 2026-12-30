@@ -6592,12 +6592,16 @@ def lora_folder() -> Path:
     return Path(ROUTER_MODELS_DIR) / "companions" / "lora"
 
 
-def settle_loras(data: dict[str, Any], model_name: str, as_text: bool = False) -> list[dict[str, Any]]:
+def settle_loras(
+    data: dict[str, Any], model_name: str, as_text: bool = False, is_video: bool = False, is_beloved: bool = False
+) -> list[dict[str, Any]]:
     """Take ``lora`` out of a request and return it in the engine's words.
 
     The model's own ones (``image_loras`` in its profile) join in, unless the request says
     ``none``. What a LoRA needs, such as fewer steps, fills in what the caller left open, so
-    call this before ``fill_image_defaults``.
+    call this before ``fill_image_defaults``. For video, image-only defaults are never injected
+    into the request so video sampling is not corrupted, and only ``video: true`` LoRAs (and
+    beloved ones when the request is marked Beloved-origin) are allowed.
     """
     asked = data.pop("lora", None)
     if isinstance(asked, str) and asked.strip().lower() == "none":
@@ -6608,7 +6612,7 @@ def settle_loras(data: dict[str, Any], model_name: str, as_text: bool = False) -
     chosen = {
         lora["name"]: lora
         for wish in ([name for name in own or [] if str(name).partition(":")[0] in there], asked)
-        for lora in image_loras.choose(wish, lora_folder(), model_name)
+        for lora in image_loras.choose(wish, lora_folder(), model_name, is_video=is_video, is_beloved=is_beloved)
     }
     for lora in chosen.values():
         words = lora["words"].strip()
@@ -6618,9 +6622,11 @@ def settle_loras(data: dict[str, Any], model_name: str, as_text: bool = False) -
         given = {
             _SD_NATIVE_PARAM_PATHS[k] for k, v in data.items() if k in _SD_NATIVE_PARAM_PATHS and v not in (None, "")
         }
-        for key, value in lora["image_defaults"].items():
-            if key in _SD_NATIVE_PARAM_PATHS and _SD_NATIVE_PARAM_PATHS[key] not in given:
-                data[key] = str(value) if as_text else value
+        # Image-only defaults (steps, cfg_scale) must never corrupt video sampling.
+        if not is_video:
+            for key, value in lora["image_defaults"].items():
+                if key in _SD_NATIVE_PARAM_PATHS and _SD_NATIVE_PARAM_PATHS[key] not in given:
+                    data[key] = str(value) if as_text else value
     return image_loras.for_the_engine([lora for lora in chosen.values() if lora["strength"]])
 
 
@@ -9541,10 +9547,18 @@ async def generate_videos(request: Request) -> JSONResponse:
     raw_model = payload.get("model")
     model_config = raw_model if isinstance(raw_model, dict) else None
     requested_model = (str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() else "") or default_video_model()
+    # Trusted header only: a JSON-payload boolean is never enough for the privacy gate.
+    # Only the sanctioned true/1 values are trusted, case-insensitively; a privacy gate
+    # must not widen to other truthy words a client might happen to send.
+    is_beloved = str(request.headers.get("X-Beloved-Request", "") or "").strip().lower() in ("1", "true")
     try:
-        settle_loras(payload, requested_model)
+        # Capture LoRA list for video generation
+        loras = settle_loras(payload, requested_model, is_video=True, is_beloved=is_beloved)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        detail = str(exc)
+        if "beloved" in detail.lower():
+            raise HTTPException(status_code=403, detail=detail) from exc
+        raise HTTPException(status_code=400, detail=detail) from exc
 
     video_defaults, is_ltx = _video_profile_info(requested_model)
 
@@ -9733,6 +9747,11 @@ async def generate_videos(request: Request) -> JSONResponse:
             native_payload["end_image"] = end_image
         if ref_audios:
             native_payload["ref_audios"] = ref_audios
+
+        # Attach LoRAs (engine path/multiplier form) so every per-segment take,
+        # including multi-keyframe stitch segments and take retries, receives them.
+        if loras:
+            native_payload["lora"] = loras
 
         if not client_sd_httpx:
             raise HTTPException(status_code=503, detail="SD HTTP client is not initialized.")
