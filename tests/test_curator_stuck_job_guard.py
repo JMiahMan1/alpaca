@@ -13,7 +13,7 @@ import pytest
 from curator.pi_client import PiClient
 from curator.router import Router
 from curator.sessions import verify_no_writer
-from curator.store import Store, epoch_to_iso, iso_to_epoch, set_route_cooldown
+from curator.store import Store, epoch_to_iso, iso_to_epoch
 from curator.supervisor import (
     JobCancelled,
     Supervisor,
@@ -29,7 +29,6 @@ from tests.curator_fakes import (
     init_worktree,
     local_route_row,
     scripted_launcher,
-    seed_route,
     write_worker_report,
 )
 
@@ -608,53 +607,3 @@ def test_watchdog_landing_fixup_does_not_count_idle_time_as_wall_age(
     action = supervisor._watchdog_check_job(job, start + 10, watchdog_config_from_env())
 
     assert action is None or "age limit" not in action.get("reason", "")
-
-
-class _PlanEntryStub:
-    def __init__(self, route_id: str, native_id: str) -> None:
-        self.route_id = route_id
-        self.native_id = native_id
-        self.route = {}
-        self.cooldown_until = 0.0
-
-    def is_cooling(self, now: float) -> bool:
-        return self.cooldown_until > now
-
-
-def test_looping_cooldown_skips_route_and_survives_ask_again(store, worktree, harness):
-    seed_route(store, "route_loop", native_id="model-loop")
-    clock = Clock()
-    supervisor = make_supervisor(store, harness, scripted_launcher([]), clock)
-    entry = _PlanEntryStub("route_loop", "model-loop")
-    supervisor._plans["job-loop"] = [entry]
-    now = clock()
-
-    supervisor._cool_route("job-loop", entry, 1800.0, error_class="looping", detail="looping")
-
-    assert entry.cooldown_until == now + 1800.0
-    assert supervisor._plans["job-loop"][0].cooldown_until == now + 1800.0
-    row = store.fetchone("SELECT cooldown_until, last_failure_class FROM route_health WHERE route_id=?", ("route_loop",))
-    assert row is not None and row["last_failure_class"] == "looping" and row["cooldown_until"]
-
-    supervisor.answering_now = lambda entries: {e["id"] for e in entries}
-    supervisor.emit = lambda *args, **kwargs: None
-    assert supervisor._ask_again("job-loop", [entry]) == []
-    row = store.fetchone("SELECT cooldown_until FROM route_health WHERE route_id=?", ("route_loop",))
-    assert row is not None and row["cooldown_until"] is not None
-    assert entry.cooldown_until > now
-
-
-def test_ask_again_still_clears_an_ordinary_cooldown(store, worktree, harness):
-    seed_route(store, "route_slow", native_id="model-slow")
-    clock = Clock()
-    supervisor = make_supervisor(store, harness, scripted_launcher([]), clock)
-    now = clock()
-    entry = _PlanEntryStub("route_slow", "model-slow")
-    entry.cooldown_until = now + 300.0
-    set_route_cooldown(store, entry.route_id, entry.cooldown_until, now_epoch=now, error_class="slow_first_word", detail="slow_first_word")
-    supervisor.answering_now = lambda entries: {e["id"] for e in entries}
-    supervisor.emit = lambda *args, **kwargs: None
-
-    assert supervisor._ask_again("job-slow", [entry]) == [entry]
-    row = store.fetchone("SELECT cooldown_until FROM route_health WHERE route_id=?", (entry.route_id,))
-    assert row is not None and row["cooldown_until"] is None

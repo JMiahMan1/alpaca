@@ -3649,19 +3649,11 @@ class Supervisor:
                 answering = self.answering_now([{**e.route, "id": e.route_id} for e in cooling])
             except Exception:
                 log.exception("job %s: the models passed over could not be asked again", job_id)
-        loop_cooled: set[str] = set()
         for entry in cooling:
-            row = self.store.fetchone(
-                "SELECT last_failure_class FROM route_health WHERE route_id=?",
-                (entry.route_id,),
-            )
-            if row and row["last_failure_class"] == "looping":
-                loop_cooled.add(entry.route_id)
-        for entry in cooling:
-            if entry.route_id in answering and entry.route_id not in loop_cooled:
+            if entry.route_id in answering:
                 entry.cooldown_until = 0.0
                 self.store.execute("UPDATE route_health SET cooldown_until=NULL WHERE route_id=?", (entry.route_id,))
-        waiting = {entry.route_id for entry in cooling} - (answering - loop_cooled)
+        waiting = {entry.route_id for entry in cooling} - answering
         back = [entry for entry in entries if entry.route_id not in waiting]
         self.emit(job_id, "ROUTES_ASKED_AGAIN", {"asked": len(entries), "back": [entry.native_id for entry in back]})
         return back
@@ -4195,13 +4187,6 @@ class Supervisor:
                         loop_steer = state.loop_note
                     watchdog.reset()
                     continue
-                self._cool_route(
-                    job["id"],
-                    entry,
-                    1800.0,
-                    error_class="looping",
-                    detail="looping",
-                )
                 return AttemptOutcome(
                     exit_code=exit_code,
                     terminal=TerminalResult(
@@ -5512,27 +5497,18 @@ class Supervisor:
                 ),
             )
 
-    def _cool_route(
-        self,
-        job_id: str,
-        entry: PlanEntry,
-        cooldown_seconds: float,
-        *,
-        error_class: str = "slow_first_word",
-        detail: str = "slow_first_word",
-    ) -> None:
+    def _cool_route(self, job_id: str, entry: PlanEntry, cooldown_seconds: float) -> None:
         """Set a cooldown on a route in store and in-memory plan entries."""
         now = self.clock()
         until = now + cooldown_seconds
-        if self.store.fetchone("SELECT 1 FROM routes WHERE id=?", (entry.route_id,)) is not None:
-            set_route_cooldown(
-                self.store,
-                entry.route_id,
-                until,
-                now_epoch=now,
-                error_class=error_class,
-                detail=detail,
-            )
+        set_route_cooldown(
+            self.store,
+            entry.route_id,
+            until,
+            now_epoch=now,
+            error_class="slow_first_word",
+            detail="slow_first_word",
+        )
         # Update in-memory cooldown so the same job does not reselect this route.
         entry.cooldown_until = until
         for plan_entry in self._plans.get(job_id, []):
