@@ -712,6 +712,80 @@ def test_a_session_the_preflight_stopped_does_not_block_the_job(store, worktree,
     assert result.get("reason") != "a writer is still active in the worktree"
 
 
+def test_worktree_without_origin_remote_passes_preflight_and_starts(store, tmp_path, monkeypatch):
+    # Bug 2: missing origin/merge-base must not kill the job. A worktree with a
+    # resolvable HEAD but no origin remote should pass preflight and run checks
+    # using the CURATOR_BASE_SHA fallback instead of failing immediately.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(supervisor_module, "run_checks_concurrently", lambda *a, **k: [])
+    worktree_no_origin = tmp_path / "wt-no-origin"
+    worktree_no_origin.mkdir()
+    subprocess.run(["git", "init", "-q", str(worktree_no_origin)], check=True)
+    subprocess.run(["git", "config", "user.email", "curator@example.invalid"], cwd=worktree_no_origin, check=True)
+    subprocess.run(["git", "config", "user.name", "Curator Test"], cwd=worktree_no_origin, check=True)
+    (worktree_no_origin / "base.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=worktree_no_origin, check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=worktree_no_origin, check=True)
+    worktree_path = str(worktree_no_origin)
+
+    clock = Clock()
+    harness = FakeHarness(worktree=worktree_path)
+    behaviors: list[Any] = []
+    launcher = scripted_launcher(behaviors)
+    supervisor = make_supervisor(store, harness, launcher, clock)
+
+    # Direct preflight: missing origin must not raise.
+    supervisor._validate_worktree_preflight(worktree_path)
+
+    # End-to-end: job should start (worker launched) and not fail preflight.
+    job_id = create_job(supervisor, worktree_path, write_brief(tmp_path))
+    report_dir = job_dir(tmp_path, job_id)
+    behaviors.append(finishing_worker(worktree_path, report_dir))
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert launcher.calls  # worker was launched, so preflight did not block start
+    assert "worktree_preflight_failed" not in event_types(store, job_id)
+    assert result["status"] == "awaiting_review"
+
+
+def test_unresolvable_head_worktree_fails_preflight_clearly(store, tmp_path, monkeypatch):
+    # Bug 2: only an unresolvable HEAD is fatal. A broken worktree whose HEAD
+    # cannot be resolved must fail before any worker launches with a clear reason.
+    monkeypatch.chdir(tmp_path)
+    broken = tmp_path / "broken-wt"
+    broken.mkdir()
+    subprocess.run(["git", "init", "-q", str(broken)], check=True)
+    subprocess.run(["git", "config", "user.email", "curator@example.invalid"], cwd=broken, check=True)
+    subprocess.run(["git", "config", "user.name", "Curator Test"], cwd=broken, check=True)
+    (broken / "base.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=broken, check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=broken, check=True)
+    worktree_path = str(broken)
+
+    clock = Clock()
+    harness = FakeHarness(worktree=worktree_path)
+    behaviors: list[Any] = []
+    launcher = scripted_launcher(behaviors)
+    supervisor = make_supervisor(store, harness, launcher, clock)
+    job_id = create_job(supervisor, worktree_path, write_brief(tmp_path))
+    # Break the git link after job creation so base_sha is captured but HEAD is
+    # no longer resolvable when the job runs.
+    subprocess.run(["rm", "-rf", str(broken / ".git")], check=True)
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL)))
+
+    assert result["status"] == "failed"
+    assert result["reason"] == (
+        f"worktree {worktree_path} is not a real git worktree with resolvable HEAD: "
+        "the job cannot start until the git link is restored"
+    )
+    events = store.events(job_id)
+    failed = [event for event in events if event["type"] == "FAILED"]
+    assert failed[-1]["payload"]["kind"] == "worktree_preflight_failed"
+    assert launcher.calls == []
+
+
 def test_the_jobs_own_session_is_recorded_on_the_attempt(store, worktree, harness, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     clock = Clock()
