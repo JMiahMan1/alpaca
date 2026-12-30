@@ -518,6 +518,7 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
                 cwd=str(worktree),
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=10,
             )
         except subprocess.TimeoutExpired as e:
@@ -533,7 +534,7 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
         # Check the explicit base_sha names a real commit
         base_exists = subprocess.run(
             ["git", "cat-file", "-e", f"{base_sha_stripped}^{{commit}}"],
-            cwd=str(worktree), capture_output=True, text=True, timeout=10,
+            cwd=str(worktree), capture_output=True, text=True, errors="replace", timeout=10,
         )
         if base_exists.returncode != 0:
             raise HTTPException(
@@ -546,7 +547,7 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
         # Check the explicit base_sha is an ancestor of HEAD
         base_ancestor = subprocess.run(
             ["git", "merge-base", "--is-ancestor", base_sha_stripped, "HEAD"],
-            cwd=str(worktree), capture_output=True, text=True, timeout=10,
+            cwd=str(worktree), capture_output=True, text=True, errors="replace", timeout=10,
         )
         if base_ancestor.returncode != 0:
             raise HTTPException(
