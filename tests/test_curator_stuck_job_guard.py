@@ -15,6 +15,7 @@ from curator.router import Router
 from curator.sessions import verify_no_writer
 from curator.store import Store, epoch_to_iso, iso_to_epoch
 from curator.supervisor import (
+    JobCancelled,
     Supervisor,
     SupervisorConfig,
     WorkerReport,
@@ -560,3 +561,25 @@ def test_hard_verification_limit_is_not_reset_by_auto_fixup(
     assert action is not None
     assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "needs_human"
     assert "across this job" in action["reason"]
+
+def test_watchdog_hard_failure_stops_worker_route_loop(
+    store, worktree, harness, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CURATOR_JOB_MAX_WALL_AGE_S", "600")
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id, start = _running_job(store, supervisor, worktree, tmp_path)
+    store.execute(
+        "UPDATE job_events SET created_at=? WHERE job_id=? AND type='JOB_STARTED'",
+        (epoch_to_iso(start - 700), job_id),
+    )
+    store.append_event(job_id, "HEARTBEAT", {"last_activity_at": epoch_to_iso(start)})
+    job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+
+    action = supervisor._watchdog_check_job(job, start + 10, watchdog_config_from_env())
+
+    assert action is not None and action["action"] == "failed"
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "failed"
+    assert supervisor._cancel_requested(job_id) is True
+    with pytest.raises(JobCancelled):
+        supervisor._raise_if_stopped(job_id)

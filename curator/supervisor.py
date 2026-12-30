@@ -2615,7 +2615,8 @@ class Supervisor:
 
     def _cancel_requested(self, job_id: str) -> bool:
         row = self.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
-        return bool(row) and row["state"] in ("cancelling", "cancelled", "needs_human")
+        state = str(row["state"]) if row else ""
+        return state == "cancelling" or state in TERMINAL_STATES
 
     def _raise_if_stopped(self, job_id: str) -> None:
         """End this run when a drain or a cancel asked for it."""
