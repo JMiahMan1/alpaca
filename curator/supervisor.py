@@ -2747,20 +2747,13 @@ class Supervisor:
             # dispatcher picked it: never move a terminal job back to running.
             return {"status": job["state"]}
         worktree = job["worktree"]
-        # BUG 1: the base commit is captured and validated at job creation, never
-        # inferred from git.head() here. A later attempt must not persist a
-        # worker commit (or a rebuilt-.git HEAD) as the base, which would make
-        # every commits_since read zero and verify forever. A missing base fails
-        # clearly before any worker launches.
+        # BUG 1: the base commit is captured and validated at job creation. A
+        # later attempt must not persist a worker commit (or a rebuilt-.git HEAD)
+        # as the base, which would make every commits_since read zero and verify
+        # forever. Legacy rows may have an empty base_sha; when the worktree HEAD
+        # resolves, capture it now (and reject it if it is one of this job's own
+        # commits). Fail clearly only when HEAD cannot be resolved.
         base_sha = (job.get("base_sha") or "").strip()
-        if not base_sha:
-            reason = (
-                "job has no base_sha: it was created before the base was captured, "
-                "or the worktree git link is broken; resolve the base at submission"
-            )
-            self._set_state(job_id, "failed")
-            self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "kind": "base_sha_missing"})
-            return {"status": "failed", "reason": reason}
         own_shas = {
             str(row["sha"])
             for row in self.store.fetchall(
@@ -2770,7 +2763,25 @@ class Supervisor:
             )
             if row["sha"]
         }
-        if base_sha in own_shas:
+        if not base_sha:
+            git = self.git(worktree)
+            head_sha = (git.head() or "").strip()
+            if not head_sha:
+                reason = (
+                    "job has no base_sha and the worktree HEAD cannot be resolved: "
+                    "the git link is broken; resolve the base at submission"
+                )
+                self._set_state(job_id, "failed")
+                self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "kind": "base_sha_missing"})
+                return {"status": "failed", "reason": reason}
+            if head_sha in own_shas:
+                reason = f"base_sha {head_sha[:12]} is one of this job's own commits; it must predate the worker"
+                self._set_state(job_id, "failed")
+                self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "kind": "base_sha_self_referencing"})
+                return {"status": "failed", "reason": reason}
+            base_sha = head_sha
+            self.store.execute("UPDATE jobs SET base_sha=? WHERE id=?", (base_sha, job_id))
+        elif base_sha in own_shas:
             reason = f"base_sha {base_sha[:12]} is one of this job's own commits; it must predate the worker"
             self._set_state(job_id, "failed")
             self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "kind": "base_sha_self_referencing"})
