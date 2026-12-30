@@ -1076,16 +1076,6 @@ class GitRepo:
         result = self._git("merge-base", "--is-ancestor", sha, ref)
         return result.returncode == 0
 
-    def origin_url(self) -> str | None:
-        """The URL of the origin remote, or None when it is not configured."""
-        result = self._git("remote", "get-url", "origin")
-        return result.stdout.strip() or None if result.returncode == 0 else None
-
-    def merge_base_with(self, ref: str) -> str | None:
-        """The merge-base of HEAD and ``ref``, or None when it cannot be resolved."""
-        result = self._git("merge-base", "HEAD", ref)
-        return result.stdout.strip() or None if result.returncode == 0 else None
-
     def log_oneline(self, count: int = 5) -> list[str]:
         result = self._git("log", "--oneline", f"-{count}")
         return [line for line in result.stdout.splitlines() if line.strip()] if result.returncode == 0 else []
@@ -1856,10 +1846,10 @@ class Supervisor:
         return "origin/microservices" if "SharedLLM" in project else "origin/main"
 
     def _validate_worktree_preflight(self, worktree: str) -> None:
-        """Validate worktree preflight with graceful fallback to CURATOR_BASE_SHA.
+        """Validate worktree preflight: only resolvable HEAD is required.
 
-        A real git worktree with resolvable HEAD and origin remote is required.
-        Without a merge-base with the required origin branch, checks will fall
+        A real git worktree with resolvable HEAD is required. Missing or
+        unreachable origin remote/merge-base is non-fatal: checks will fall
         back to CURATOR_BASE_SHA instead of failing permanently.
         """
         git = self.git(worktree)
@@ -1868,21 +1858,7 @@ class Supervisor:
                 f"worktree {worktree} is not a real git worktree with resolvable HEAD: "
                 "the job cannot start until the git link is restored"
             )
-        if not git.origin_url():
-            raise RuntimeError(
-                f"worktree {worktree} has no resolvable origin remote: "
-                "the job cannot start until origin is configured"
-            )
-        base_ref = self._origin_base_ref(worktree)
-        # Allow fallback to CURATOR_BASE_SHA when merge-base with origin branch is unavailable
-        try:
-            if not git.merge_base_with(base_ref):
-                # Instead of failing immediately, allow checks to use CURATOR_BASE_SHA fallback
-                # The checks will handle the fallback gracefully
-                pass
-        except Exception:
-            # If merge-base check fails for any reason, allow fallback
-            pass
+
 
     # ----------------------------------------------------------------- events
     def emit(self, job_id: str, event_type: str, payload: dict[str, Any] | None = None, *, dedupe: str | None = None) -> None:
@@ -2781,11 +2757,10 @@ class Supervisor:
             self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "kind": "base_sha_self_referencing"})
             return {"status": "failed", "reason": reason}
         job["base_sha"] = base_sha
-        # Bug 2 pre-flight: fail clearly before launching any worker when the
-        # worktree is not a real git worktree with resolvable HEAD, origin remote,
-        # and merge-base with the required origin branch. Otherwise checks such as
-        # check_changed.sh (git merge-base HEAD origin/main) fail permanently and
-        # the job loops in verification forever.
+        # Bug 2 pre-flight: fail clearly only when worktree has no resolvable HEAD.
+        # Missing origin remote or merge-base is non-fatal: checks will fall back
+        # to CURATOR_BASE_SHA instead of failing permanently. The job proceeds
+        # so that missing origin does not kill the job.
         try:
             self._validate_worktree_preflight(worktree)
         except RuntimeError as err:
