@@ -2044,6 +2044,41 @@ def test_generate_video_beloved_lora_requires_header_and_forwards_to_vid_gen(
         monkeypatch,
         post_response={"id": "vid-123", "object": "video", "status": "completed", "data": [{"b64_json": "fake"}]},
     )
+    # sulphur_kissing (beloved-only) and better_human_motion_ltx are installed LoRAs,
+    # so the beloved-only gate can be exercised without real LoRA files on disk.
+    def _installed_loras(folder):
+        return [
+            {
+                "name": "sulphur_kissing",
+                "label": "Sulphur Kissing",
+                "models": [],
+                "strength": 0.7,
+                "words": "",
+                "with": [],
+                "image_defaults": {},
+                "change": "",
+                "video": True,
+                "beloved_only": True,
+                "bytes": 1000,
+                "about": "",
+            },
+            {
+                "name": "better_human_motion_ltx",
+                "label": "Better Human Motion LTX",
+                "models": [],
+                "strength": 0.6,
+                "words": "",
+                "with": [],
+                "image_defaults": {},
+                "change": "",
+                "video": True,
+                "beloved_only": False,
+                "bytes": 1000,
+                "about": "",
+            },
+        ]
+
+    monkeypatch.setattr(proxy.image_loras, "installed", _installed_loras)
     denied = proxy_client.post(
         "/v1/videos/generations",
         json={"model": "ltx-2", "prompt": "x", "duration_seconds": 4, "with_audio": False, "output_format": "video", "lora": ["sulphur_kissing"]},
