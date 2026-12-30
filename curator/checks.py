@@ -293,11 +293,16 @@ def _worktree_venv_site_packages(root: Path, cwd: Path) -> list[str]:
     return found
 
 
-def _sanitized_check_env(worktree_root: Path | None = None, check_cwd: Path | None = None) -> dict[str, str]:
+def _sanitized_check_env(
+    worktree_root: Path | None = None,
+    check_cwd: Path | None = None,
+    base_sha: str | None = None,
+) -> dict[str, str]:
     """Build env for a check: only the names the tools need, plus a real free port.
 
     Live addresses and settings (e.g. gateway URLs) are not passed. Secret names
     are removed as a second guard. HERMETIC_PORT is this function's own setting.
+    CURATOR_BASE_SHA is passed so checks can fall back when origin branch is unavailable.
     """
     allowed_names = {"PATH", "HOME", "USER", "LANG", "TZ", "TMPDIR", "PYTHONPATH", "VIRTUAL_ENV", "CI"}
     prefixes = ("LC_", "NODE_", "npm_", "PLAYWRIGHT_")
@@ -315,9 +320,9 @@ def _sanitized_check_env(worktree_root: Path | None = None, check_cwd: Path | No
             existing = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
             env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys([*existing, *venv_paths]))
     env["HERMETIC_PORT"] = _free_hermetic_port()
-    # A check may run a job's copy of Curator's tests. With only HOME they put their own shell in the
-    # place of the one that confines every job (Dec 2026), and it went with the job's folder.
     env["CURATOR_CONFINE_SHELL"] = "/tmp/curator-confine-of-a-check"
+    if base_sha:
+        env["CURATOR_BASE_SHA"] = base_sha
     return env
 
 
@@ -363,11 +368,14 @@ def run_check(
     *,
     timeout_s: int | None = None,
     clock: callable = time.time,
+    base_sha: str | None = None,
 ) -> CheckResult:
     """Run one check and return its result.
 
     The check runs in the job's worktree with HERMETIC_PORT set to a real free port.
     Output is read while the check runs so a chatty check cannot block on a full pipe.
+    The base_sha is passed in the environment as CURATOR_BASE_SHA so checks can fall back
+    to it when origin branch is unavailable (BUG 2).
     """
     import signal
 
@@ -385,7 +393,7 @@ def run_check(
     error: str | None = None
     passed: bool | None = None
 
-    env = _sanitized_check_env(root, cwd)
+    env = _sanitized_check_env(root, cwd, base_sha)
 
     output_chunks: deque[str] = deque(maxlen=2000)
     proc: subprocess.Popen[str] | None = None
@@ -495,8 +503,13 @@ def run_checks_concurrently(
     worktree: str,
     *,
     clock: callable = time.time,
+    base_sha: str | None = None,
 ) -> list[CheckResult]:
-    """Run matched checks with concurrency limit, returning results in order."""
+    """Run matched checks with concurrency limit, returning results in order.
+
+    The base_sha is passed to each check so they can fall back to it when
+    origin branch is unavailable (BUG 2).
+    """
     semaphore = get_check_semaphore()
     results: list[CheckResult] = [None] * len(matched_checks)  # type: ignore
     errors: list[Exception] = []
@@ -504,7 +517,7 @@ def run_checks_concurrently(
     def run_one(index: int, check: CheckSpec, specs_paths: list[str]) -> None:
         try:
             with semaphore:
-                result = run_check(check, specs_paths, worktree, clock=clock)
+                result = run_check(check, specs_paths, worktree, clock=clock, base_sha=base_sha)
                 results[index] = result
         except Exception as e:
             errors.append(e)
