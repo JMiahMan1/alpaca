@@ -9719,7 +9719,10 @@ def _default_scene_composite_model() -> str:
 _COMPOSITE_STILL_INSTRUCTION = (
     "One seamless photorealistic candid photograph. Combine the people, places, and details "
     "from the reference photos into a single moment: {scene}. All referenced people, places, "
-    "and details together in one frame. Preserve exact faces, hair, body proportions, natural "
+    "and details together in one frame. Exactly two people in the frame: one adult woman (the "
+    "wife) and one adult man (the husband). When a scene reference photo and a face reference "
+    "photo show the same person, that person appears once; never add a third person and never "
+    "duplicate a spouse. Preserve exact faces, hair, body proportions, natural "
     "anatomy and hands, wardrobe, lighting, and background. No collage, grid, split screen, "
     "diptych, frame borders, double exposure, morphing, fades, text, watermarks, duplicate "
     "people, or extra limbs."
@@ -9753,10 +9756,15 @@ def _composite_image_entries(
     return entries
 
 
-def _composite_caption(index: int, role: str, total: int, has_faces: bool) -> str:
+def _composite_caption(index: int, role: str, total: int, has_faces: bool, spouse: str | None = None) -> str:
     """Explicit numbered image-role caption for the edit prompt."""
     if role == "face":
-        return f"<image{index}> is a face reference photo of a spouse; preserve that likeness exactly."
+        who = spouse or "a spouse"
+        return (
+            f"<image{index}> is a face reference photo of {who}; the wife and the husband are the "
+            "only two people in the frame; apply this likeness to the matching person already in "
+            "the scene and never add them as a new person."
+        )
     if index == 1:
         return f"<image{index}> is the main people/scene reference photo."
     return f"<image{index}> is a place/setting/detail reference photo; use it for setting, wardrobe and lighting only."
@@ -9801,10 +9809,17 @@ async def _composite_edit_call(
         )
 
     files = normalize_edit_image_parts(files, roles)
-    captions = " ".join(
-        _composite_caption(index, role, len(entries), any(role == "face" for _, role in entries))
-        for index, (role, _item) in enumerate(entries, start=1)
-    )
+    face_ordinal = 0
+    caption_parts: list[str] = []
+    for index, (role, _item) in enumerate(entries, start=1):
+        spouse = None
+        if role == "face":
+            spouse = "the wife" if face_ordinal == 0 else "the husband"
+            face_ordinal += 1
+        caption_parts.append(
+            _composite_caption(index, role, len(entries), any(r == "face" for r, _ in entries), spouse)
+        )
+    captions = " ".join(caption_parts)
     scene_desc = prompt_text.strip() or "all subjects together naturally in the scene"
     comp_prompt = (
         f"{_COMPOSITE_STILL_INSTRUCTION.format(scene=scene_desc)} "
