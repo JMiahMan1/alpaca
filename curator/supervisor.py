@@ -194,6 +194,25 @@ def max_verification_failures() -> int:
     return max(1, value)
 
 
+#: Consecutive carries of the same session across restart/loop/fixup cycles
+#: before it is treated as poisoned and a fresh session is started. A stuck
+#: loop or a repeated verification failure is not retold to the same session
+#: for ever; a fresh session starts with a concise handoff instead.
+#: Controlled by CURATOR_CONTINUE_CYCLE_LIMIT (default 3).
+_DEFAULT_CONTINUE_CYCLE_LIMIT = 3
+
+
+def continue_cycle_limit() -> int:
+    """Max consecutive carries of one session before a fresh session starts."""
+    raw = os.environ.get("CURATOR_CONTINUE_CYCLE_LIMIT", "").strip()
+    if not raw:
+        return _DEFAULT_CONTINUE_CYCLE_LIMIT
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return _DEFAULT_CONTINUE_CYCLE_LIMIT
+
+
 #: Wait before a job whose routes were tried or cooling runs again, doubled per
 #: requeue. The watchdog still ends a job that requeues without end.
 REQUEUE_BACKOFF_S = 60.0
@@ -1057,6 +1076,20 @@ class GitRepo:
         result = self._git("rev-parse", "HEAD")
         return result.stdout.strip() or None if result.returncode == 0 else None
 
+    def has_commit(self, sha: str) -> bool:
+        """True when ``sha`` names an existing commit object in this repo."""
+        if not sha:
+            return False
+        result = self._git("cat-file", "-e", f"{sha}^{{commit}}")
+        return result.returncode == 0
+
+    def is_ancestor(self, sha: str, ref: str = "HEAD") -> bool:
+        """True when ``sha`` is an ancestor of ``ref`` (or ``ref`` itself)."""
+        if not sha:
+            return False
+        result = self._git("merge-base", "--is-ancestor", sha, ref)
+        return result.returncode == 0
+
     def log_oneline(self, count: int = 5) -> list[str]:
         result = self._git("log", "--oneline", f"-{count}")
         return [line for line in result.stdout.splitlines() if line.strip()] if result.returncode == 0 else []
@@ -1733,6 +1766,10 @@ class Supervisor:
         self.probe_runner = probe_runner
         self._git_factory = git_factory
         self.lines: list[str] = []
+        # Per-job count of consecutive looped carries on the same job/session.
+        # Bounded reset for Bug 3: after repeated loop/verification-failure cycles,
+        # a fresh session is started instead of carrying the poisoned session.
+        self._continue_why_cycles: dict[str, int] = {}
 
     @property
     def harness(self) -> HarnessClient:
@@ -1796,6 +1833,41 @@ class Supervisor:
         from .harness import subprocess_runner
 
         return GitRepo(worktree, subprocess_runner)
+
+    def _validate_base_sha(self, worktree: str, base_sha: str) -> None:
+        """Fail clearly when ``base_sha`` is not a real ancestor commit.
+
+        A base that does not exist, or is not an ancestor of the worktree HEAD,
+        makes every later ``commits_since`` read wrong and the job verify
+        forever. Resolved once here so the error names the worktree and the
+        bad sha instead of surfacing as an endless verification loop.
+        """
+        git = self.git(worktree)
+        if not git.has_commit(base_sha):
+            raise RuntimeError(
+                f"base_sha {base_sha[:12]} is not a commit in the worktree {worktree}: "
+                "it must name an existing commit before the job is queued"
+            )
+        if not git.is_ancestor(base_sha, "HEAD"):
+            raise RuntimeError(
+                f"base_sha {base_sha[:12]} is not an ancestor of the worktree HEAD in {worktree}: "
+                "the base must be a commit the branch descends from"
+            )
+
+    def _validate_worktree_preflight(self, worktree: str) -> None:
+        """Validate worktree preflight: only resolvable HEAD is required.
+
+        A real git worktree with resolvable HEAD is required. Missing or
+        unreachable origin remote/merge-base is non-fatal: checks will fall
+        back to CURATOR_BASE_SHA instead of failing permanently.
+        """
+        git = self.git(worktree)
+        if not git.head():
+            raise RuntimeError(
+                f"worktree {worktree} is not a real git worktree with resolvable HEAD: "
+                "the job cannot start until the git link is restored"
+            )
+
 
     # ----------------------------------------------------------------- events
     def emit(self, job_id: str, event_type: str, payload: dict[str, Any] | None = None, *, dedupe: str | None = None) -> None:
@@ -1919,6 +1991,23 @@ class Supervisor:
         resolved_step_size = step_size if step_size is not None else resolve_step_size(self.store)
         if resolved_step_size <= 0:
             raise RuntimeError(f"step_size must be a positive integer, got {resolved_step_size!r}")
+        # Resolve and validate the base commit before the job is queued, so a
+        # worker commit can never become the base on a later attempt (BUG 1).
+        # An explicit base_sha is validated; a missing one is captured from the
+        # worktree HEAD now, while no worker has run. A worktree whose git is
+        # broken leaves base_sha empty and _run fails it clearly before any
+        # worker launches.
+        base_sha = (base_sha or "").strip() or None
+        if base_sha is None:
+            # Capture the base from the worktree HEAD now, while no worker has
+            # run. A broken or missing worktree leaves base_sha empty and _run
+            # fails it clearly before any worker launches (BUG 1).
+            try:
+                base_sha = self.git(worktree).head()
+            except Exception:
+                base_sha = None
+        if base_sha:
+            self._validate_base_sha(worktree, base_sha)
         self.store.execute(
             "INSERT INTO jobs (id, repo_id, worktree, branch, branch_generation, base_sha, privacy, kind, priority,"
             " lane, focus_rank, state, brief_path, brief_sha, requested_by, created_at, updated_at,"
@@ -2715,11 +2804,61 @@ class Supervisor:
             # dispatcher picked it: never move a terminal job back to running.
             return {"status": job["state"]}
         worktree = job["worktree"]
-        git = self.git(worktree)
-        base_sha = job.get("base_sha") or git.head()
-        if not job.get("base_sha"):
+        # BUG 1: the base commit is captured and validated at job creation. A
+        # later attempt must not persist a worker commit (or a rebuilt-.git HEAD)
+        # as the base, which would make every commits_since read zero and verify
+        # forever. Legacy rows may have an empty base_sha; when the worktree HEAD
+        # resolves, capture it now (and reject it if it is one of this job's own
+        # commits). Fail clearly only when HEAD cannot be resolved.
+        base_sha = (job.get("base_sha") or "").strip()
+        own_shas = {
+            str(row["sha"])
+            for row in self.store.fetchall(
+                "SELECT json_extract(payload_json,'$.sha') AS sha FROM job_events"
+                " WHERE job_id=? AND type='COMMIT' AND json_extract(payload_json,'$.sha') IS NOT NULL",
+                (job_id,),
+            )
+            if row["sha"]
+        }
+        if not base_sha:
+            git = self.git(worktree)
+            head_sha = (git.head() or "").strip()
+            if not head_sha:
+                reason = (
+                    "job has no base_sha and the worktree HEAD cannot be resolved: "
+                    "the git link is broken; resolve the base at submission"
+                )
+                self._set_state(job_id, "failed")
+                self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "kind": "base_sha_missing"})
+                return {"status": "failed", "reason": reason}
+            if head_sha in own_shas:
+                reason = f"base_sha {head_sha[:12]} is one of this job's own commits; it must predate the worker"
+                self._set_state(job_id, "failed")
+                self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "kind": "base_sha_self_referencing"})
+                return {"status": "failed", "reason": reason}
+            base_sha = head_sha
             self.store.execute("UPDATE jobs SET base_sha=? WHERE id=?", (base_sha, job_id))
-            job["base_sha"] = base_sha
+        elif base_sha in own_shas:
+            reason = f"base_sha {base_sha[:12]} is one of this job's own commits; it must predate the worker"
+            self._set_state(job_id, "failed")
+            self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "kind": "base_sha_self_referencing"})
+            return {"status": "failed", "reason": reason}
+        job["base_sha"] = base_sha
+        # Bug 2 pre-flight: fail clearly only when worktree has no resolvable HEAD.
+        # Missing origin remote or merge-base is non-fatal: checks will fall back
+        # to CURATOR_BASE_SHA instead of failing permanently. The job proceeds
+        # so that missing origin does not kill the job.
+        try:
+            self._validate_worktree_preflight(worktree)
+        except RuntimeError as err:
+            reason = str(err)
+            self._set_state(job_id, "failed")
+            self.emit(
+                job_id,
+                "FAILED",
+                {"job_id": job_id, "reason": reason, "kind": "worktree_preflight_failed"},
+            )
+            return {"status": "failed", "reason": reason}
         # Conditional, so a cancel or watchdog escalation that lands right now
         # is not overwritten (including needs_human and other terminal states).
         cursor = self.store.execute(
@@ -4018,8 +4157,14 @@ class Supervisor:
                 entry.nudges += 1
                 self.emit(job["id"], "NUDGED",
                           {"native_id": entry.native_id, "nudge": entry.nudges, "why": state.nudge_note})
-                continue_session = state.session_id
-                nudge = state.nudge_note
+                continue_session = self._continue_session_bounded(job["id"], state.session_id, state.nudge_note)
+                if not continue_session:
+                    nudge = ""
+                    loop_steer = ""
+                    go_on = ""
+                    continue_why = "the session kept stopping on the same note, so a fresh session starts"
+                else:
+                    nudge = state.nudge_note
                 watchdog.reset()
                 continue
             if restart and state.loop_note:
@@ -4032,8 +4177,14 @@ class Supervisor:
                     entry.loop_steers += 1
                     self.emit(job["id"], "LOOP_STEERED",
                               {"native_id": entry.native_id, "steer": entry.loop_steers, "call": state.loop_note})
-                    continue_session = state.session_id
-                    loop_steer = state.loop_note
+                    continue_session = self._continue_session_bounded(job["id"], state.session_id, state.loop_note)
+                    if not continue_session:
+                        loop_steer = ""
+                        nudge = ""
+                        go_on = ""
+                        continue_why = "the session kept looping on the same step, so a fresh session starts"
+                    else:
+                        loop_steer = state.loop_note
                     watchdog.reset()
                     continue
                 return AttemptOutcome(
@@ -4046,8 +4197,11 @@ class Supervisor:
                     ),
                 )
             if restart:
-                continue_session = state.session_id
-                continue_why = "nothing happened for several minutes, so the supervisor restarted you"
+                continue_session = self._continue_session_bounded(job["id"], state.session_id, "nothing happened for several minutes, so the supervisor restarted you")
+                if not continue_session:
+                    continue_why = "the session kept stalling on the same work, so a fresh session starts"
+                else:
+                    continue_why = "nothing happened for several minutes, so the supervisor restarted you"
                 watchdog.reset()
                 continue
             reasons = list(outcome.terminal.evidence.get("reasons") or [])
@@ -4085,8 +4239,12 @@ class Supervisor:
                     "VERIFY_FIXUP",
                     {"native_id": entry.native_id, "fixup": fixup_num, "reasons": reasons},
                 )
-                continue_session = state.session_id
-                if has_commits:
+                continue_session = self._continue_session_bounded(job["id"], state.session_id, "verification failed on the same commit")
+                if not continue_session:
+                    fixup_reasons = None
+                    go_on = ""
+                    continue_why = "the session kept failing verification, so a fresh session starts"
+                elif has_commits:
                     fixup_reasons = reasons
                 watchdog.reset()
                 continue
@@ -5204,7 +5362,7 @@ class Supervisor:
                     # its turn on the check semaphore.
                     self._checks_running_begin(job["id"])
                     try:
-                        check_results = run_checks_concurrently(matched, worktree)
+                        check_results = run_checks_concurrently(matched, worktree, base_sha=base_sha)
                     finally:
                         self._checks_running_end(job["id"])
                     check_results_json = []
@@ -5393,6 +5551,35 @@ class Supervisor:
                 return copy or session, ""
             return session, ""
         return self._smaller_copy(job, entry, session, size)
+
+    def _continue_session_bounded(self, job_id: str, session_id: str, why: str) -> str:
+        """The session to carry on, or "" to start a fresh session.
+
+        Counts consecutive carries of the same ``(job, session)``. Past the
+        bound the session is poisoned (a stuck loop or a repeated verification
+        failure): stop carrying it and start a fresh session with a concise
+        handoff instead of retelling the same failure for ever.
+        """
+        if not session_id:
+            return ""
+        key = f"{job_id}|{session_id}"
+        count = self._continue_why_cycles.get(key, 0) + 1
+        self._continue_why_cycles[key] = count
+        if count <= continue_cycle_limit():
+            return session_id
+        # Poisoned: abandon this session, start fresh with a concise handoff.
+        del self._continue_why_cycles[key]
+        self.emit(
+            job_id,
+            "CONTINUE_CYCLE_RESET",
+            {
+                "session_id": session_id,
+                "cycles": count,
+                "limit": continue_cycle_limit(),
+                "why": why or "repeated failure on the same session",
+            },
+        )
+        return ""
 
     def _session_size(self, job: dict[str, Any], session: str) -> int | None:
         reader = getattr(self.harness, "session_tokens", None)

@@ -52,6 +52,23 @@ Generates video or GIF. Request body (OpenAI-shaped):
 | `size` | `"WIDTHxHEIGHT"` |
 | `seed` | Random seed |
 | `temporal_tiling` | Temporal tiling factor |
+| `lora` | Optional installed add-on list, `"name:0.8, other"`. See LoRAs below |
+
+**LoRAs** (`image_loras.py`): only installed names are accepted, at most four at once, each with a
+strength from -2 to 2. A video request forwards them to the engine as `lora` entries of
+`{path, multiplier}` under `/router-models/companions/lora`, and every stitch segment and retry
+carries the same list, so the whole clip is drawn with them.
+
+The sidecar JSON decides what a LoRA may do:
+
+- Only a LoRA whose notes declare `"video": true` may be used here. Any other name is refused with
+  a 400 before any model is loaded or GPU claimed. Picture-only LoRAs keep working on the image
+  routes exactly as before.
+- A LoRA that also declares `"beloved_only": true` needs the request to be marked Beloved-origin
+  with the trusted header `X-Beloved-Request: 1` (or `true`, case-insensitive). Without it the
+  request is refused with a 403; a boolean inside the JSON body is not trusted for this gate.
+- Image-only defaults in a video LoRA's notes (steps, `cfg_scale`) are not applied to video
+  sampling. Prompt `words` the LoRA brings along are kept.
 
 **Motion stitching flow** (keyframes provided):
 

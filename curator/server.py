@@ -178,7 +178,7 @@ log = logging.getLogger("curator.server")
 JOB_FIELDS = {
     "brief", "brief_path", "worktree", "kind", "lane", "priority", "privacy", "model",
     "min_context", "needs_vision", "small_fix", "owner_scope", "requested_by", "harness",
-    "title", "plan_item",
+    "title", "plan_item", "base_sha",
 }
 PAID_FIELDS = {"free_only", "allow_paid", "max_cost_microusd"}
 PRIVACY_VALUES = ("private", "dev")
@@ -503,6 +503,63 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
             )
         stored_title = explicit_title or None
 
+    # Resolve base_sha: use explicit value from body, or resolve from worktree HEAD
+    explicit_base_sha = body.get("base_sha")
+    if explicit_base_sha is not None:
+        if not isinstance(explicit_base_sha, str) or not explicit_base_sha.strip():
+            raise HTTPException(status_code=422, detail="base_sha must be a non-empty string if provided")
+        base_sha = explicit_base_sha.strip()
+    else:
+        # Resolve from worktree HEAD; if the worktree has no git repo, base_sha stays None
+        # so the job can be created without an explicit base (resolved later from the model's HEAD).
+        try:
+            result = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(worktree),
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=10,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise HTTPException(status_code=504, detail="base_sha resolution timed out") from e
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=500, detail="git command not found for base_sha resolution") from e
+        base_sha = result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
+
+    # Validate explicit base_sha only: commit existence and ancestry checks
+    # must not apply to HEAD-resolved values (test worktrees may have no commits).
+    if explicit_base_sha is not None:
+        base_sha_stripped = explicit_base_sha.strip()
+        # Check the explicit base_sha names a real commit
+        base_exists = subprocess.run(
+            ["git", "cat-file", "-e", f"{base_sha_stripped}^{{commit}}"],
+            cwd=str(worktree), capture_output=True, text=True, errors="replace", timeout=10,
+        )
+        if base_exists.returncode != 0:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"base_sha {base_sha_stripped[:12]} is not a commit in worktree {worktree}: "
+                    "it must name an existing commit before the job is queued"
+                ),
+            )
+        # Check the explicit base_sha is an ancestor of HEAD
+        base_ancestor = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", base_sha_stripped, "HEAD"],
+            cwd=str(worktree), capture_output=True, text=True, errors="replace", timeout=10,
+        )
+        if base_ancestor.returncode != 0:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"base_sha {base_sha_stripped[:12]} is not an ancestor of HEAD in worktree {worktree}: "
+                    "the base must be a commit the branch descends from"
+                ),
+            )
+    else:
+        base_sha_stripped = base_sha
+
     return RunRequest(
         brief_path=str(path),
         worktree=str(worktree),
@@ -521,6 +578,7 @@ def run_request_from(body: dict[str, Any], kinds: list[str], brief_dir: Path) ->
         harness=harness,
         title=stored_title,
         plan_item=" ".join(raw_plan_item.split())[:500] if isinstance(raw_plan_item, str) else None,
+        base_sha=base_sha,
     )
 
 
@@ -1526,7 +1584,11 @@ def create_app(
             f"SELECT {resume_columns}, m.job_id IS NOT NULL AS drained FROM jobs j"
             " LEFT JOIN maintenance_jobs m ON m.job_id=j.id"
             " WHERE j.state IN ('requested', 'queued', 'running')"
-            " ORDER BY m.job_id IS NULL, CASE WHEN m.job_id IS NULL THEN j.lane END,"
+            " ORDER BY m.job_id IS NULL,"
+            " CASE WHEN m.job_id IS NULL THEN"
+            "   CASE j.state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'requested' THEN 2 ELSE 3 END"
+            " END,"
+            " CASE WHEN m.job_id IS NULL THEN j.lane END,"
             " CASE WHEN m.job_id IS NULL THEN j.priority END, j.created_at"
         )
         resumed: list[str] = []
@@ -2597,6 +2659,7 @@ def create_app(
             owner_scope=run.owner_scope,
             harness=run.harness,
             title=run.title,
+            base_sha=run.base_sha,
             step=1,
             step_size=step_size,
         )
@@ -3284,9 +3347,11 @@ def create_app(
     ) -> dict[str, Any]:
         """List reviews needing human attention.
 
-        waiting = needs_human jobs that truly ask a person. Automatic
-        awaiting_review jobs are reviewed by Curator on its own and are never
-        shown as waiting on a person.
+        waiting = needs_human jobs plus awaiting_review jobs that actually have
+        commits between their base and current HEAD. Awaiting_review jobs with
+        no commits are excluded. needs_human jobs always stay listed. The page
+        splits the list into jobs the Curator is reviewing itself and jobs that
+        truly ask a person.
         """
         clamped = max(1, min(200, limit))
         total_all = None
@@ -3316,14 +3381,6 @@ def create_app(
             # A job with an active AI review lock is being reviewed automatically, not waiting for a person.
             if state != "all" and row.get("state") == "awaiting_review" and curator.store.fetchone(
                 "SELECT 1 FROM review_locks WHERE job_id=? AND expires_at>?", (job_id, utc_now_iso())
-            ):
-                continue
-            # Automatic AI review jobs are not waiting on a person. Only a job
-            # a person already reviewed or asked to review appears here.
-            if state != "all" and row.get("state") == "awaiting_review" and not curator.store.fetchone(
-                "SELECT 1 FROM job_events WHERE job_id=? AND type IN "
-                "('REVIEWED','REVIEW_VERDICT','REVIEW_REQUESTED','HUMAN_REVIEW_REQUESTED') LIMIT 1",
-                (job_id,),
             ):
                 continue
 
