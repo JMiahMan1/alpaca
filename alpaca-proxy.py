@@ -9313,6 +9313,328 @@ def _snap_video_frames(count: int, is_ltx: bool, *, cap_derived: bool = False) -
     return snapped
 
 
+# ---------------------------------------------------------------------------
+# High-quality two-stage LTX pipeline via sd-server DGL
+# ---------------------------------------------------------------------------
+
+#: DGL script template origin: stable-diffusion.cpp commit
+#: 400a53052b71177602590abfb33f8a39829d7d0a,
+#: dgl-templates/ltx2/ltx-2-5-distilled-2-stage.dgl
+_LTX_LATENT_UPSCALER_NAME = "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
+_DGL_MAX_FRAMES = 121
+_DGL_MAX_SIDE = 1280
+_DGL_TARGET_MEGAPIXEL = 921600.0  # ~0.9 MP
+_DGL_DRAFT_SIGMAS = [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0]
+_DGL_DRAFT_STEPS = len(_DGL_DRAFT_SIGMAS) - 1
+_DGL_ENDPOINT = "/sdcpp/v1/dgl/jobs"
+_DGL_JOB_ENDPOINT = "/sdcpp/v1/jobs/{}"
+
+
+def _dgl_output_size(width: int, height: int, image_value: Any = None) -> tuple[int, int]:
+    """High-quality DGL output size: multiples of 64, max side 1280, ~0.9 MP, aspect preserved.
+
+    Never blindly upscales to a large fixed size; the target stays near 0.9 MP at the
+    input's aspect ratio (clamped to a sane range), with the longest side capped at 1280.
+    """
+    raw = _decode_image_data(image_value) if image_value else None
+    if raw:
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(raw)) as img:
+                iw, ih = img.size
+            if iw > 0 and ih > 0:
+                width, height = iw, ih
+        except Exception:
+            pass
+    aspect = max(0.55, min(1.82, width / max(1, height)))
+    w = max(64, round((_DGL_TARGET_MEGAPIXEL * aspect) ** 0.5 / 64.0) * 64)
+    h = max(64, round((_DGL_TARGET_MEGAPIXEL / aspect) ** 0.5 / 64.0) * 64)
+    if max(w, h) > _DGL_MAX_SIDE:
+        k = _DGL_MAX_SIDE / max(w, h)
+        w = max(64, round(w * k / 64.0) * 64)
+        h = max(64, round(h * k / 64.0) * 64)
+    return int(w), int(h)
+
+
+def _dgl_required_components(requested_model: str, with_audio: bool) -> dict[str, str | None]:
+    """Resolve the DGL pipeline's model/VAE/upscaler/text-encoder/audio-VAE paths.
+
+    Paths come from the installed model's profile and the router companions folder
+    (``resolve_companion_path``), never hardcoded household names or external URLs.
+    Raises ``HTTPException(502)`` with actionable detail when a required component
+    is missing on this deployment.
+    """
+    model_path = find_local_model_file(requested_model)
+    if not model_path:
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                f"quality=high needs the LTX-2.5 distilled model '{requested_model}' installed locally; "
+                "install it and run reindex, or use quality=draft."
+            ),
+        )
+    profile = get_model_profile(model_path) or {}
+    vae_path = resolve_companion_path(profile.get("vae") or profile.get("vae_path") or "")
+    text_encoder_path = resolve_companion_path(
+        profile.get("t5xxl") or profile.get("clip_l") or profile.get("text_encoder") or ""
+    )
+    upscaler_path = resolve_companion_path(_LTX_LATENT_UPSCALER_NAME)
+    audio_vae_path = (
+        resolve_companion_path(profile.get("audio_vae_path") or profile.get("audio_vae") or "")
+        if with_audio
+        else None
+    )
+
+    missing: list[str] = []
+    if not vae_path:
+        missing.append("VAE companion")
+    if not text_encoder_path:
+        missing.append("text encoder (T5/CLIP-L companion)")
+    if not upscaler_path:
+        missing.append(f"latent upscaler {_LTX_LATENT_UPSCALER_NAME}")
+    if with_audio and not audio_vae_path:
+        missing.append("audio VAE companion")
+    if missing:
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "quality=high DGL pipeline is missing installed component(s): "
+                + ", ".join(missing)
+                + ". Install them under the router models companions folder and reindex, "
+                "or use quality=draft for the single-stage vid_gen path."
+            ),
+        )
+    return {
+        "model_path": model_path,
+        "vae_path": vae_path,
+        "text_encoder_path": text_encoder_path,
+        "upscaler_path": upscaler_path,
+        "audio_vae_path": audio_vae_path,
+    }
+
+
+def _dgl_lora_paths(loras: list[dict[str, Any]]) -> list[str]:
+    """The absolute LoRA safetensors paths for the selected (allowlisted) video LoRAs."""
+    paths: list[str] = []
+    for lora in loras or []:
+        path = str(lora.get("path") or "")
+        if path:
+            paths.append(path)
+    return paths
+
+
+def _build_dgl_script(
+    components: dict[str, str | None],
+    lora_paths: list[str],
+    width: int,
+    height: int,
+    frames: int,
+    fps: int,
+    seed: int,
+    prompt: str,
+    negative_prompt: str,
+    init_image_b64: str | None,
+    end_image_b64: str | None,
+    with_audio: bool,
+) -> str:
+    """Build the DGL script for the LTX-2.5 distilled two-stage pipeline.
+
+    Stage 1 draws a low-resolution draft (floor(width/2) x floor(height/2)) at the
+    fixed distilled sigmas with make_rng(seed). Stage 2 loads the 2x latent spatial
+    upscaler, upscales the latent, then refines with sigmas[-4:] and make_rng(seed+20000).
+    LoRAs are applied to the model for both stages. The first-frame (init_image) and
+    optional last-frame (end_image) conditions are byte inputs via image::decode. The
+    result is encoded to MP4 (video::encode, format='mp4') with synchronized audio only
+    when with_audio is true. distilled CFG 1 ignores negative_prompt, so it is accepted
+    but not sent to DGL.
+    """
+    lines: list[str] = []
+    lines.append("# LTX-2.5 distilled two-stage video (DGL), derived from the official sd.cpp DGL template")
+    lines.append(f"model::load(path={_q(components['model_path'])})")
+    lines.append(f"vae::load(path={_q(components['vae_path'])})")
+    lines.append(f"text_encoder::load(path={_q(components['text_encoder_path'])})")
+    lines.append(f"latent_upscaler = load_latent_upscaler(path={_q(components['upscaler_path'])})")
+    if components.get("audio_vae_path"):
+        lines.append(f"audio_vae::load(path={_q(components['audio_vae_path'])})")
+    for path in lora_paths:
+        lines.append(f"lora::load(path={_q(path)}, multiplier=1.0)")
+    lines.append("")
+
+    draft_w = max(1, width // 2)
+    draft_h = max(1, height // 2)
+    lines.append(f"seed = {seed}")
+    lines.append("draft_rng = make_rng(seed)")
+    lines.append("refine_rng = make_rng(seed + 20000)")
+    lines.append(f"draft_sigmas = [{', '.join(str(s) for s in _DGL_DRAFT_SIGMAS)}]")
+    lines.append("refine_sigmas = draft_sigmas[-4:]")
+    lines.append(f"draft_width = {draft_w}  # floor(width / 2)")
+    lines.append(f"draft_height = {draft_h}  # floor(height / 2)")
+    lines.append("")
+
+    if init_image_b64:
+        lines.append(f"init_image = image::decode(data={_q(init_image_b64)})  # first-frame conditioning")
+    if end_image_b64:
+        lines.append(f"end_image = image::decode(data={_q(end_image_b64)})  # last-frame conditioning")
+    lines.append("")
+
+    lines.append("# Stage 1: low-resolution draft at fixed distilled sigmas (distilled CFG 1 ignores negative_prompt)")
+    lines.append(
+        f"draft_latent = sample(model, prompt={_q(prompt)}, "
+        f"sigmas=draft_sigmas, rng=draft_rng, width={draft_w}, height={draft_h}, "
+        f"init_image=init_image, end_image=end_image)"
+    )
+    lines.append("")
+
+    lines.append("# Stage 2: 2x latent spatial upscale, then refine at sigmas[-4:]")
+    lines.append("upscaled = upscale_latent(draft_latent, latent_upscaler)")
+    lines.append(
+        f"refined = sample(model, sigmas=refine_sigmas, rng=refine_rng, width={width}, height={height}, "
+        f"init_image=init_image, end_image=end_image)"
+    )
+    lines.append("")
+
+    audio_arg = ", audio=true" if with_audio else ""
+    lines.append(
+        f"media = video::encode(refined, format='mp4', fps={fps}{audio_arg})  # MP4, audio only when with_audio"
+    )
+    lines.append("video::save(media)")
+    return "\n".join(lines)
+
+
+def _q(value: str) -> str:
+    """Quote a string for embedding in a DGL script (single quotes, escaping embedded quotes)."""
+    return "'" + str(value).replace("'", "\\'") + "'"
+
+
+async def _dgl_submit_job(sd_url: str, headers: dict[str, str], script: str) -> str:
+    """Submit one DGL job and return its job id."""
+    if not client_sd_httpx:
+        raise HTTPException(status_code=503, detail="SD HTTP client is not initialized.")
+    try:
+        resp = await client_sd_httpx.post(
+            f"{sd_url}{_DGL_ENDPOINT}",
+            json={"script": script},
+            headers=headers,
+            timeout=httpx.Timeout(30.0, connect=10.0),
+        )
+    except httpx.TransportError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"quality=high: the sd-server DGL endpoint ({_DGL_ENDPOINT}) could not be reached ({exc.__class__.__name__}). Is this deployment running stable-diffusion.cpp with DGL support?",
+        ) from exc
+    if resp.status_code == 404 or resp.status_code == 405:
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                f"quality=high: sd-server does not expose the DGL endpoint ({_DGL_ENDPOINT}). "
+                "This deployment needs a stable-diffusion.cpp build with DGL support "
+                "(commit 400a53052b) to use quality=high; otherwise use quality=draft."
+            ),
+        )
+    if resp.status_code >= 400:
+        raise HTTPException(
+            status_code=502,
+            detail=f"quality=high: sd-server rejected the DGL job (HTTP {resp.status_code}): {resp.text[:300]}",
+        )
+    answer = resp.json() or {}
+    job_id = answer.get("id") or answer.get("job_id") or answer.get("task_id")
+    if not job_id:
+        raise HTTPException(
+            status_code=502,
+            detail="quality=high: sd-server DGL job submission returned no job id.",
+        )
+    return str(job_id)
+
+
+async def _dgl_poll_job(sd_url: str, headers: dict[str, str], job_id: str) -> list[dict[str, Any]]:
+    """Poll one DGL job until it finishes; return the extracted media entries."""
+    deadline = time.monotonic() + _SD_VIDEO_POLL_MAX_S
+    last_status = ""
+    while time.monotonic() < deadline:
+        try:
+            resp = await client_sd_httpx.get(
+                f"{sd_url}{_DGL_JOB_ENDPOINT.format(job_id)}", headers=headers, timeout=30.0
+            )
+        except httpx.TransportError as exc:
+            raise _TransientSdTake(
+                status_code=502, detail=f"quality=high: sd-server went away during the DGL render ({exc.__class__.__name__})"
+            ) from exc
+        if resp.status_code == 404:
+            raise _TransientSdTake(status_code=502, detail="quality=high: sd-server lost the DGL job (restarted)")
+        if resp.status_code >= 400:
+            raise HTTPException(status_code=502, detail=f"quality=high: sd-server DGL job lookup failed: {resp.text}")
+        data = resp.json() or {}
+        if isinstance(data, dict):
+            last_status = str(data.get("status", "")).lower()
+        if last_status in ("completed", "succeeded", "done"):
+            return _job_media(data)
+        if last_status in ("failed", "cancelled", "canceled"):
+            reason = data.get("error") or data.get("message") or last_status
+            raise HTTPException(status_code=502, detail=f"quality=high: sd-server DGL job {last_status}: {reason}")
+        await asyncio.sleep(_SD_VIDEO_POLL_STEP_S)
+    raise HTTPException(
+        status_code=504,
+        detail=f"quality=high: sd-server DGL job {job_id} did not finish in time (last status: {last_status})",
+    )
+
+
+async def _generate_video_dgl_high(
+    sd_url: str,
+    headers: dict[str, str],
+    requested_model: str,
+    prompt_text: str,
+    width: int,
+    height: int,
+    frames: int,
+    fps: int,
+    seed: int | None,
+    negative_prompt: str,
+    init_image: str | None,
+    end_image: str | None,
+    with_audio: bool,
+    loras: list[dict[str, Any]],
+    ephemeral: bool,
+    output_format: str,
+) -> list[dict[str, Any]]:
+    """Run the quality=high two-stage DGL pipeline and return media items in the result shape."""
+    components = _dgl_required_components(requested_model, with_audio)
+    lora_paths = _dgl_lora_paths(loras)
+
+    dgl_width, dgl_height = _dgl_output_size(width, height, init_image or end_image)
+    dgl_frames = _snap_video_frames(frames, True, cap_derived=True)
+
+    seed_value = seed if isinstance(seed, int) and seed >= 0 else -1
+    if seed_value < 0:
+        seed_value = int(uuid.uuid4().int & 0x7FFFFFFF)
+
+    init_b64 = _b64_to_bytes(init_image) if init_image else None
+    end_b64 = _b64_to_bytes(end_image) if end_image else None
+    init_b64_str = base64.b64encode(init_b64).decode("ascii") if init_b64 else None
+    end_b64_str = base64.b64encode(end_b64).decode("ascii") if end_b64 else None
+
+    script = _build_dgl_script(
+        components,
+        lora_paths,
+        dgl_width,
+        dgl_height,
+        dgl_frames,
+        fps,
+        seed_value,
+        prompt_text,
+        negative_prompt,
+        init_b64_str,
+        end_b64_str,
+        with_audio,
+    )
+
+    job_id = await _dgl_submit_job(sd_url, headers, script)
+    items = await _dgl_poll_job(sd_url, headers, job_id)
+    if not items:
+        raise HTTPException(status_code=502, detail="quality=high: the DGL job returned no media.")
+    return items
+
+
 def _save_clip_bytes(raw: bytes, model: str, output_format: str) -> dict[str, Any] | None:
     """Write one finished clip into the clips directory and describe it for the UI."""
     if not raw:
@@ -9392,76 +9714,100 @@ def _default_scene_composite_model() -> str:
     return rapid or fallback
 
 
-async def _compose_reference_start_frame(
-    sd_url: str,
+#: Strong still-photo instructions for every reference-mode composition.
+_COMPOSITE_STILL_INSTRUCTION = (
+    "One seamless photorealistic candid photograph. Combine the people, places, and details "
+    "from the reference photos into a single moment: {scene}. All referenced people, places, "
+    "and details together in one frame. Preserve exact faces, hair, body proportions, natural "
+    "anatomy and hands, wardrobe, lighting, and background. No collage, grid, split screen, "
+    "diptych, frame borders, double exposure, morphing, fades, text, watermarks, duplicate "
+    "people, or extra limbs."
+)
+
+#: A Qwen image-edit call reads at most this many reference images at once.
+_MAX_COMPOSITE_IMAGES = 4
+
+
+def _composite_image_entries(
     ref_images: list[str],
+    face_profiles: list[list[str]] | None,
+) -> list[tuple[str, str]]:
+    """Order the reference inputs for one composition pass.
+
+    Returns ``[(role, data_url), ...]`` with the main couple/people photo first
+    (caller order is preserved), then place/setting/outfit/detail photos, then one
+    face photo from each spouse group (wife group first, husband group second). A
+    spouse group is never dropped: both groups are always included when supplied.
+    """
+    entries: list[tuple[str, str]] = []
+    for item in ref_images:
+        if _normalize_media_data_url(item):
+            entries.append(("scene", item))
+    if face_profiles:
+        for group in face_profiles:
+            if isinstance(group, list) and group:
+                face = _normalize_media_data_url(group[0])
+                if face:
+                    entries.append(("face", face))
+    return entries
+
+
+def _composite_caption(index: int, role: str, total: int, has_faces: bool) -> str:
+    """Explicit numbered image-role caption for the edit prompt."""
+    if role == "face":
+        return f"<image{index}> is a face reference photo of a spouse; preserve that likeness exactly."
+    if index == 1:
+        return f"<image{index}> is the main people/scene reference photo."
+    return f"<image{index}> is a place/setting/detail reference photo; use it for setting, wardrobe and lighting only."
+
+
+async def _composite_edit_call(
+    sd_url: str,
+    edit_model: str,
+    entries: list[tuple[str, str]],
     prompt_text: str,
     width: int,
     height: int,
-    face_profiles: list[list[str]] | None = None,
-) -> str | None:
-    """Combine 2+ separate reference photos (people, places, things) into one starting frame.
+) -> str:
+    """One Qwen image-edit call composing ``entries`` (max 4 images) into a still frame.
 
-    Uses the installed Qwen image-edit model via sd-server's ``/v1/images/edits``
-    endpoint entirely in memory so Private Gallery couples can combine separate
-    photos of themselves and a place/setting into one living video instead of
-    morphing one photo into another. When ``face_profiles`` is given (two spouse
-    groups of 1-4 photos each), the profile face photos are added as ``face``
-    reference images so the composed frame keeps both spouses' likenesses; only
-    the two provided profile groups supply face identity. Returns a
-    ``data:image/png;base64,...`` URL or ``None`` when no edit model is available
-    or composition fails.
+    Returns a ``data:image/png;base64,...`` URL. Raises ``HTTPException(502)`` when the
+    edit model is unavailable or composition fails; callers must never turn this into
+    keyframes or morphing.
     """
+    if len(entries) > _MAX_COMPOSITE_IMAGES:
+        raise ValueError(f"composite edit call exceeds {_MAX_COMPOSITE_IMAGES} images")
     if not client_sd_httpx:
-        return None
-    edit_model = _default_scene_composite_model()
-    if not edit_model:
-        return None
-
-    # Qwen image-edit reads a small set of references per call. Cap the total so
-    # the couple's two spouse groups plus the scene references stay bounded.
-    _MAX_COMPOSITE_IMAGES = 4
+        raise HTTPException(
+            status_code=502,
+            detail="Could not combine the selected photos into one starting scene: the picture server is not available.",
+        )
     files: list[tuple[str, tuple[str, bytes, str]]] = []
     roles: list[str] = []
-
-    def _add_image(item: str, role: str) -> None:
-        if len(files) >= _MAX_COMPOSITE_IMAGES:
-            return
+    for index, (role, item) in enumerate(entries, start=1):
         raw = _decode_image_data(item)
         if not raw:
-            return
+            continue
         suffix, mime = _guess_container(raw)
         if mime == "application/octet-stream":
             suffix, mime = ".png", "image/png"
-        files.append((f"image__{role}", (f"ref-{len(files)}{suffix}", raw, mime)))
+        files.append((f"image__{role}", (f"ref-{index}{suffix}", raw, mime)))
         roles.append(role)
-
-    for idx, item in enumerate(ref_images[:3]):
-        _add_image(item, "person" if idx == 0 else "scene")
-
-    # Face profiles: only the two spouse groups supply face identity references.
-    if face_profiles:
-        for group in face_profiles[:2]:
-            if isinstance(group, list) and group:
-                _add_image(group[0], "face")
-
-    if len(files) < 2:
-        return None
+    if len(files) < 1:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not combine the selected photos into one starting scene: no readable reference photos.",
+        )
 
     files = normalize_edit_image_parts(files, roles)
-    face_clause = ""
-    if face_profiles:
-        face_clause = (
-            " Two face reference photos name the people whose likenesses must be "
-            "preserved exactly; render each face as in the profile photos and keep "
-            "hair, clothes, and background untouched."
-        )
+    captions = " ".join(
+        _composite_caption(index, role, len(entries), any(role == "face" for _, role in entries))
+        for index, (role, _item) in enumerate(entries, start=1)
+    )
     scene_desc = prompt_text.strip() or "all subjects together naturally in the scene"
     comp_prompt = (
-        "Photorealistic candid still photograph combining the people, places, and elements "
-        f"from the provided reference photos into one cohesive natural scene: {scene_desc}. "
-        "Preserve each person's exact likeness, natural anatomy, realistic lighting, and sharp focus."
-        + face_clause
+        f"{_COMPOSITE_STILL_INSTRUCTION.format(scene=scene_desc)} "
+        f"Image roles: {captions}."
     )
     data: dict[str, Any] = {
         "model": edit_model,
@@ -9499,15 +9845,107 @@ async def _compose_reference_start_frame(
             _leave_picture_server,
         )
         if resp.status_code >= 400:
-            logger.warning("Multi-ref scene composite returned HTTP %s; falling back to keyframes.", resp.status_code)
-            return None
-        body = resp.json()
+            raise HTTPException(
+                status_code=502,
+                detail=f"Could not combine the selected photos into one starting scene: the picture server returned HTTP {resp.status_code}.",
+            )
+        body = resp.json() or {}
         b64_img = ((body.get("data") or [{}])[0] or {}).get("b64_json") if isinstance(body, dict) else None
-        if isinstance(b64_img, str) and b64_img.strip():
-            return _normalize_media_data_url(b64_img)
+        if not (isinstance(b64_img, str) and b64_img.strip()):
+            raise HTTPException(
+                status_code=502,
+                detail="Could not combine the selected photos into one starting scene: the picture server returned no image.",
+            )
+        return _normalize_media_data_url(b64_img)
+    except HTTPException:
+        raise
     except Exception as exc:
-        logger.warning("Multi-ref scene composite failed (%r); falling back to keyframes.", exc)
-    return None
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not combine the selected photos into one starting scene: composition failed ({exc.__class__.__name__}).",
+        ) from exc
+
+
+async def _compose_reference_start_frame(
+    sd_url: str,
+    ref_images: list[str],
+    prompt_text: str,
+    width: int,
+    height: int,
+    face_profiles: list[list[str]] | None = None,
+) -> str:
+    """Combine reference photos (and spouse face profiles) into one coherent starting still.
+
+    Uses the installed Qwen image-edit model via sd-server's ``/v1/images/edits``
+    endpoint entirely in memory so Private Gallery couples can combine separate
+    photos of themselves and a place/setting into one living video instead of
+    morphing one photo into another.
+
+    When more than ``_MAX_COMPOSITE_IMAGES`` references exist in total, composition
+    runs in passes: pass 1 combines the reference photos into one cohesive base
+    scene (chained in 4-image chunks), and pass 2 edits that base scene with one
+    face photo from each spouse group (wife group first, husband group second) to
+    lock both likenesses. When the total fits in one call, both spouse face
+    references are still included with explicit roles.
+
+    Always returns a ``data:image/png;base64,...`` URL. Raises ``HTTPException(502)``
+    when no edit model is available or composition fails -- never converts the
+    request into keyframes and never falls back to morphing/slideshow.
+    """
+    edit_model = _default_scene_composite_model()
+    if not edit_model:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not combine the selected photos into one starting scene: no Qwen image-edit model is installed.",
+        )
+
+    entries = _composite_image_entries(ref_images, face_profiles)
+    if not entries:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not combine the selected photos into one starting scene: no readable reference photos.",
+        )
+
+    total = len(entries)
+
+    # Total fits in a single Qwen edit call: compose everything together with
+    # explicit numbered image roles, both spouse faces included.
+    if total <= _MAX_COMPOSITE_IMAGES:
+        return await _composite_edit_call(sd_url, edit_model, entries, prompt_text, width, height)
+
+    # Too many for one call: pass 1 combines the reference photos into a base
+    # scene (chained in 4-image chunks), pass 2 locks both spouse faces onto it.
+    ref_entries = [e for e in entries if e[0] != "face"]
+    face_entries = [e for e in entries if e[0] == "face"]
+
+    base: str | None = None
+    chunk: list[tuple[str, str]] = []
+    for entry in ref_entries:
+        chunk.append(entry)
+        if len(chunk) == _MAX_COMPOSITE_IMAGES:
+            base = await _composite_edit_call(sd_url, edit_model, chunk, prompt_text, width, height)
+            chunk = [("scene", base)] if base else []
+    if chunk and base:
+        base = await _composite_edit_call(sd_url, edit_model, [("scene", base), *chunk], prompt_text, width, height)
+    elif chunk and not base:
+        base = await _composite_edit_call(sd_url, edit_model, chunk, prompt_text, width, height)
+    if not base:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not combine the selected photos into one starting scene: pass 1 produced no base scene.",
+        )
+
+    # Pass 2: edit the composed base scene with one face photo from each spouse
+    # group to lock both likenesses while preserving pose, wardrobe, lighting, background.
+    final_entries = [("scene", base), *face_entries]
+    if len(final_entries) > _MAX_COMPOSITE_IMAGES:
+        # Never drop a spouse group: if faces still exceed the cap, compose them
+        # one at a time onto the base, wife first then husband.
+        current = base
+        for role, face in face_entries:
+            current = await _composite_edit_call(sd_url, edit_model, [("scene", current), (role, face)], prompt_text, width, height)
+        return current
+    return await _composite_edit_call(sd_url, edit_model, final_entries, prompt_text, width, height)
 
 
 @app.post("/v1/videos/generations")
@@ -9649,32 +10087,25 @@ async def generate_videos(request: Request) -> JSONResponse:
         # subjects appear together instead of morphing into each other.
         caller_mode = str(payload.get("mode") or "reference").strip().lower()
         if is_ltx and ref_images and not init_image and not keyframes:
-            if len(ref_images) == 1:
-                init_image = ref_images[0]
-            elif caller_mode == "reference":
-                composed = await _compose_reference_start_frame(
-                    sd_url, ref_images, prompt_text, width, height,
-                    face_profiles=face_profiles,
-                )
-                if composed:
-                    init_image = composed
+            if caller_mode == "reference":
+                # Reference mode: build one coherent starting still from the
+                # reference photos (plus both spouse face profiles). A single
+                # photo with no face profiles is animated directly; otherwise
+                # composition runs through Qwen image-edit. Composition failure
+                # raises HTTP 502 -- never fall back to keyframes/morphing.
+                if len(ref_images) == 1 and not face_profiles:
+                    init_image = ref_images[0]
                 else:
-                    keyframes = list(ref_images)
+                    init_image = await _compose_reference_start_frame(
+                        sd_url, ref_images, prompt_text, width, height,
+                        face_profiles=face_profiles,
+                    )
             else:
+                # keyframes mode: references become ordered FLF2V keyframes only.
+                # Reference mode never produces keyframes, and only keyframes mode
+                # may use keyframes.
                 keyframes = list(ref_images)
             ref_images = []
-
-        # With face profiles supplied, fold the couple's profile faces into the
-        # LTX starting frame/keyframes before animation so the generated motion
-        # keeps both spouses' likenesses. Composition is best-effort: on failure
-        # or when unavailable the keyframes are used untouched (current behavior).
-        if face_profiles and is_ltx and keyframes and not init_image:
-            composed = await _compose_reference_start_frame(
-                sd_url, [keyframes[0]], prompt_text, width, height,
-                face_profiles=face_profiles,
-            )
-            if composed:
-                keyframes[0] = composed
 
         await _to_the_end(ensure_sd_model_loaded(requested_model))
 
@@ -9698,6 +10129,44 @@ async def generate_videos(request: Request) -> JSONResponse:
             default_frames = int(video_defaults.get("video_frames") or (49 if is_ltx else 33))
             video_frames = _snap_video_frames(default_frames, is_ltx)
 
+        # quality="high": the two-stage LTX DGL pipeline. It bypasses the single-stage
+        # /sdcpp/v1/vid_gen path and renders through sd-server's DGL API instead,
+        # returning MP4 media extracted into the existing result shape.
+        quality = str(payload.get("quality") or "draft").strip().lower()
+        if quality == "high":
+            dgl_items = await _generate_video_dgl_high(
+                sd_url,
+                headers,
+                requested_model,
+                prompt_text,
+                width,
+                height,
+                video_frames,
+                fps,
+                payload.get("seed"),
+                str(payload.get("negative_prompt") or ""),
+                init_image,
+                end_image,
+                with_audio,
+                loras,
+                ephemeral,
+                output_format,
+            )
+            dgl_items = _persist_take_items(
+                dgl_items, requested_model, output_format, keep_audio=with_audio, ephemeral=ephemeral
+            )
+            result_data = {
+                "id": f"dgl-{uuid.uuid4().hex[:8]}",
+                "object": "video",
+                "model": requested_model,
+                "data": dgl_items,
+            }
+            if dgl_items and dgl_items[0].get("mime"):
+                result_data["mime"] = dgl_items[0]["mime"]
+            return JSONResponse(content=result_data)
+
+        # quality missing or "draft": single-stage /sdcpp/v1/vid_gen (backward
+        # compatibility with existing clients and tests).
         # Build native sd-server /sdcpp/v1/vid_gen payload.
         # Do NOT send "model" as a string: sd-server validates "model" as a model_config object
         # and returns 400 {"code":"invalid_model_config","error":"expected an object"} for strings.

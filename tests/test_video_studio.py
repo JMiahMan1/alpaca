@@ -24,6 +24,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import HTTPException
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -1889,10 +1890,10 @@ def test_generate_video_face_profiles_composes_start_frame_with_face_roles(
     assert "face_profiles" not in vid_payload
 
 
-def test_generate_video_face_profiles_composes_leading_keyframe(
+def test_generate_video_keyframes_mode_uses_keyframes_directly_no_composition(
     proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path
 ):
-    """keyframes + face_profiles: the opening keyframe is composited with the profile faces."""
+    """keyframes mode: ordered keyframes become FLF2V init/end pairs; face_profiles are not composed (modes stay distinct)."""
     clips_dir = tmp_path / "clips"
     clips_dir.mkdir()
     monkeypatch.setattr(proxy, "video_clips_dir", lambda: clips_dir)
@@ -1901,13 +1902,12 @@ def test_generate_video_face_profiles_composes_leading_keyframe(
     _1px = (
         "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
     )
-    composed = _1px
-    captured = {}
+    composed_calls = 0
 
-    async def _fake_compose(sd_url, ref_images, prompt_text, width, height, face_profiles=None):
-        captured["ref_images"] = list(ref_images)
-        captured["face_profiles"] = face_profiles
-        return composed
+    async def _fake_compose(*args, **kwargs):
+        nonlocal composed_calls
+        composed_calls += 1
+        raise AssertionError("composition must not run in keyframes mode")
 
     monkeypatch.setattr(proxy, "_compose_reference_start_frame", _fake_compose)
 
@@ -1931,11 +1931,58 @@ def test_generate_video_face_profiles_composes_leading_keyframe(
         },
     )
     assert resp.status_code == 200
-    # Opening keyframe composited with the couple's profile faces.
-    assert captured["ref_images"] == [_1px]
-    assert captured["face_profiles"] == [[face], [face]]
-    vid_payload = client.post.call_args_list[0].kwargs["json"]
-    assert vid_payload["init_image"] == composed
+    assert composed_calls == 0, "keyframes mode must not compose face profiles into the leading keyframe"
+    calls = [c.kwargs["json"] for c in client.post.call_args_list]
+    # Two keyframes give one FLF2V segment: opening frame -> closing frame.
+    assert len(calls) == 1
+    assert calls[0]["init_image"] == _1px
+    assert calls[0]["end_image"] == _1px
+    assert "face_profiles" not in calls[0]
+
+
+def test_generate_video_reference_composition_failure_returns_502_no_video(
+    proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path
+):
+    """Reference-mode composition failure -> clear HTTP 502, no video generation, no keyframes/slideshow fallback."""
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+    monkeypatch.setattr(proxy, "video_clips_dir", lambda: clips_dir)
+    monkeypatch.setattr(proxy, "_video_profile_info", lambda _m: ({"fps": 24, "width": 768, "height": 512}, True))
+
+    async def _failing_compose(*args, **kwargs):
+        raise HTTPException(
+            status_code=502,
+            detail="Could not combine the selected photos into one starting scene: the picture server returned no image.",
+        )
+
+    monkeypatch.setattr(proxy, "_compose_reference_start_frame", _failing_compose)
+
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"data": [{"b64_json": "fake"}]},
+    )
+
+    _1px = (
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    face = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "reference",
+            "prompt": "the couple walks together",
+            "ref_images": [_1px, _1px, _1px],
+            "face_profiles": [[face], [face]],
+            "output_format": "video",
+        },
+    )
+    assert resp.status_code == 502, resp.text
+    body = resp.json()
+    assert "Could not combine" in body.get("detail", "")
+    # Composition failure must not fall back to keyframes/morphing: no video job was submitted.
+    assert not client.post.called
 
 
 def test_generate_video_face_profiles_ephemeral_no_disk_no_face_in_record(
@@ -1946,6 +1993,8 @@ def test_generate_video_face_profiles_ephemeral_no_disk_no_face_in_record(
     clips_dir.mkdir()
     monkeypatch.setattr(proxy, "video_clips_dir", lambda: clips_dir)
     monkeypatch.setattr(proxy, "_video_profile_info", lambda _m: ({"fps": 24, "width": 768, "height": 512}, True))
+    composed = "data:image/png;base64,COMPOSED-EPHEMERAL-START-FRAME"
+    monkeypatch.setattr(proxy, "_compose_reference_start_frame", AsyncMock(return_value=composed))
 
     _1px = (
         "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
@@ -1985,53 +2034,6 @@ def test_generate_video_face_profiles_ephemeral_no_disk_no_face_in_record(
     assert "prompt" not in recorded_payload
     assert "face_profiles" not in recorded_payload
     assert "ref_images" not in recorded_payload
-
-
-def test_generate_video_face_profiles_composition_failure_falls_back(
-    proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path
-):
-    """When face composition is unavailable or fails, current behavior is used (keyframes from refs)."""
-    clips_dir = tmp_path / "clips"
-    clips_dir.mkdir()
-    monkeypatch.setattr(proxy, "video_clips_dir", lambda: clips_dir)
-    monkeypatch.setattr(proxy, "_video_profile_info", lambda _m: ({"fps": 24, "width": 768, "height": 512}, True))
-    monkeypatch.setattr(proxy, "_compose_reference_start_frame", AsyncMock(return_value=None))
-
-    _1px = (
-        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-    )
-    face = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-
-    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
-    monkeypatch.setattr(proxy.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
-    monkeypatch.setattr(
-        proxy, "stitch_video_files", lambda _paths, out: (out.write_bytes(fake_mp4), out)[1]
-    )
-    client = _mock_sd_client(
-        proxy,
-        monkeypatch,
-        post_response={"data": [{"b64_json": base64.b64encode(fake_mp4).decode("ascii")}]},
-    )
-
-    resp = proxy_client.post(
-        "/v1/videos/generations",
-        json={
-            "model": "ltx-2.5-22b-distilled:q4_k_m",
-            "mode": "reference",
-            "prompt": "the couple walks together",
-            "ref_images": [_1px, _1px, _1px],
-            "face_profiles": [[face], [face]],
-            "output_format": "video",
-        },
-    )
-    assert resp.status_code == 200
-    # Composition returned None -> fell back to keyframes = ref_images (current behavior).
-    assert client.post.await_count == 2
-    first, second = (call.kwargs["json"] for call in client.post.call_args_list)
-    assert first["init_image"] == _1px
-    assert first["end_image"] == _1px
-    assert second["init_image"] == _1px
-    assert second["end_image"] == _1px
 
 
 def test_generate_video_beloved_lora_requires_header_and_forwards_to_vid_gen(
@@ -2089,3 +2091,396 @@ def test_generate_video_rejects_image_lora_and_none(proxy_client, proxy, monkeyp
     )
     assert plain.status_code == 200, plain.text
     assert "lora" not in client.post.call_args.kwargs["json"]
+
+
+# ---------------------------------------------------------------------------
+# Reference-mode composition: both spouse faces, two-pass path, no slideshow
+# ---------------------------------------------------------------------------
+
+def _png_data_url(color: tuple[int, int, int]) -> str:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (1, 1), color).save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _reference_setup(proxy, monkeypatch, tmp_path, composite_model: str = "qwen-image-edit-rapid-aio:q4_k"):
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+    monkeypatch.setattr(proxy, "video_clips_dir", lambda: clips_dir)
+    loaded_models: list[str] = []
+
+    async def _fake_load(model_name):
+        loaded_models.append(model_name)
+
+    monkeypatch.setattr(proxy, "ensure_sd_model_loaded", _fake_load)
+    monkeypatch.setattr(proxy, "let_people_go_first", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy, "register_active_request", MagicMock())
+    monkeypatch.setattr(proxy, "complete_active_request", MagicMock())
+    monkeypatch.setattr(proxy, "_video_profile_info", lambda _m: ({"fps": 24, "width": 768, "height": 512}, True))
+    monkeypatch.setattr(proxy, "_default_scene_composite_model", lambda: composite_model)
+    monkeypatch.setattr(proxy, "get_sd_capabilities", AsyncMock(return_value=None))
+    return loaded_models
+
+
+def _reference_fake_client(composed_b64: str):
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+    calls: list[tuple[str, dict]] = []
+
+    async def _fake_post(url, **kwargs):
+        calls.append((url, kwargs))
+        resp = MagicMock()
+        resp.status_code = 200
+        if url.endswith("/v1/images/edits"):
+            resp.json.return_value = {"data": [{"b64_json": composed_b64}]}
+        else:
+            resp.json.return_value = {"data": [{"b64_json": base64.b64encode(fake_mp4).decode("ascii")}]}
+        return resp
+
+    client = MagicMock()
+    client.post = AsyncMock(side_effect=_fake_post)
+    client.get = AsyncMock()
+    return client, calls, fake_mp4
+
+
+def test_reference_single_photo_with_face_profiles_locks_both_faces(
+    proxy_client, proxy, monkeypatch, tmp_path
+):
+    """Single reference photo plus face_profiles: one Qwen composition call locks both spouse faces (scene + both face photos)."""
+    loaded_models = _reference_setup(proxy, monkeypatch, tmp_path)
+
+    scene = _png_data_url((40, 80, 120))
+    face_w = _png_data_url((255, 0, 0))
+    face_h = _png_data_url((0, 255, 0))
+    face_w_raw = base64.b64decode(face_w.split(",", 1)[1])
+    face_h_raw = base64.b64decode(face_h.split(",", 1)[1])
+    composed_b64 = base64.b64encode(b"composed-start-frame").decode("ascii")
+
+    client, calls, _fake_mp4 = _reference_fake_client(composed_b64)
+    monkeypatch.setattr(proxy, "client_sd_httpx", client)
+
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "reference",
+            "prompt": "the couple walks together",
+            "ref_images": [scene],
+            "face_profiles": [[face_w], [face_h]],
+            "duration_seconds": 4,
+            "ephemeral": True,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    edit_calls = [c for c in calls if c[0].endswith("/v1/images/edits")]
+    assert len(edit_calls) == 1, f"expected a single composition call, got {len(edit_calls)}"
+    files = edit_calls[0][1]["files"]
+    assert len(files) == 3, f"expected scene + both spouse faces, got {len(files)}"
+    file_bytes = [part[1] for _key, part in files]
+    assert face_w_raw in file_bytes, "wife face photo must reach the Qwen edit call"
+    assert face_h_raw in file_bytes, "husband face photo must reach the Qwen edit call"
+    vid_payload = next(c for c in calls if c[0].endswith("/sdcpp/v1/vid_gen"))[1]["json"]
+    assert vid_payload["init_image"] == f"data:image/png;base64,{composed_b64}"
+    assert "keyframes" not in vid_payload
+    assert loaded_models == ["qwen-image-edit-rapid-aio:q4_k", "ltx-2.5-22b-distilled:q4_k_m"]
+
+
+def test_reference_two_pass_composition_locks_both_spouse_faces(
+    proxy_client, proxy, monkeypatch, tmp_path
+):
+    """More than four total references compose in two passes; both spouse face photos reach the Qwen edit calls."""
+    _reference_setup(proxy, monkeypatch, tmp_path)
+
+    scenes = [_png_data_url((40, 80, 120)), _png_data_url((60, 100, 140)), _png_data_url((80, 120, 160))]
+    face_w = _png_data_url((255, 0, 0))
+    face_h = _png_data_url((0, 255, 0))
+    face_w_raw = base64.b64decode(face_w.split(",", 1)[1])
+    face_h_raw = base64.b64decode(face_h.split(",", 1)[1])
+    composed_b64 = base64.b64encode(b"composed-start-frame").decode("ascii")
+
+    client, calls, _fake_mp4 = _reference_fake_client(composed_b64)
+    monkeypatch.setattr(proxy, "client_sd_httpx", client)
+
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "reference",
+            "prompt": "the couple walks together",
+            "ref_images": scenes,
+            "face_profiles": [[face_w], [face_h]],
+            "duration_seconds": 4,
+            "ephemeral": True,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    edit_calls = [c for c in calls if c[0].endswith("/v1/images/edits")]
+    assert len(edit_calls) == 2, f"expected two composition passes, got {len(edit_calls)}"
+    # Pass 2 edits the composed base scene with one face photo from each spouse group.
+    pass2_files = edit_calls[1][1]["files"]
+    pass2_bytes = [part[1] for _key, part in pass2_files]
+    assert face_w_raw in pass2_bytes, "wife face photo must reach pass 2"
+    assert face_h_raw in pass2_bytes, "husband face photo must reach pass 2"
+    vid_payload = next(c for c in calls if c[0].endswith("/sdcpp/v1/vid_gen"))[1]["json"]
+    assert vid_payload["init_image"] == f"data:image/png;base64,{composed_b64}"
+    assert "keyframes" not in vid_payload
+    assert "end_image" not in vid_payload
+
+
+# ---------------------------------------------------------------------------
+# quality="high" two-stage LTX pipeline via sd-server DGL
+# ---------------------------------------------------------------------------
+
+_DGL_COMPONENTS = {
+    "model_path": "/models/ltx-2.5-22b-distilled--q4_k_m.gguf",
+    "vae_path": "/router-models/companions/ltx-vae.safetensors",
+    "text_encoder_path": "/router-models/companions/t5xxl.safetensors",
+    "upscaler_path": "/router-models/companions/lora/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+    "audio_vae_path": "/router-models/companions/audio_vae.safetensors",
+}
+
+
+def test_build_dgl_script_contains_two_stage_upscale_refine_seed_offsets(proxy):
+    """The DGL script implements draft + 2x latent upscale + refine at sigmas[-4:] with seed offsets."""
+    script = proxy._build_dgl_script(
+        _DGL_COMPONENTS,
+        ["/router-models/companions/lora/sulphur_kissing.safetensors"],
+        1152,
+        768,
+        49,
+        24,
+        1234,
+        "the couple walks together",
+        "",
+        "initb64",
+        "endb64",
+        True,
+    )
+    assert "load_latent_upscaler" in script
+    assert "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors" in script
+    assert "upscale_latent" in script
+    assert "refine_sigmas = draft_sigmas[-4:]" in script
+    assert "draft_rng = make_rng(seed)" in script
+    assert "refine_rng = make_rng(seed + 20000)" in script
+    assert script.count("image::decode(data=") == 2  # first-frame + optional last-frame
+    assert "sulphur_kissing.safetensors" in script
+    assert "video::encode" in script and "format='mp4'" in script
+    assert "video::save" in script
+    assert "audio=true" in script
+    assert "draft_width = 576" in script  # floor(1152 / 2)
+    assert "draft_height = 384" in script  # floor(768 / 2)
+    assert "draft_sigmas = [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0]" in script
+
+
+def test_build_dgl_script_without_audio_omits_audio(proxy):
+    """with_audio=false: no synchronized audio and no audio VAE load in the script."""
+    components = dict(_DGL_COMPONENTS)
+    components["audio_vae_path"] = None
+    script = proxy._build_dgl_script(
+        components, [], 1152, 768, 49, 24, 1234, "p", "", None, None, False,
+    )
+    assert "audio=true" not in script
+    assert "audio_vae::load" not in script
+    assert script.count("image::decode(data=") == 0
+
+
+def test_dgl_output_size_multiples_of_64_capped(proxy):
+    """DGL output sides are multiples of 64, capped at 1280, near 0.9 MP at the input aspect."""
+    w, h = proxy._dgl_output_size(768, 512)
+    assert w % 64 == 0 and h % 64 == 0
+    assert max(w, h) <= 1280
+    w2, h2 = proxy._dgl_output_size(512, 768)  # portrait equivalent
+    assert w2 % 64 == 0 and h2 % 64 == 0
+    assert max(w2, h2) <= 1280
+
+
+def _dgl_route_setup(proxy, monkeypatch, tmp_path):
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+    monkeypatch.setattr(proxy, "video_clips_dir", lambda: clips_dir)
+    monkeypatch.setattr(proxy, "_video_profile_info", lambda _m: ({"fps": 24, "width": 768, "height": 512}, True))
+    monkeypatch.setattr(proxy, "_dgl_required_components", lambda m, wa: dict(_DGL_COMPONENTS))
+
+
+def test_generate_video_quality_high_routes_to_dgl(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    """quality=high submits a DGL job, polls it, and extracts MP4 media; no native vid_gen call."""
+    _dgl_route_setup(proxy, monkeypatch, tmp_path)
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+    mp4_b64 = base64.b64encode(fake_mp4).decode("ascii")
+    calls: list[tuple[str, dict]] = []
+    poll_state = {"n": 0}
+
+    async def _fake_post(url, **kwargs):
+        calls.append((url, kwargs))
+        resp = MagicMock()
+        resp.status_code = 200
+        if url.endswith("/sdcpp/v1/dgl/jobs"):
+            resp.json.return_value = {"id": "dgl-job-1"}
+        else:
+            resp.json.return_value = {"data": [{"b64_json": mp4_b64}]}
+        return resp
+
+    async def _fake_get(url, **kwargs):
+        calls.append((url, kwargs))
+        resp = MagicMock()
+        resp.status_code = 200
+        if "/jobs/dgl-job-1" in url:
+            poll_state["n"] += 1
+            if poll_state["n"] >= 2:
+                resp.json.return_value = {
+                    "status": "completed",
+                    "result": {"media": [{"b64_json": mp4_b64, "mime_type": "video/mp4"}]},
+                }
+            else:
+                resp.json.return_value = {"status": "queued"}
+        else:
+            resp.json.return_value = {"status": "queued"}
+        return resp
+
+    client = MagicMock()
+    client.post = AsyncMock(side_effect=_fake_post)
+    client.get = AsyncMock(side_effect=_fake_get)
+    monkeypatch.setattr(proxy, "client_sd_httpx", client)
+
+    _1px = (
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "reference",
+            "quality": "high",
+            "prompt": "the couple walks together",
+            "ref_images": [_1px],
+            "with_audio": True,
+            "output_format": "video",
+            "ephemeral": True,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    dgl_posts = [c for c in calls if c[0].endswith("/sdcpp/v1/dgl/jobs")]
+    assert len(dgl_posts) == 1
+    script = dgl_posts[0][1]["json"]["script"]
+    assert "load_latent_upscaler" in script
+    assert "upscale_latent" in script
+    assert "refine_sigmas = draft_sigmas[-4:]" in script
+    assert "make_rng(seed)" in script
+    assert "seed + 20000" in script
+    assert "image::decode(data=" in script
+    assert "video::encode" in script and "format='mp4'" in script
+    assert "audio=true" in script
+    assert any(c[0].endswith("/sdcpp/v1/jobs/dgl-job-1") for c in calls)
+    # No native single-stage vid_gen call for quality=high.
+    assert not any(c[0].endswith("/sdcpp/v1/vid_gen") for c in calls)
+    body = resp.json()
+    assert body["data"][0]["b64_json"]
+    assert "url" not in body["data"][0]
+
+
+def test_generate_video_quality_draft_stays_native_vid_gen(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    """quality=draft (or missing) keeps the single-stage /sdcpp/v1/vid_gen path and never calls DGL."""
+    _dgl_route_setup(proxy, monkeypatch, tmp_path)
+    monkeypatch.setattr(proxy, "_dgl_required_components", lambda m, wa: (_ for _ in ()).throw(AssertionError("DGL must not be used for draft quality")))
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+    client = _mock_sd_client(
+        proxy,
+        monkeypatch,
+        post_response={"id": "vid-1", "status": "completed", "data": [{"b64_json": base64.b64encode(fake_mp4).decode("ascii")}]},
+    )
+    _1px = (
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "reference",
+            "quality": "draft",
+            "prompt": "the couple walks together",
+            "ref_images": [_1px],
+            "output_format": "video",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert any(c.kwargs["json"] is not None for c in client.post.call_args_list)
+    assert any(c.args[0].endswith("/sdcpp/v1/vid_gen") for c in client.post.call_args_list)
+    assert not any(c.args[0].endswith("/sdcpp/v1/dgl/jobs") for c in client.post.call_args_list)
+
+
+def test_generate_video_quality_high_missing_component_returns_502(
+    proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path
+):
+    """quality=high with a missing DGL component returns a clear HTTP 502, not a silent degrade."""
+    _dgl_route_setup(proxy, monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        proxy,
+        "_dgl_required_components",
+        lambda m, wa: (_ for _ in ()).throw(
+            HTTPException(
+                status_code=502,
+                detail="quality=high DGL pipeline is missing installed component(s): latent upscaler ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors. Install it under the router models companions folder and reindex, or use quality=draft.",
+            )
+        ),
+    )
+    _1px = (
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "reference",
+            "quality": "high",
+            "prompt": "the couple walks together",
+            "ref_images": [_1px],
+            "output_format": "video",
+        },
+    )
+    assert resp.status_code == 502, resp.text
+    body = resp.json()
+    assert "missing installed component" in body.get("detail", "")
+
+
+def test_generate_video_quality_high_dgl_endpoint_missing_returns_502(
+    proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path
+):
+    """quality=high when sd-server lacks the DGL endpoint returns a clear actionable HTTP 502."""
+    _dgl_route_setup(proxy, monkeypatch, tmp_path)
+    calls: list[tuple[str, dict]] = []
+
+    async def _fake_post(url, **kwargs):
+        calls.append((url, kwargs))
+        resp = MagicMock()
+        resp.status_code = 404
+        resp.text = "Not Found"
+        return resp
+
+    client = MagicMock()
+    client.post = AsyncMock(side_effect=_fake_post)
+    client.get = AsyncMock()
+    monkeypatch.setattr(proxy, "client_sd_httpx", client)
+
+    _1px = (
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "reference",
+            "quality": "high",
+            "prompt": "the couple walks together",
+            "ref_images": [_1px],
+            "output_format": "video",
+        },
+    )
+    assert resp.status_code == 502, resp.text
+    body = resp.json()
+    detail = body.get("detail", "")
+    assert "DGL" in detail or "dgl" in detail.lower()
+    assert "404" not in detail  # actionable message, not a raw status leak
+    assert not any(c[0].endswith("/sdcpp/v1/jobs/") for c in calls)
