@@ -1893,6 +1893,16 @@ def test_video_beloved_lora_requires_trusted_header(proxy_client, proxy, monkeyp
     assert resp.status_code == 403, resp.text
     # Both rejections happened before any model load or GPU claim: sd-server was never called.
     assert client.post.call_count == 0
+    # Only the sanctioned true/1 values are trusted; other truthy words are rejected
+    # like a missing header, and the rejection happens before any sd-server call.
+    for value in ("yes", "on"):
+        resp = proxy_client.post(
+            "/v1/videos/generations",
+            json={"model": "ltx-2", "prompt": "x", "lora": ["sweet"]},
+            headers={"X-Beloved-Request": value},
+        )
+        assert resp.status_code == 403, resp.text
+    assert client.post.call_count == 0
     # With the trusted header: accepted and the lora entry is forwarded.
     resp = proxy_client.post(
         "/v1/videos/generations",
@@ -1904,6 +1914,13 @@ def test_video_beloved_lora_requires_trusted_header(proxy_client, proxy, monkeyp
     assert forwarded["lora"] == [
         {"path": "/router-models/companions/lora/sweet.safetensors", "multiplier": 0.6}
     ]
+    # The sanctioned values are matched case-insensitively.
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "ltx-2", "prompt": "x", "lora": ["sweet"]},
+        headers={"X-Beloved-Request": "TrUe"},
+    )
+    assert resp.status_code == 200, resp.text
 
 
 def test_video_lora_rejects_bad_inputs(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):

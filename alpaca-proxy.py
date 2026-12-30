@@ -9453,7 +9453,9 @@ async def generate_videos(request: Request) -> JSONResponse:
     model_config = raw_model if isinstance(raw_model, dict) else None
     requested_model = (str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() else "") or default_video_model()
     # Trusted header only: a JSON-payload boolean is never enough for the privacy gate.
-    is_beloved = str(request.headers.get("X-Beloved-Request", "") or "").strip().lower() in ("1", "true", "yes", "on")
+    # Only the sanctioned true/1 values are trusted, case-insensitively; a privacy gate
+    # must not widen to other truthy words a client might happen to send.
+    is_beloved = str(request.headers.get("X-Beloved-Request", "") or "").strip().lower() in ("1", "true")
     try:
         # Capture LoRA list for video generation
         loras = settle_loras(payload, requested_model, is_video=True, is_beloved=is_beloved)
