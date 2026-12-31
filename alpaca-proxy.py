@@ -9727,7 +9727,8 @@ _COMPOSITE_STILL_INSTRUCTION = (
     "and details together in one frame. Exactly two people in the frame: one adult woman (the "
     "wife) and one adult man (the husband). When a scene reference photo and a face reference "
     "photo show the same person, that person appears once; never add a third person and never "
-    "duplicate a spouse. Preserve exact faces, hair, body proportions, natural "
+    "duplicate a spouse. The face reference photos are the authoritative likeness for each spouse: "
+    "match their exact faces, not generic ones. Preserve exact faces, hair, body proportions, natural "
     "anatomy and hands, wardrobe, lighting, and background. No collage, grid, split screen, "
     "diptych, frame borders, double exposure, morphing, fades, text, watermarks, duplicate "
     "people, or extra limbs."
@@ -9735,6 +9736,52 @@ _COMPOSITE_STILL_INSTRUCTION = (
 
 #: A Qwen image-edit call reads at most this many reference images at once.
 _MAX_COMPOSITE_IMAGES = 4
+
+
+def _best_face_reference(group: list[Any]) -> str | None:
+    """Pick the spouse's clearest close-up from a saved face-profile group.
+
+    Face profiles can mix tight face crops with full photos. A close-up gives the
+    edit model a much stronger likeness, so prefer the photo where the detected
+    face fills the most of the frame (falling back to the first readable photo).
+    """
+    candidates: list[tuple[Any, str]] = []
+    for item in group:
+        normalized = _normalize_media_data_url(item)
+        if normalized:
+            candidates.append((item, normalized))
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0][1]
+    try:
+        from io import BytesIO
+
+        import face_swap
+        from PIL import Image, ImageOps
+
+        best: str | None = None
+        best_score = -1.0
+        for original, normalized in candidates:
+            data = _decode_image_data(original)
+            if not data:
+                continue
+            try:
+                image = ImageOps.exif_transpose(Image.open(BytesIO(data))).convert("RGB")
+                marks = face_swap.find_face(image)
+            except Exception:
+                continue
+            if marks is None:
+                continue
+            across = abs(marks[1] - marks[0])
+            crop_score = across / max(1, max(image.width, image.height))
+            score = crop_score + min(across, 1200.0) / 12000.0
+            if score > best_score:
+                best_score = score
+                best = normalized
+        return best or candidates[0][1]
+    except Exception:
+        return candidates[0][1]
 
 
 def _composite_image_entries(
@@ -9755,7 +9802,7 @@ def _composite_image_entries(
     if face_profiles:
         for group in face_profiles:
             if isinstance(group, list) and group:
-                face = _normalize_media_data_url(group[0])
+                face = _best_face_reference(group)
                 if face:
                     entries.append(("face", face))
     return entries
@@ -9766,9 +9813,9 @@ def _composite_caption(index: int, role: str, total: int, has_faces: bool, spous
     if role == "face":
         who = spouse or "a spouse"
         return (
-            f"<image{index}> is a face reference photo of {who}; the wife and the husband are the "
-            "only two people in the frame; apply this likeness to the matching person already in "
-            "the scene and never add them as a new person."
+            f"<image{index}> is the authoritative face reference photo of {who}; copy this exact "
+            f"face onto {who} in the scene. The wife and the husband are the only two people in "
+            "the frame; never add a face reference as a new person."
         )
     if index == 1:
         return f"<image{index}> is the main people/scene reference photo."
@@ -9940,16 +9987,18 @@ async def _compose_reference_start_frame(
     face_entries = [e for e in entries if e[0] == "face"]
 
     base: str | None = None
-    chunk: list[tuple[str, str]] = []
-    for entry in ref_entries:
-        chunk.append(entry)
-        if len(chunk) == _MAX_COMPOSITE_IMAGES:
-            base = await _composite_edit_call(sd_url, edit_model, chunk, prompt_text, width, height)
-            chunk = [("scene", base)] if base else []
-    if chunk and base:
-        base = await _composite_edit_call(sd_url, edit_model, [("scene", base), *chunk], prompt_text, width, height)
-    elif chunk and not base:
-        base = await _composite_edit_call(sd_url, edit_model, chunk, prompt_text, width, height)
+    if ref_entries:
+        # First call reads up to four reference photos directly.
+        base = await _composite_edit_call(
+            sd_url, edit_model, ref_entries[:_MAX_COMPOSITE_IMAGES], prompt_text, width, height
+        )
+        remaining = ref_entries[_MAX_COMPOSITE_IMAGES:]
+        while remaining:
+            # Each later call gets the composed base plus up to three more
+            # reference photos, with no duplicate base input.
+            next_entries = [("scene", base), *remaining[: _MAX_COMPOSITE_IMAGES - 1]]
+            base = await _composite_edit_call(sd_url, edit_model, next_entries, prompt_text, width, height)
+            remaining = remaining[_MAX_COMPOSITE_IMAGES - 1 :]
     if not base:
         raise HTTPException(
             status_code=502,

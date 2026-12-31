@@ -2720,6 +2720,62 @@ def test_reference_two_pass_composition_locks_both_spouse_faces(
     assert "end_image" not in vid_payload
 
 
+def test_compose_reference_chunking_never_duplicates_the_base(proxy, monkeypatch):
+    """Four or more reference photos chain through the base once, with no duplicated base input."""
+    import asyncio
+
+    monkeypatch.setattr(proxy, "_default_scene_composite_model", lambda: "qwen-image-edit-rapid-aio:q4_k")
+    calls: list[list[tuple[str, str]]] = []
+
+    async def _fake_edit(sd_url, model, entries, prompt_text, width, height):
+        calls.append(list(entries))
+        return "data:image/png;base64,YmFzZQ=="
+
+    monkeypatch.setattr(proxy, "_composite_edit_call", _fake_edit)
+    refs = [f"data:image/png;base64,cmVm{w}" for w in range(4)]
+    faces = [["data:image/png;base64,d2lmZQ=="], ["data:image/png;base64,aHVzYg=="]]
+    result = asyncio.run(proxy._compose_reference_start_frame("http://sd", refs, "the couple walks", 768, 512, faces))
+    assert result == "data:image/png;base64,YmFzZQ=="
+    # Pass 1 reads the four refs once; pass 2 adds both spouse faces. No third base-only pass.
+    assert len(calls) == 2
+    assert [role for role, _item in calls[0]] == ["scene", "scene", "scene", "scene"]
+    assert [role for role, _item in calls[1]] == ["scene", "face", "face"]
+
+    calls.clear()
+    refs5 = [*refs, "data:image/png;base64,cmVmNA=="]
+    asyncio.run(proxy._compose_reference_start_frame("http://sd", refs5, "the couple walks", 768, 512, faces))
+    # First four refs -> base, base + fifth ref -> combined base, base + both faces.
+    assert [len(call) for call in calls] == [4, 2, 3]
+    assert [role for role, _item in calls[1]] == ["scene", "scene"]
+    assert [role for role, _item in calls[2]] == ["scene", "face", "face"]
+
+
+def test_best_face_reference_prefers_a_close_up_face(proxy):
+    """When a saved profile mixes a distant photo and a close-up, composition uses the close-up."""
+    import io
+    from pathlib import Path as _Path
+
+    from PIL import Image
+
+    root = _Path(__file__).resolve().parent / "fixtures" / "faces"
+    face = Image.open(root / "office.jpg").convert("RGB")
+
+    def _url(picture):
+        buf = io.BytesIO()
+        picture.save(buf, format="PNG")
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    distant = Image.new("RGB", (900, 700), (120, 130, 140))
+    distant.paste(face.resize((140, 140)), (60, 60))
+    close_up = face.resize((420, 420))
+    chosen = proxy._best_face_reference([_url(distant), _url(close_up)])
+    assert chosen == _url(close_up)
+
+    no_face = Image.new("RGB", (200, 200), (90, 90, 90))
+    assert proxy._best_face_reference([_url(no_face), _url(close_up)]) == _url(close_up)
+    assert proxy._best_face_reference([_url(no_face)]) == _url(no_face)
+
+
 # ---------------------------------------------------------------------------
 # quality="high" two-stage LTX pipeline via sd-server DGL
 # ---------------------------------------------------------------------------
