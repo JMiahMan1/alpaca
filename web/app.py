@@ -4215,6 +4215,15 @@ def video_generate_api():
         temporal_tiling = _value("temporal_tiling", 0)
         quality = str(_value("quality", "") or "").strip().lower()
         with_audio = bool(_value("with_audio", False))
+        raw_mode = str(_value("mode", "") or "").strip().lower()
+        if raw_mode in ("ai-video", "reference"):
+            video_mode = "reference"
+        elif raw_mode in ("stitch", "keyframes"):
+            video_mode = "keyframes"
+        elif not raw_mode and payload.get("keyframes"):
+            video_mode = "keyframes"
+        else:
+            video_mode = ""
 
         # Build JSON payload for the proxy
         # Forward as JSON (proxy parses via await request.json(), not multipart)
@@ -4249,6 +4258,17 @@ def video_generate_api():
         lora = payload.get("lora")
         if lora:
             json_payload["lora"] = lora
+        if video_mode:
+            json_payload["mode"] = video_mode
+        for extra in ("audio_prompt", "negative_prompt"):
+            extra_value = payload.get(extra)
+            if extra_value not in (None, ""):
+                json_payload[extra] = extra_value
+        duration_seconds = payload.get("duration_seconds")
+        if duration_seconds not in (None, ""):
+            json_payload["duration_seconds"] = duration_seconds
+        if payload.get("ephemeral") is True:
+            json_payload["ephemeral"] = True
 
         proxy_url = os.getenv("ALPACA_PROXY_URL")
         if not proxy_url:
@@ -4256,7 +4276,12 @@ def video_generate_api():
         proxy_url = proxy_url.strip()
         if not proxy_url:
             return jsonify({"error": "ALPACA_PROXY_URL environment variable is empty"}), 500
-        resp = requests.post(f"{proxy_url}/v1/videos/generations", json=json_payload, timeout=300)
+        resp = requests.post(
+            f"{proxy_url}/v1/videos/generations",
+            json=json_payload,
+            timeout=300,
+            headers={"X-Beloved-Request": "1"},
+        )
         return jsonify(resp.json()), resp.status_code
     except Exception as e:
         return jsonify({"error": str(e)}), 500

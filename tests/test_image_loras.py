@@ -200,3 +200,8 @@ def test_unloading_lets_a_waiting_picture_go_first(monkeypatch):
 
     asyncio.run(both())
     assert done == ["picture", "unload"]
+
+
+def test_corrupt_lora_files_are_ignored(folder):
+    (folder / "broken.safetensors").write_bytes(b"<html>not a safetensors file</html>")
+    assert [entry["name"] for entry in image_loras.installed(folder)] == ["fast", "head"]

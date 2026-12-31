@@ -10442,20 +10442,38 @@ async def generate_videos(request: Request) -> JSONResponse:
 async def list_video_models() -> JSONResponse:
     """List available video generation models.
 
-    Proxies to sd-server's /v1/videos/models endpoint, or builds a local list
-    from installed picture models that support video generation.
+    Uses sd-server's model list when it provides one; otherwise builds a local
+    list from installed models that support video generation.
     """
+    def _video_entries() -> list[dict[str, Any]]:
+        names: list[str] = []
+        for name, blob, meta in iter_all_sd_models():
+            if _VIDEO_MODEL_HINT.search(name):
+                names.append(name)
+                continue
+            info = meta if isinstance(meta, dict) else {}
+            profile = get_model_profile(blob) or {}
+            family = str(profile.get("video_family") or info.get("video_family") or "").lower()
+            media_type = str(profile.get("media_type") or info.get("media_type") or "").lower()
+            if family or media_type == "video":
+                names.append(name)
+        return [{"id": name, "object": "model", "owned_by": "alpaca"} for name in names]
+
     sd_url = os.getenv("SD_SERVER_URL", "http://localhost:8081")
     if client_sd_httpx:
         try:
             resp = await client_sd_httpx.get(f"{sd_url}/sdcpp/v1/capabilities", timeout=3.0)
             if resp.status_code == 200:
-                return JSONResponse(content=resp.json())
+                body = resp.json()
+                if isinstance(body, dict) and isinstance(body.get("data"), list) and body["data"]:
+                    return JSONResponse(content=body)
+                entries = _video_entries()
+                if isinstance(body, dict):
+                    return JSONResponse(content={**body, "data": entries})
+                return JSONResponse(content={"data": entries})
         except Exception as e:
             logger.debug(f"Failed to fetch video models from sd-server: {e!r}")
-    # Fallback: return available image models that can do video
-    names = [name for name, _blob, _meta in iter_all_sd_models()]
-    return JSONResponse(content={"data": [{"id": name, "object": "model", "owned_by": "alpaca"} for name in names]})
+    return JSONResponse(content={"data": _video_entries()})
 
 
 # --------------------------------------------------------------------------- video capabilities

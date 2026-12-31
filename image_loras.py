@@ -41,6 +41,8 @@ def installed(folder: Path) -> list[dict[str, Any]]:
     """Every add-on in the folder, by name."""
     found = []
     for file in sorted(folder.glob("*.safetensors")) if folder.is_dir() else []:
+        if not is_valid_lora_file(file):
+            continue
         notes = _notes(file)
         found.append(
             {
@@ -186,3 +188,28 @@ def looks_like_a_lora(start: bytes, size: int) -> bool:
     except ValueError:
         return False
     return any(re.search(r"lora|lokr|loha", part, re.IGNORECASE) for part in parts if part != "__metadata__")
+
+def is_valid_lora_file(file: Path) -> bool:
+    """Whether *file* has a readable safetensors header describing LoRA tensors.
+
+    Failed downloads (tiny pages/JSON/HTML error bodies) are skipped rather than
+    listed or selected as add-ons. Only the header is read, never the weights.
+    """
+    try:
+        size = file.stat().st_size
+        if size < 10:
+            return False
+        with file.open("rb") as fh:
+            head = fh.read(8)
+            if len(head) != 8:
+                return False
+            length = int.from_bytes(head, "little")
+            if length < 2 or length > min(size - 8, 16 * 1024 * 1024):
+                return False
+            header = fh.read(length)
+    except OSError:
+        return False
+    if len(header) != length:
+        return False
+    return looks_like_a_lora(head + header, size)
+

@@ -21,6 +21,9 @@ import json
 import os
 import sys
 from pathlib import Path
+
+_LORA_HEADER = json.dumps({"blocks.0.lora_A.weight": {"dtype": "F16", "shape": [1], "data_offsets": [0, 2]}}).encode()
+_LORA_FILE = len(_LORA_HEADER).to_bytes(8, "little") + _LORA_HEADER + b"\0\0"
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -329,6 +332,31 @@ def test_list_video_models_returns_data(proxy_client, proxy, monkeypatch):
     data = resp.json()
     assert "data" in data
     assert data["data"][0]["id"] == "ltx-2"
+
+
+def test_list_video_models_capabilities_without_data_returns_video_list(proxy_client, proxy, monkeypatch):
+    client = _mock_sd_client(proxy, monkeypatch, post_response={"data": []})
+
+    async def _caps(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"current_mode": "video", "model": "ltx"}
+        return resp
+
+    client.get = AsyncMock(side_effect=_caps)
+    monkeypatch.setattr(
+        proxy,
+        "iter_all_sd_models",
+        lambda: [
+            ("ltx-2.5-22b-distilled--q4_k_m", "blob-ltx", {"media_type": "video", "video_family": "ltx2"}),
+            ("qwen-image-edit", "blob-image", {"media_type": "image"}),
+        ],
+    )
+    resp = proxy_client.get("/v1/videos/models")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["current_mode"] == "video"
+    assert [entry["id"] for entry in body["data"]] == ["ltx-2.5-22b-distilled--q4_k_m"]
 
 
 def test_get_video_capabilities_native(proxy_client, proxy, monkeypatch):
@@ -1058,6 +1086,52 @@ def test_video_generate_api_reports_errors(web, monkeypatch):
         resp = c.post("/api/video/generate", json={"prompt": "x"})
     assert resp.status_code == 500
     assert "error" in resp.get_json()
+
+
+def test_video_generate_api_maps_modes_and_forwards_extra_options(web, monkeypatch):
+    calls = []
+
+    class _Resp:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"data": []}
+
+    def fake_post(url, **kwargs):
+        calls.append((url, kwargs))
+        return _Resp()
+
+    monkeypatch.setattr("requests.post", fake_post)
+    with web.test_client() as c:
+        quick = c.post("/api/video/generate", json={
+            "workflow": "ltx-quick-preview",
+            "prompt": "Warm hello",
+            "ref_images": ["data:image/png;base64,AAAA"],
+        })
+        story = c.post("/api/video/generate", json={
+            "workflow": "ltx-story-keyframes",
+            "prompt": "Gentle transition",
+            "keyframes": ["data:image/png;base64,AAAA", "data:image/png;base64,BBBB"],
+            "audio_prompt": "soft ambient music",
+            "negative_prompt": "blurry",
+            "duration_seconds": 4,
+            "ephemeral": True,
+            "mode": "stitch",
+        })
+    assert quick.status_code == 200
+    assert story.status_code == 200
+    quick_kwargs = calls[0][1]
+    assert quick_kwargs["json"]["mode"] == "reference"
+    assert quick_kwargs["headers"] == {"X-Beloved-Request": "1"}
+    story_kwargs = calls[1][1]
+    body = story_kwargs["json"]
+    assert body["mode"] == "keyframes"
+    assert body["audio_prompt"] == "soft ambient music"
+    assert body["negative_prompt"] == "blurry"
+    assert body["duration_seconds"] == 4
+    assert body["ephemeral"] is True
+    assert story_kwargs["headers"] == {"X-Beloved-Request": "1"}
 
 
 def test_video_generate_api_forwards_json_not_multipart(web, monkeypatch):
@@ -1814,7 +1888,7 @@ def _make_video_lora_folder(tmp_path, monkeypatch, proxy):
 
 
 def _write_lora(place, name, notes):
-    (place / f"{name}.safetensors").write_bytes(b"\\x00\\x00")
+    (place / f"{name}.safetensors").write_bytes(_LORA_FILE)
     (place / f"{name}.json").write_text(json.dumps(notes), encoding="utf-8")
 
 
@@ -1971,11 +2045,11 @@ def test_installed_preserves_video_and_beloved_metadata(tmp_path):
     place = tmp_path / "companions" / "lora"
     place.mkdir(parents=True)
     # Video LoRA with both flags.
-    (place / "v.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "v.safetensors").write_bytes(_LORA_FILE)
     notes = {"label": "V", "models": ["ltx"], "video": True, "beloved_only": True}
     (place / "v.json").write_text(_json.dumps(notes), encoding="utf-8")
     # Image LoRA without flags.
-    (place / "p.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "p.safetensors").write_bytes(_LORA_FILE)
     (place / "p.json").write_text(_json.dumps({"label": "P", "models": ["ltx"]}), encoding="utf-8")
     got = {lora["name"]: lora for lora in image_loras.installed(place)}
     assert got["v"]["video"] is True
@@ -1990,13 +2064,13 @@ def test_video_installed_returns_only_video_allowed_loras(tmp_path):
     import json as _json
     place = tmp_path / "companions" / "lora"
     place.mkdir(parents=True)
-    (place / "v1.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "v1.safetensors").write_bytes(_LORA_FILE)
     (place / "v1.json").write_text(_json.dumps({"label": "V1", "video": True}), encoding="utf-8")
-    (place / "v2.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "v2.safetensors").write_bytes(_LORA_FILE)
     (place / "v2.json").write_text(_json.dumps({"label": "V2", "video": True}), encoding="utf-8")
-    (place / "p.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "p.safetensors").write_bytes(_LORA_FILE)
     (place / "p.json").write_text(_json.dumps({"label": "P", "video": False}), encoding="utf-8")
-    (place / "n.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "n.safetensors").write_bytes(_LORA_FILE)
     (place / "n.json").write_text(_json.dumps({"label": "N"}), encoding="utf-8")
     names = {lora["name"] for lora in image_loras.video_installed(place)}
     assert names == {"v1", "v2"}
@@ -2008,9 +2082,9 @@ def test_choose_rejects_non_video_lora_on_video_route_but_not_on_image_route(tmp
 
     place = tmp_path / "companions" / "lora"
     place.mkdir(parents=True)
-    (place / "v.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "v.safetensors").write_bytes(_LORA_FILE)
     (place / "v.json").write_text(_json.dumps({"label": "V", "models": ["ltx"], "video": True}), encoding="utf-8")
-    (place / "p.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "p.safetensors").write_bytes(_LORA_FILE)
     (place / "p.json").write_text(_json.dumps({"label": "P", "models": ["ltx"]}), encoding="utf-8")
     # Not declared video: true -> cannot be used for video.
     with pytest.raises(ValueError, match="cannot be used for video"):
@@ -2025,9 +2099,9 @@ def test_choose_rejects_beloved_lora_without_trusted_header_on_video_route(tmp_p
     import json as _json
     place = tmp_path / "companions" / "lora"
     place.mkdir(parents=True)
-    (place / "v.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "v.safetensors").write_bytes(_LORA_FILE)
     (place / "v.json").write_text(_json.dumps({"label": "V", "video": True, "beloved_only": True}), encoding="utf-8")
-    (place / "p.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "p.safetensors").write_bytes(_LORA_FILE)
     (place / "p.json").write_text(_json.dumps({"label": "P", "models": ["ltx"]}), encoding="utf-8")
     with pytest.raises(ValueError, match="restricted to beloved"):
         image_loras.choose("v", place, "ltx-2", is_video=True)
@@ -2109,11 +2183,11 @@ def test_video_lora_fits_router_style_model_names(tmp_path):
 
     place = tmp_path / "companions" / "lora"
     place.mkdir(parents=True)
-    (place / "drone.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "drone.safetensors").write_bytes(_LORA_FILE)
     (place / "drone.json").write_text(
         _json.dumps({"label": "Drone", "models": ["ltx"], "video": True}), encoding="utf-8"
     )
-    (place / "any.safetensors").write_bytes(b"\\x00\\x00")
+    (place / "any.safetensors").write_bytes(_LORA_FILE)
     (place / "any.json").write_text(_json.dumps({"label": "Any", "video": True}), encoding="utf-8")
 
     router_name = "ltx-2.5-22b-distilled--q4_k_m"
@@ -3245,6 +3319,8 @@ def test_video_lora_controls_are_present_in_markup_and_dashboard_js():
     js = (REPO_ROOT / "web/static/js/dashboard.js").read_text(encoding="utf-8")
     for needle in ("loadVideoLoras", "/api/sd/loras?model=ltx-2.5", "videoState.selectedLoras", "body.lora = chosenLoras"):
         assert needle in js
+    assert "!lora.beloved_only" not in js
+    assert "lora && lora.video && lora.fits !== false" in js
 
 def test_video_model_selector_and_model_forwarding_are_wired():
     html = (REPO_ROOT / "web/templates/index.html").read_text()
@@ -3253,4 +3329,6 @@ def test_video_model_selector_and_model_forwarding_are_wired():
     assert "fetch('/api/sd/models')" in js
     assert "function loadVideoModels" in js
     assert "id.includes('ltx-2.5')" in js
-    assert "body.model = videoState.model" in js
+    assert js.count("body.model = videoState.model") == 1
+    generate_start = js.index("async function generateVideo()")
+    assert "if (videoState.model) body.model = videoState.model;" in js[generate_start:generate_start + 5000]

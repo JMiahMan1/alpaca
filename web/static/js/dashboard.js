@@ -12439,7 +12439,6 @@ document.addEventListener('DOMContentLoaded', () => {
         codex: 'Codex',
         antigravity: 'Antigravity',
     };
-    if (videoState.model) body.model = videoState.model;
 
     async function renderHarnessBadges() {
         if (!harnessBadgesContainer) return;
@@ -15606,7 +15605,7 @@ async function loadVideoLoras() {
         if (!resp.ok) return;
         const data = await resp.json().catch(() => ({}));
         const loras = Array.isArray(data.loras) ? data.loras : [];
-        videoState.loras = loras.filter((lora) => lora && lora.video && !lora.beloved_only && lora.fits !== false);
+        videoState.loras = loras.filter((lora) => lora && lora.video && lora.fits !== false);
         videoRenderLoras();
     } catch (err) {
         // Leave the add-ons list empty when the LoRA catalog is unavailable.
@@ -15659,6 +15658,7 @@ async function generateVideo() {
         ref_images: stitchMode ? [] : videoState.refs,
         keyframes: stitchMode ? videoState.keyframes : [],
     };
+    if (videoState.model) body.model = videoState.model;
     if (videoState.workflow) body.workflow = videoState.workflow;
     const selectedLoras = videoState.selectedLoras || {};
     const chosenLoras = Object.keys(selectedLoras)
