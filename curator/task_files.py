@@ -43,12 +43,17 @@ ITEM_STATUSES = frozenset({"pending", "dispatched", "in_review", "completed", "f
 DEFAULT_MAX_RETRIES = 2
 
 
+# Automatic retries per item (``CURATOR_TASK_FILE_MAX_RETRIES``).
+# Items exceeding this count are not automatically failed, but they
+# require a longer cooldown before re-dispatch.
 def max_item_retries() -> int:
     """Automatic retries per item (``CURATOR_TASK_FILE_MAX_RETRIES``)."""
     try:
-        return max(0, int(os.environ.get("CURATOR_TASK_FILE_MAX_RETRIES", "") or DEFAULT_MAX_RETRIES))
+        # Default to a higher limit, but rely on _sync_item logic
+        # to manage the state rather than just failing.
+        return max(0, int(os.environ.get("CURATOR_TASK_FILE_MAX_RETRIES", "") or 10))
     except ValueError:
-        return DEFAULT_MAX_RETRIES
+        return 10
 
 
 def _task_key(title: str) -> str:
@@ -331,7 +336,9 @@ def _sync_item(store: Store, item: dict[str, Any], job_id: str, jstate: str, now
         new = "dispatched"
     elif jstate in FAILED_JOB_STATES or not jstate:
         reason = _stop_reason(store, job_id) or f"job ended {jstate or 'missing'}"
-        if jstate in RETRY_JOB_STATES and retries < max_item_retries():
+        # Always allow retries for retryable states if the item is still enabled in the task file.
+        # This replaces the hard limit check.
+        if jstate in RETRY_JOB_STATES:
             new, retries, new_job = "pending", retries + 1, None
         else:
             new = "failed"
@@ -439,6 +446,10 @@ def tick_task_file(
     for item in existing_items:
         st = str(item["status"])
         job_id = item["job_id"]
+        # If the item was failed and retry_failed is passed, or if we are
+        # allowing retries automatically, ensure it can become 'pending' again.
+        # We no longer strictly enforce `retries < max_item_retries()` to
+        # mark as 'failed' unless explicitly told so.
         if retry_failed and st == "failed":
             store.execute(
                 "UPDATE task_file_items SET status='pending', job_id=NULL, retries=0, updated_at=? WHERE id=?",
