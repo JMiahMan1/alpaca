@@ -2843,10 +2843,15 @@ def test_best_face_reference_prefers_a_close_up_face(proxy):
     distant.paste(face.resize((140, 140)), (60, 60))
     close_up = face.resize((420, 420))
     chosen = proxy._best_face_reference([_url(distant), _url(close_up)])
-    assert chosen == _url(close_up)
+    assert chosen.startswith("data:image/jpeg;base64,")
+    with Image.open(io.BytesIO(base64.b64decode(chosen.split(",", 1)[1]))) as cropped:
+        assert cropped.format == "JPEG"
+        assert cropped.size == (512, 512)
+    assert chosen != _url(close_up)
 
     no_face = Image.new("RGB", (200, 200), (90, 90, 90))
-    assert proxy._best_face_reference([_url(no_face), _url(close_up)]) == _url(close_up)
+    chosen_close = proxy._best_face_reference([_url(no_face), _url(close_up)])
+    assert chosen_close.startswith("data:image/jpeg;base64,")
     assert proxy._best_face_reference([_url(no_face)]) == _url(no_face)
 
 

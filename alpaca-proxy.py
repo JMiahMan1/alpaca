@@ -9829,12 +9829,18 @@ _MAX_COMPOSITE_IMAGES = 4
 
 
 def _best_face_reference(group: list[Any]) -> str | None:
-    """Pick the spouse's clearest close-up from a saved face-profile group.
+    """Pick a spouse's clearest face and return a tight face-only crop.
 
-    Face profiles can mix tight face crops with full photos. A close-up gives the
-    edit model a much stronger likeness, so prefer the photo where the detected
-    face fills the most of the frame (falling back to the first readable photo).
+    Face profiles can mix tight face crops with full portraits that include
+    clothing and backgrounds. Sending the whole portrait as a face reference
+    makes the edit model treat that person as a second scene photo (for example
+    placing the wife's portrait next to the bride), so pick the photo where the
+    detected face fills the most of the frame and crop tightly around that face.
+    Fall back to the first readable photo only when no face can be detected.
     """
+    import base64
+    from io import BytesIO
+
     candidates: list[tuple[Any, str]] = []
     for item in group:
         normalized = _normalize_media_data_url(item)
@@ -9842,15 +9848,11 @@ def _best_face_reference(group: list[Any]) -> str | None:
             candidates.append((item, normalized))
     if not candidates:
         return None
-    if len(candidates) == 1:
-        return candidates[0][1]
     try:
-        from io import BytesIO
-
         import face_swap
         from PIL import Image, ImageOps
 
-        best: str | None = None
+        best: tuple[Image.Image, Any, str] | None = None
         best_score = -1.0
         for original, normalized in candidates:
             data = _decode_image_data(original)
@@ -9868,8 +9870,29 @@ def _best_face_reference(group: list[Any]) -> str | None:
             score = crop_score + min(across, 1200.0) / 12000.0
             if score > best_score:
                 best_score = score
-                best = normalized
-        return best or candidates[0][1]
+                best = (image, marks, normalized)
+        if best is None:
+            return candidates[0][1]
+        image, marks, normalized = best
+        across = abs(marks[1] - marks[0])
+        if across < 8:
+            return normalized
+        eyes_x = (marks[0].real + marks[1].real) / 2.0
+        eyes_y = (marks[0].imag + marks[1].imag) / 2.0
+        side = across * 2.3
+        left = eyes_x - side / 2.0
+        top = eyes_y - across * 0.75
+        # Keep a square crop inside the image, shrinking it when the face is near an edge.
+        left = max(0.0, min(left, image.width - side))
+        top = max(0.0, min(top, image.height - side))
+        side = min(side, image.width, image.height)
+        if side < 8:
+            return normalized
+        box = (int(round(left)), int(round(top)), int(round(left + side)), int(round(top + side)))
+        face_crop = image.crop(box).resize((512, 512), Image.Resampling.LANCZOS)
+        buf = BytesIO()
+        face_crop.save(buf, format="JPEG", quality=92, optimize=True)
+        return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
     except Exception:
         return candidates[0][1]
 
