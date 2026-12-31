@@ -8323,8 +8323,9 @@ async def edit_images(request: Request) -> Response:
     if str(data.get("size") or "auto").strip().lower() == "auto":
         photo = next((part[1] for key, part in files if key in ("image", "image[]")), b"")
         data["size"] = size_like_the_photo(photo)
+    is_beloved = str(request.headers.get("X-Beloved-Request", "") or "").strip().lower() in ("1", "true")
     try:
-        loras = settle_loras(data, requested_model, as_text=True)
+        loras = settle_loras(data, requested_model, as_text=True, is_beloved=is_beloved)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     fill_image_defaults(data, requested_model, as_text=True)
@@ -8380,7 +8381,7 @@ async def edit_images(request: Request) -> Response:
 
         native_params = extract_sd_native_params(data)
         if loras:
-            native_params["lora"] = image_loras.for_the_native_engine(loras)
+            native_params["lora"] = loras
         if await get_sd_capabilities() is not None:
             data["prompt"] = apply_sd_native_params(str(data.get("prompt", "")), native_params)
         else:
@@ -8563,8 +8564,9 @@ async def generate_images(request: Request) -> JSONResponse:
 
     # Left out or null, as every tool of a workspace sends it: the household's own.
     requested_model = payload["model"] = payload.get("model") or default_image_model()
+    is_beloved = str(request.headers.get("X-Beloved-Request", "") or "").strip().lower() in ("1", "true")
     try:
-        loras = settle_loras(payload, requested_model)
+        loras = settle_loras(payload, requested_model, is_beloved=is_beloved)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     fill_image_defaults(payload, requested_model)
@@ -8589,7 +8591,7 @@ async def generate_images(request: Request) -> JSONResponse:
         # seed, sampler and the negative prompt are accepted and then ignored.
         native_params = extract_sd_native_params(payload)
         if loras:
-            native_params["lora"] = image_loras.for_the_native_engine(loras)
+            native_params["lora"] = loras
         if native_params and await get_sd_capabilities() is not None:
             payload = {k: v for k, v in payload.items() if k not in _SD_NATIVE_PARAM_PATHS}
             payload["prompt"] = apply_sd_native_params(str(payload.get("prompt", "")), native_params)

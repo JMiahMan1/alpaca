@@ -111,7 +111,7 @@ def test_the_engine_gets_them(folder, monkeypatch):
     body = {"model": EDITOR, "prompt": "a cat", "size": "512x512", "n": 1, "lora": ["fast"]}
     assert client.post("/v1/images/generations", json=body).status_code == 200
     assert (
-        '"lora":[{"path":"fast.safetensors","multiplier":1.0}]' in sent["json"]["prompt"]
+        '"lora":[{"path":"/router-models/companions/lora/fast.safetensors","multiplier":1.0}]' in sent["json"]["prompt"]
     )
     assert "lora" not in sent["json"]
     answer = client.post(
@@ -121,7 +121,7 @@ def test_the_engine_gets_them(folder, monkeypatch):
     )
     assert answer.status_code == 200
     assert (
-        '"lora":[{"path":"fast.safetensors","multiplier":0.7}]' in sent["data"]["prompt"]
+        '"lora":[{"path":"/router-models/companions/lora/fast.safetensors","multiplier":0.7}]' in sent["data"]["prompt"]
     )
     assert "lora" not in sent["data"]
     refused = client.post("/v1/images/generations", json={**body, "lora": "nothere"})
