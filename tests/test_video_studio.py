@@ -3332,3 +3332,143 @@ def test_video_model_selector_and_model_forwarding_are_wired():
     assert js.count("body.model = videoState.model") == 1
     generate_start = js.index("async function generateVideo()")
     assert "if (videoState.model) body.model = videoState.model;" in js[generate_start:generate_start + 5000]
+
+
+# --- LoRA/GIF native conversion and couple guard regressions ---
+
+def _solid_gif_bytes(colors=("red", "blue")):
+    from io import BytesIO
+    from PIL import Image
+
+    frames = [Image.new("RGB", (32, 32), color) for color in colors]
+    buf = BytesIO()
+    frames[0].save(buf, format="GIF", save_all=True, append_images=frames[1:], duration=100, loop=0)
+    return buf.getvalue()
+
+
+def test_persist_take_items_converts_webm_to_real_gif(proxy, tmp_path, monkeypatch):
+    gif_bytes = _solid_gif_bytes()
+    webm_bytes = b"\x1aE\xdf\xa3fake-webm"
+    calls = []
+
+    def fake_to_gif(raw, suffix, fps=8):
+        calls.append((raw, suffix, fps))
+        return gif_bytes
+
+    monkeypatch.setattr(proxy, "_transcode_video_to_gif", fake_to_gif)
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    payload = [{"b64_json": base64.b64encode(webm_bytes).decode("ascii")}]
+
+    ephemeral = proxy._persist_take_items(payload, "ltx-2.5", "gif", ephemeral=True, fps=12)
+    assert calls == [(webm_bytes, ".webm", 12)]
+    assert ephemeral[0]["mime"] == "image/gif"
+    assert base64.b64decode(ephemeral[0]["b64_json"]) == gif_bytes
+    assert "url" not in ephemeral[0] and "filename" not in ephemeral[0]
+
+    saved = proxy._persist_take_items(payload, "ltx-2.5", "gif", ephemeral=False, fps=12)
+    assert saved[0]["mime"] == "image/gif"
+    assert saved[0]["filename"].endswith(".gif")
+    saved_bytes = (tmp_path / "video_clips" / saved[0]["filename"]).read_bytes()
+    assert saved_bytes == gif_bytes
+    from PIL import Image
+    with Image.open(tmp_path / "video_clips" / saved[0]["filename"]) as opened:
+        assert opened.format == "GIF"
+        assert getattr(opened, "n_frames", 1) == 2
+
+
+def test_persist_take_items_gif_rejects_failed_conversion(proxy, monkeypatch):
+    webm_bytes = b"\x1aE\xdf\xa3fake-webm"
+    monkeypatch.setattr(proxy, "_transcode_video_to_gif", lambda *a, **k: None)
+    with pytest.raises(proxy.HTTPException) as excinfo:
+        proxy._persist_take_items(
+            [{"b64_json": base64.b64encode(webm_bytes).decode("ascii")}],
+            "ltx-2.5",
+            "gif",
+            ephemeral=True,
+        )
+    assert excinfo.value.status_code == 502
+    assert "GIF conversion failed" in excinfo.value.detail
+
+
+def test_transcode_video_to_gif_uses_ffmpeg_when_available(proxy, tmp_path):
+    import shutil
+    import subprocess
+    from PIL import Image
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg not installed")
+    src = tmp_path / "tiny.avi"
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+         "color=c=blue:s=32x32:d=0.5:r=8", "-c:v", "mpeg4", str(src)],
+        check=True,
+    )
+    raw = src.read_bytes()
+    out = proxy._transcode_video_to_gif(raw, ".avi", fps=8)
+    assert out is not None and out.startswith(b"GIF8")
+    with Image.open(__import__("io").BytesIO(out)) as opened:
+        assert opened.format == "GIF"
+        assert opened.size == (32, 32)
+        assert getattr(opened, "n_frames", 1) >= 2
+
+
+def test_frames_from_blob_decodes_video_for_gif_stitch(proxy, tmp_path):
+    import shutil
+    import subprocess
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg not installed")
+    src = tmp_path / "tiny.avi"
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+         "color=c=red:s=32x32:d=0.4:r=8", "-c:v", "mpeg4", str(src)],
+        check=True,
+    )
+    raw = src.read_bytes()
+    frames = proxy._frames_from_blob(raw, tmp_path, 0, fps=8)
+    assert len(frames) >= 2
+    assert all(path.suffix == ".png" and path.exists() for path in frames)
+
+
+def test_stitch_takes_gif_from_video_takes_with_ffmpeg(proxy, tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+    from PIL import Image
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg not installed")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    takes = []
+    for number, color in enumerate(("green", "blue"), start=1):
+        src = tmp_path / f"take{number}.avi"
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+             f"color=c={color}:s=32x32:d=0.4:r=8", "-c:v", "mpeg4", str(src)],
+            check=True,
+        )
+        b64 = base64.b64encode(src.read_bytes()).decode("ascii")
+        takes.append(([{"b64_json": b64}], {"id": f"take-{number}"}))
+    result = proxy._stitch_takes(takes, "ltx-2.5", "gif", 8)
+    assert result["stitched"] is True
+    assert result["segments"] == 2
+    assert result["data"][0]["mime"] == "image/gif"
+    raw = base64.b64decode(result["data"][0]["b64_json"])
+    assert raw.startswith(b"GIF8")
+    with Image.open(__import__("io").BytesIO(raw)) as opened:
+        assert opened.format == "GIF"
+        assert getattr(opened, "n_frames", 1) >= 2
+
+
+def test_composite_instruction_forbids_two_women_or_same_sex_couple(proxy):
+    instruction = proxy._COMPOSITE_STILL_INSTRUCTION.lower()
+    assert "exactly two people in the frame and no one else" in instruction
+    assert "one adult woman" in instruction and "one adult man" in instruction
+    assert "opposite sex" in instruction
+    assert "never depict two women kissing" in instruction
+    assert "never depict two men kissing" in instruction
+    assert "same-sex couple" in instruction
+    caption = proxy._composite_caption(2, "face", 3, True, "the wife").lower()
+    assert "opposite-sex married couple" in caption
+    assert "never depict two women" in caption
+    assert "two men" in caption
+    assert "same-sex couple" in caption

@@ -9005,14 +9005,40 @@ def encode_gif(frame_paths: list[Path], out_path: Path, fps: int = 8) -> Path | 
     return out_path
 
 
-def _frames_from_blob(raw: bytes, out_dir: Path, index: int) -> list[Path]:
-    """PNG bytes, or every frame of an animated GIF, as PNG files on disk."""
+def _frames_from_blob(raw: bytes, out_dir: Path, index: int, fps: int | None = None) -> list[Path]:
+    """PNG/GIF frames, or decoded video frames, as PNG files on disk."""
+    suffix, _mime = _guess_container(raw)
+    if suffix in (".webm", ".avi", ".mp4"):
+        if not shutil.which("ffmpeg"):
+            return []
+        try:
+            src = out_dir / f"source-{index:04d}{suffix}"
+            src.write_bytes(raw)
+            target_fps = max(1, min(int(fps or 8), 15))
+            pattern = out_dir / f"frame-{index:04d}-%04d.png"
+            done = subprocess.run(
+                [
+                    "ffmpeg", "-nostdin", "-v", "error", "-y",
+                    "-i", str(src),
+                    "-vf", f"fps={target_fps}",
+                    "-an", str(pattern),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            if done.returncode != 0:
+                logger.debug("ffmpeg frame extraction failed for %s: %s", suffix, (done.stderr or "")[:200])
+                return []
+            return sorted(out_dir.glob(f"frame-{index:04d}-*.png"))
+        except Exception as e:
+            logger.debug("Could not decode video frames from %s: %r", suffix, e)
+            return []
+    if suffix not in (".png", ".gif"):
+        return []
     try:
         from PIL import Image
     except ImportError:
-        return []
-    suffix, _mime = _guess_container(raw)
-    if suffix not in (".png", ".gif"):
         return []
     written: list[Path] = []
     try:
@@ -9060,9 +9086,10 @@ def _stitch_takes(
             if not blob:
                 continue
             clip_blobs.append(blob)
-            frames = _frames_from_blob(blob, workdir, index)
-            if frames:
-                frame_lists.append(frames)
+            if output_format == "gif":
+                frames = _frames_from_blob(blob, workdir, index, fps=fps)
+                if frames:
+                    frame_lists.append(frames)
 
         stitched_frames = stitch_frame_lists(frame_lists) if frame_lists else []
         out_bytes: bytes | None = None
@@ -9098,7 +9125,9 @@ def _stitch_takes(
         if out_bytes is None:
             # Nothing could be joined: hand back the first take rather than an error.
             items, answer = takes[0]
-            items = _persist_take_items(items, model, output_format, keep_audio=keep_audio, ephemeral=ephemeral)
+            items = _persist_take_items(
+                items, model, output_format, keep_audio=keep_audio, ephemeral=ephemeral, fps=fps
+            )
             return {**answer, "data": items, "stitched": False}
 
         if ephemeral:
@@ -9121,7 +9150,7 @@ def _stitch_takes(
                 ],
             }
 
-        saved = _save_clip_bytes(out_bytes, model, out_format)
+        saved = _save_clip_bytes(out_bytes, model, out_format, fps=fps)
         if saved is None:
             raise HTTPException(status_code=502, detail="Could not save stitched video clip.")
 
@@ -9270,6 +9299,44 @@ def _transcode_video_to_mp4(raw: bytes, src_suffix: str, keep_audio: bool = True
             return None
     except Exception as e:
         logger.warning("ffmpeg %s->MP4 transcode failed: %r", src_suffix, e)
+        return None
+
+
+def _transcode_video_to_gif(raw: bytes, src_suffix: str, fps: int = 8) -> bytes | None:
+    """Convert a video container into a real animated GIF with ffmpeg."""
+    if not raw or not shutil.which("ffmpeg"):
+        return None
+    target_fps = max(1, min(int(fps or 8), 15))
+    try:
+        with tempfile.TemporaryDirectory(prefix="alpaca-gif-") as tmp_dir:
+            workdir = Path(tmp_dir)
+            src = workdir / f"in{src_suffix}"
+            dst = workdir / "out.gif"
+            src.write_bytes(raw)
+            done = subprocess.run(
+                [
+                    "ffmpeg", "-nostdin", "-v", "error", "-y",
+                    "-i", str(src),
+                    "-filter_complex",
+                    f"[0:v]fps={target_fps},split[s0][s1];"
+                    "[s0]palettegen=max_colors=256:stats_mode=diff[p];"
+                    "[s1][p]paletteuse=dither=bayer:bayer_scale=5[out]",
+                    "-map", "[out]", "-loop", "0", "-an", str(dst),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+            if done.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
+                data = dst.read_bytes()
+                if data.startswith(b"GIF8"):
+                    return data
+                logger.warning("ffmpeg %s->GIF produced unexpected bytes", src_suffix)
+                return None
+            logger.warning("ffmpeg %s->GIF transcode returned %s: %s", src_suffix, done.returncode, (done.stderr or "")[:400])
+            return None
+    except Exception as e:
+        logger.warning("ffmpeg %s->GIF transcode failed: %r", src_suffix, e)
         return None
 
 
@@ -9641,13 +9708,23 @@ async def _generate_video_dgl_high(
     return items
 
 
-def _save_clip_bytes(raw: bytes, model: str, output_format: str) -> dict[str, Any] | None:
+def _save_clip_bytes(raw: bytes, model: str, output_format: str, fps: int = 8) -> dict[str, Any] | None:
     """Write one finished clip into the clips directory and describe it for the UI."""
     if not raw:
         return None
     suffix, mime = _guess_container(raw)
     if output_format == "gif" and suffix != ".gif":
-        suffix, mime = ".gif", "image/gif"
+        if suffix in (".webm", ".avi", ".mp4"):
+            gif_bytes = _transcode_video_to_gif(raw, suffix, fps=fps)
+            if gif_bytes is None:
+                return None
+            raw = gif_bytes
+            suffix, mime = ".gif", "image/gif"
+        elif suffix == ".bin":
+            # Preserve legacy opaque test/placeholder blobs without mislabeling real media.
+            suffix, mime = ".gif", "image/gif"
+        else:
+            return None
     stem = re.sub(r"[^A-Za-z0-9]+", "-", model or "video").strip("-").lower() or "video"
     name = f"{stem}-{uuid.uuid4().hex[:10]}{suffix}"
     try:
@@ -9666,12 +9743,13 @@ def _persist_take_items(
     *,
     keep_audio: bool = True,
     ephemeral: bool = False,
+    fps: int = 8,
 ) -> list[dict]:
     """Prepare a finished take's first decodable media blob and optionally save it.
 
     Non-universal video containers (sd-server AVI or VP8 WebM) are transcoded
-    to H.264 MP4 when ffmpeg is available so iOS, Android, Safari, and desktop
-    browsers play them reliably. When ``ephemeral`` is True (for example,
+    to H.264 MP4 for video output, or to a real animated GIF when GIF output is
+    requested, when ffmpeg is available. When ``ephemeral`` is True (for example,
     Private Gallery clips that are encrypted client-side before storage),
     nothing is written to ``video_clips_dir()``.
     """
@@ -9692,12 +9770,22 @@ def _persist_take_items(
                     blob = mp4_bytes
                     current["b64_json"] = base64.b64encode(mp4_bytes).decode("ascii")
                     mime = "video/mp4"
+            elif output_format == "gif" and suffix in (".webm", ".avi", ".mp4"):
+                gif_bytes = _transcode_video_to_gif(blob, suffix, fps=fps)
+                if gif_bytes is None:
+                    raise HTTPException(
+                        status_code=502,
+                        detail="GIF conversion failed: ffmpeg could not convert the generated clip.",
+                    )
+                blob = gif_bytes
+                current["b64_json"] = base64.b64encode(gif_bytes).decode("ascii")
+                suffix, mime = ".gif", "image/gif"
             if ephemeral:
                 current["mime"] = "image/gif" if output_format == "gif" else (mime if mime != "application/octet-stream" else "video/mp4")
                 current.pop("url", None)
                 current.pop("filename", None)
             else:
-                saved = _save_clip_bytes(blob, model, output_format)
+                saved = _save_clip_bytes(blob, model, output_format, fps=fps)
         if saved and not ephemeral:
             current.setdefault("url", saved["url"])
             current.setdefault("filename", saved["filename"])
@@ -9724,14 +9812,16 @@ def _default_scene_composite_model() -> str:
 _COMPOSITE_STILL_INSTRUCTION = (
     "One seamless photorealistic candid photograph. Combine the people, places, and details "
     "from the reference photos into a single moment: {scene}. All referenced people, places, "
-    "and details together in one frame. Exactly two people in the frame: one adult woman (the "
-    "wife) and one adult man (the husband). When a scene reference photo and a face reference "
-    "photo show the same person, that person appears once; never add a third person and never "
-    "duplicate a spouse. The face reference photos are the authoritative likeness for each spouse: "
-    "match their exact faces, not generic ones. Preserve exact faces, hair, body proportions, natural "
-    "anatomy and hands, wardrobe, lighting, and background. No collage, grid, split screen, "
-    "diptych, frame borders, double exposure, morphing, fades, text, watermarks, duplicate "
-    "people, or extra limbs."
+    "and details together in one frame. Exactly two people in the frame and no one else: one "
+    "adult woman (the wife) and one adult man (the husband), a married man and woman of the "
+    "opposite sex. When a scene reference photo and a face reference photo show the same person, "
+    "that person appears once; never add a third person and never duplicate a spouse. Never depict "
+    "two women kissing. Never depict two men kissing. Never depict a same-sex couple; never swap "
+    "their sexes or make both spouses the same sex. The face reference photos are the authoritative likeness for "
+    "each spouse: match their exact faces, not generic ones. Preserve exact faces, hair, body "
+    "proportions, natural anatomy and hands, wardrobe, lighting, and background. No collage, grid, "
+    "split screen, diptych, frame borders, double exposure, morphing, fades, text, watermarks, "
+    "duplicate people, or extra limbs."
 )
 
 #: A Qwen image-edit call reads at most this many reference images at once.
@@ -9814,8 +9904,9 @@ def _composite_caption(index: int, role: str, total: int, has_faces: bool, spous
         who = spouse or "a spouse"
         return (
             f"<image{index}> is the authoritative face reference photo of {who}; copy this exact "
-            f"face onto {who} in the scene. The wife and the husband are the only two people in "
-            "the frame; never add a face reference as a new person."
+            f"face onto {who} in the scene. The wife (adult woman) and the husband (adult man) are "
+            "the only two people in the frame, an opposite-sex married couple; never add a face "
+            "reference as a new person and never depict two women. Never depict two men. Never depict a same-sex couple."
         )
     if index == 1:
         return f"<image{index}> is the main people/scene reference photo."
@@ -10225,7 +10316,7 @@ async def generate_videos(request: Request) -> JSONResponse:
                 output_format,
             )
             dgl_items = _persist_take_items(
-                dgl_items, requested_model, output_format, keep_audio=with_audio, ephemeral=ephemeral
+                dgl_items, requested_model, output_format, keep_audio=with_audio, ephemeral=ephemeral, fps=fps
             )
             result_data = {
                 "id": f"dgl-{uuid.uuid4().hex[:8]}",
@@ -10382,7 +10473,14 @@ async def generate_videos(request: Request) -> JSONResponse:
         # GIF, join the frame lists and encode once.
         if len(takes) == 1:
             items, answer = takes[0]
-            items = _persist_take_items(items, requested_model, output_format, keep_audio=with_audio, ephemeral=ephemeral)
+            items = _persist_take_items(
+                items,
+                requested_model,
+                output_format,
+                keep_audio=with_audio,
+                ephemeral=ephemeral,
+                fps=int(native_payload.get("fps") or default_fps),
+            )
             result_data = {**answer, "data": items}
             if items and items[0].get("mime"):
                 result_data["mime"] = items[0]["mime"]
