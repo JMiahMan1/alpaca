@@ -12439,6 +12439,7 @@ document.addEventListener('DOMContentLoaded', () => {
         codex: 'Codex',
         antigravity: 'Antigravity',
     };
+    if (videoState.model) body.model = videoState.model;
 
     async function renderHarnessBadges() {
         if (!harnessBadgesContainer) return;
@@ -15106,6 +15107,7 @@ function initVideoStudio() {
         refreshVideoStatus();
         void loadVideoWorkflows();
         void loadVideoLoras();
+        void loadVideoModels();
         return;
     }
     btn.dataset.wired = '1';
@@ -15113,6 +15115,7 @@ function initVideoStudio() {
     refreshVideoStatus();
     void loadVideoWorkflows();
     void loadVideoLoras();
+    void loadVideoModels();
 }
 
 function videoEl(id) { return document.getElementById(id); }
@@ -15142,7 +15145,7 @@ async function refreshVideoStatus() {
 }
 
 // One ordered list per pane; entries are data URLs so reordering is a splice.
-const videoState = { refs: [], keyframes: [], audio: null, busy: false, selectedRef: -1, selectedKeyframe: -1, workflows: [], workflow: '', loras: [], selectedLoras: {} };
+const videoState = { refs: [], keyframes: [], audio: null, busy: false, selectedRef: -1, selectedKeyframe: -1, workflows: [], workflow: '', loras: [], selectedLoras: {}, models: [], model: '' };
 
 function videoFileToDataURL(file) {
     return new Promise((resolve, reject) => {
@@ -15443,6 +15446,7 @@ function wireVideoStudio() {
     videoEl('video-workflow')?.addEventListener('change', (event) => {
         videoApplyWorkflow(event.target?.value || '');
     });
+    videoEl('video-model')?.addEventListener('change', (event) => { videoState.model = event.target?.value || ''; });
     videoEl('video-generate-btn')?.addEventListener('click', generateVideo);
     videoEl('video-download-btn')?.addEventListener('click', downloadVideoResult);
     void videoLoadClips();
@@ -15557,6 +15561,39 @@ function videoRenderLoras() {
         range.addEventListener('input', store);
         row.append(checkbox, label, range);
         list.appendChild(row);
+    }
+}
+
+async function loadVideoModels() {
+    const select = videoEl('video-model');
+    if (!select) return;
+    try {
+        const resp = await fetch('/api/sd/models');
+        const data = await resp.json();
+        const entries = Array.isArray(data?.data) ? data.data : [];
+        const models = entries
+            .map((entry) => (entry && typeof entry.id === 'string' ? entry.id : ''))
+            .filter((id) => id.includes('ltx-2.5'));
+        videoState.models = models;
+        select.innerHTML = '';
+        const fallback = document.createElement('option');
+        fallback.value = '';
+        fallback.textContent = 'Default LTX-2.5';
+        select.appendChild(fallback);
+        for (const id of models) {
+            const option = document.createElement('option');
+            option.value = id;
+            option.textContent = id;
+            select.appendChild(option);
+        }
+        if (videoState.model && models.includes(videoState.model)) {
+            select.value = videoState.model;
+        } else {
+            select.value = '';
+            videoState.model = '';
+        }
+    } catch (err) {
+        // keep the default model option when the list is unavailable
     }
 }
 

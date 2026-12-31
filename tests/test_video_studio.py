@@ -1218,7 +1218,8 @@ def test_video_studio_tab_and_controls_in_markup():
                 "video-generate-btn",
                 "video-preview",
                 "video-progress",
-                "video-workflow",
+                "video-workflow",                "video-model",
+
             }
 
         def handle_starttag(self, tag, attrs):
@@ -3188,3 +3189,12 @@ def test_video_lora_controls_are_present_in_markup_and_dashboard_js():
     js = (REPO_ROOT / "web/static/js/dashboard.js").read_text(encoding="utf-8")
     for needle in ("loadVideoLoras", "/api/sd/loras?model=ltx-2.5", "videoState.selectedLoras", "body.lora = chosenLoras"):
         assert needle in js
+
+def test_video_model_selector_and_model_forwarding_are_wired():
+    html = (REPO_ROOT / "web/templates/index.html").read_text()
+    js = (REPO_ROOT / "web/static/js/dashboard.js").read_text()
+    assert 'id="video-model"' in html
+    assert "fetch('/api/sd/models')" in js
+    assert "function loadVideoModels" in js
+    assert "id.includes('ltx-2.5')" in js
+    assert "body.model = videoState.model" in js
