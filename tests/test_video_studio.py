@@ -1923,7 +1923,7 @@ def test_video_lora_is_sent_to_every_segment_take(proxy_client, proxy, monkeypat
         forwarded = call.kwargs["json"]
         assert call.args[0].endswith("/sdcpp/v1/vid_gen")
         assert forwarded["lora"] == [
-            {"path": "/router-models/companions/lora/motion.safetensors", "multiplier": 0.7}
+            {"path": "motion.safetensors", "multiplier": 0.7}
         ]
 
 
@@ -1989,7 +1989,7 @@ def test_video_beloved_lora_requires_trusted_header(proxy_client, proxy, monkeyp
     assert resp.status_code == 200, resp.text
     forwarded = client.post.call_args.kwargs["json"]
     assert forwarded["lora"] == [
-        {"path": "/router-models/companions/lora/sweet.safetensors", "multiplier": 0.6}
+        {"path": "sweet.safetensors", "multiplier": 0.6}
     ]
     # The sanctioned values are matched case-insensitively.
     resp = proxy_client.post(
@@ -2235,7 +2235,7 @@ def test_video_lora_image_defaults_never_reach_the_video_payload(
     sent_with = client.post.call_args_list[0].kwargs["json"]
     sent_without = client.post.call_args_list[1].kwargs["json"]
     assert sent_with["lora"] == [
-        {"path": "/router-models/companions/lora/drone.safetensors", "multiplier": 0.6}
+        {"path": "drone.safetensors", "multiplier": 0.6}
     ]
     # Every other field is identical to the ordinary no-LoRA video request.
     assert {k: v for k, v in sent_with.items() if k != "lora"} == sent_without
@@ -2299,7 +2299,7 @@ def test_video_lora_reaches_the_retried_take(proxy_client, proxy, monkeypatch, t
     assert len(posts) == 3
     for forwarded in posts:
         assert forwarded["lora"] == [
-            {"path": "/router-models/companions/lora/motion.safetensors", "multiplier": 0.7}
+            {"path": "motion.safetensors", "multiplier": 0.7}
         ]
 
 
@@ -2630,8 +2630,8 @@ def test_generate_video_beloved_lora_requires_header_and_forwards_to_vid_gen(
     assert resp.status_code == 200, resp.text
     forwarded = client.post.call_args.kwargs["json"]
     assert forwarded["lora"] == [
-        {"path": "/router-models/companions/lora/sulphur_kissing.safetensors", "multiplier": 0.7},
-        {"path": "/router-models/companions/lora/better_human_motion_ltx.safetensors", "multiplier": 0.6},
+        {"path": "sulphur_kissing.safetensors", "multiplier": 0.7},
+        {"path": "better_human_motion_ltx.safetensors", "multiplier": 0.6},
     ]
 
 

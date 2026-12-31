@@ -8380,7 +8380,7 @@ async def edit_images(request: Request) -> Response:
 
         native_params = extract_sd_native_params(data)
         if loras:
-            native_params["lora"] = loras
+            native_params["lora"] = image_loras.for_the_native_engine(loras)
         if await get_sd_capabilities() is not None:
             data["prompt"] = apply_sd_native_params(str(data.get("prompt", "")), native_params)
         else:
@@ -8589,7 +8589,7 @@ async def generate_images(request: Request) -> JSONResponse:
         # seed, sampler and the negative prompt are accepted and then ignored.
         native_params = extract_sd_native_params(payload)
         if loras:
-            native_params["lora"] = loras
+            native_params["lora"] = image_loras.for_the_native_engine(loras)
         if native_params and await get_sd_capabilities() is not None:
             payload = {k: v for k, v in payload.items() if k not in _SD_NATIVE_PARAM_PATHS}
             payload["prompt"] = apply_sd_native_params(str(payload.get("prompt", "")), native_params)
@@ -10289,7 +10289,7 @@ async def generate_videos(request: Request) -> JSONResponse:
         # Attach LoRAs (engine path/multiplier form) so every per-segment take,
         # including multi-keyframe stitch segments and take retries, receives them.
         if loras:
-            native_payload["lora"] = loras
+            native_payload["lora"] = image_loras.for_the_native_engine(loras)
 
         if not client_sd_httpx:
             raise HTTPException(status_code=503, detail="SD HTTP client is not initialized.")

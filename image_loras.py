@@ -139,6 +139,22 @@ def for_the_engine(chosen: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The same in the words of stable-diffusion.cpp, which wants the full path as its container sees it."""
     return [{"path": f"{ENGINE_FOLDER}/{lora['name']}.safetensors", "multiplier": lora["strength"]} for lora in chosen]
 
+def for_the_native_engine(loras: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Engine LoRAs re-keyed as names relative to the LoRA model directory.
+
+    sd-server's native JSON lora field resolves paths against its cached entries
+    (names relative to --lora-model-dir), not arbitrary absolute paths. The DGL
+    script path still uses for_the_engine's absolute paths.
+    """
+    prefix = ENGINE_FOLDER.rstrip("/") + "/"
+    out: list[dict[str, Any]] = []
+    for lora in loras or []:
+        path = str(lora.get("path") or "")
+        if path.startswith(prefix):
+            path = path[len(prefix):]
+        out.append({**lora, "path": path})
+    return out
+
 
 def from_link(link: str, name: str = "") -> tuple[str, str]:
     """The address to download and the name to keep it under, from a link to a file on Hugging Face."""
