@@ -9808,22 +9808,6 @@ def _default_scene_composite_model() -> str:
     return rapid or fallback
 
 
-#: Strong still-photo instructions for every reference-mode composition.
-_COMPOSITE_STILL_INSTRUCTION = (
-    "One seamless photorealistic candid photograph. Combine the people, places, and details "
-    "from the reference photos into a single moment: {scene}. All referenced people, places, "
-    "and details together in one frame. Exactly two people in the frame and no one else: one "
-    "adult woman (the wife) and one adult man (the husband), a married man and woman of the "
-    "opposite sex. When a scene reference photo and a face reference photo show the same person, "
-    "that person appears once; never add a third person and never duplicate a spouse. Never depict "
-    "two women kissing. Never depict two men kissing. Never depict a same-sex couple; never swap "
-    "their sexes or make both spouses the same sex. The face reference photos are the authoritative likeness for "
-    "each spouse: match their exact faces, not generic ones. Preserve exact faces, hair, body "
-    "proportions, natural anatomy and hands, wardrobe, lighting, and background. No collage, grid, "
-    "split screen, diptych, frame borders, double exposure, morphing, fades, text, watermarks, "
-    "duplicate people, or extra limbs."
-)
-
 #: A Qwen image-edit call reads at most this many reference images at once.
 _MAX_COMPOSITE_IMAGES = 4
 
@@ -9921,21 +9905,6 @@ def _composite_image_entries(
     return entries
 
 
-def _composite_caption(index: int, role: str, total: int, has_faces: bool, spouse: str | None = None) -> str:
-    """Explicit numbered image-role caption for the edit prompt."""
-    if role == "face":
-        who = spouse or "a spouse"
-        return (
-            f"<image{index}> is the authoritative face reference photo of {who}; copy this exact "
-            f"face onto {who} in the scene. The wife (adult woman) and the husband (adult man) are "
-            "the only two people in the frame, an opposite-sex married couple; never add a face "
-            "reference as a new person and never depict two women. Never depict two men. Never depict a same-sex couple."
-        )
-    if index == 1:
-        return f"<image{index}> is the main people/scene reference photo."
-    return f"<image{index}> is a place/setting/detail reference photo; use it for setting, wardrobe and lighting only."
-
-
 async def _composite_edit_call(
     sd_url: str,
     edit_model: str,
@@ -9943,6 +9912,7 @@ async def _composite_edit_call(
     prompt_text: str,
     width: int,
     height: int,
+    composition_prompt: str | None = None,
 ) -> str:
     """One Qwen image-edit call composing ``entries`` (max 4 images) into a still frame.
 
@@ -9975,22 +9945,7 @@ async def _composite_edit_call(
         )
 
     files = normalize_edit_image_parts(files, roles)
-    face_ordinal = 0
-    caption_parts: list[str] = []
-    for index, (role, _item) in enumerate(entries, start=1):
-        spouse = None
-        if role == "face":
-            spouse = "the wife" if face_ordinal == 0 else "the husband"
-            face_ordinal += 1
-        caption_parts.append(
-            _composite_caption(index, role, len(entries), any(r == "face" for r, _ in entries), spouse)
-        )
-    captions = " ".join(caption_parts)
-    scene_desc = prompt_text.strip() or "all subjects together naturally in the scene"
-    comp_prompt = (
-        f"{_COMPOSITE_STILL_INSTRUCTION.format(scene=scene_desc)} "
-        f"Image roles: {captions}."
-    )
+    comp_prompt = (composition_prompt or "").strip() or prompt_text
     data: dict[str, Any] = {
         "model": edit_model,
         "prompt": comp_prompt,
@@ -10055,6 +10010,7 @@ async def _compose_reference_start_frame(
     width: int,
     height: int,
     face_profiles: list[list[str]] | None = None,
+    composition_prompt: str | None = None,
 ) -> str:
     """Combine reference photos (and spouse face profiles) into one coherent starting still.
 
@@ -10093,7 +10049,10 @@ async def _compose_reference_start_frame(
     # Total fits in a single Qwen edit call: compose everything together with
     # explicit numbered image roles, both spouse faces included.
     if total <= _MAX_COMPOSITE_IMAGES:
-        return await _composite_edit_call(sd_url, edit_model, entries, prompt_text, width, height)
+        return await _composite_edit_call(
+            sd_url, edit_model, entries, prompt_text, width, height,
+            composition_prompt=composition_prompt,
+        )
 
     # Too many for one call: pass 1 combines the reference photos into a base
     # scene (chained in 4-image chunks), pass 2 locks both spouse faces onto it.
@@ -10104,14 +10063,18 @@ async def _compose_reference_start_frame(
     if ref_entries:
         # First call reads up to four reference photos directly.
         base = await _composite_edit_call(
-            sd_url, edit_model, ref_entries[:_MAX_COMPOSITE_IMAGES], prompt_text, width, height
+            sd_url, edit_model, ref_entries[:_MAX_COMPOSITE_IMAGES], prompt_text, width, height,
+            composition_prompt=composition_prompt,
         )
         remaining = ref_entries[_MAX_COMPOSITE_IMAGES:]
         while remaining:
             # Each later call gets the composed base plus up to three more
             # reference photos, with no duplicate base input.
             next_entries = [("scene", base), *remaining[: _MAX_COMPOSITE_IMAGES - 1]]
-            base = await _composite_edit_call(sd_url, edit_model, next_entries, prompt_text, width, height)
+            base = await _composite_edit_call(
+                sd_url, edit_model, next_entries, prompt_text, width, height,
+                composition_prompt=composition_prompt,
+            )
             remaining = remaining[_MAX_COMPOSITE_IMAGES - 1 :]
     if not base:
         raise HTTPException(
@@ -10127,9 +10090,15 @@ async def _compose_reference_start_frame(
         # one at a time onto the base, wife first then husband.
         current = base
         for role, face in face_entries:
-            current = await _composite_edit_call(sd_url, edit_model, [("scene", current), (role, face)], prompt_text, width, height)
+            current = await _composite_edit_call(
+                sd_url, edit_model, [("scene", current), (role, face)], prompt_text, width, height,
+                composition_prompt=composition_prompt,
+            )
         return current
-    return await _composite_edit_call(sd_url, edit_model, final_entries, prompt_text, width, height)
+    return await _composite_edit_call(
+        sd_url, edit_model, final_entries, prompt_text, width, height,
+        composition_prompt=composition_prompt,
+    )
 
 
 @app.post("/v1/videos/generations")
@@ -10272,6 +10241,7 @@ async def generate_videos(request: Request) -> JSONResponse:
         # starting scene (people + places + things) via Qwen image-edit first so
         # subjects appear together instead of morphing into each other.
         caller_mode = str(payload.get("mode") or "reference").strip().lower()
+        composition_prompt = str(payload.get("composition_prompt") or "").strip() or None
         if is_ltx and ref_images and not init_image and not keyframes:
             if caller_mode == "reference":
                 # Reference mode: build one coherent starting still from the
@@ -10285,6 +10255,7 @@ async def generate_videos(request: Request) -> JSONResponse:
                     init_image = await _compose_reference_start_frame(
                         sd_url, ref_images, prompt_text, width, height,
                         face_profiles=face_profiles,
+                        composition_prompt=composition_prompt,
                     )
             else:
                 # keyframes mode: references become ordered FLF2V keyframes only.

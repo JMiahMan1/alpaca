@@ -2382,7 +2382,7 @@ def test_generate_video_face_profiles_composes_start_frame_with_face_roles(
     composed = "data:image/png;base64,COMPOSED-START-FRAME"
     captured = {}
 
-    async def _fake_compose(sd_url, ref_images, prompt_text, width, height, face_profiles=None):
+    async def _fake_compose(sd_url, ref_images, prompt_text, width, height, face_profiles=None, composition_prompt=None):
         captured["ref_images"] = list(ref_images)
         captured["face_profiles"] = face_profiles
         return composed
@@ -2732,6 +2732,7 @@ def test_reference_single_photo_with_face_profiles_locks_both_faces(
             "model": "ltx-2.5-22b-distilled:q4_k_m",
             "mode": "reference",
             "prompt": "the couple walks together",
+            "composition_prompt": "App supplied composition prompt",
             "ref_images": [scene],
             "face_profiles": [[face_w], [face_h]],
             "duration_seconds": 4,
@@ -2741,6 +2742,7 @@ def test_reference_single_photo_with_face_profiles_locks_both_faces(
     assert resp.status_code == 200, resp.text
     edit_calls = [c for c in calls if c[0].endswith("/v1/images/edits")]
     assert len(edit_calls) == 1, f"expected a single composition call, got {len(edit_calls)}"
+    assert edit_calls[0][1]["data"]["prompt"] == "App supplied composition prompt"
     files = edit_calls[0][1]["files"]
     assert len(files) == 3, f"expected scene + both spouse faces, got {len(files)}"
     file_bytes = [part[1] for _key, part in files]
@@ -2801,7 +2803,7 @@ def test_compose_reference_chunking_never_duplicates_the_base(proxy, monkeypatch
     monkeypatch.setattr(proxy, "_default_scene_composite_model", lambda: "qwen-image-edit-rapid-aio:q4_k")
     calls: list[list[tuple[str, str]]] = []
 
-    async def _fake_edit(sd_url, model, entries, prompt_text, width, height):
+    async def _fake_edit(sd_url, model, entries, prompt_text, width, height, composition_prompt=None):
         calls.append(list(entries))
         return "data:image/png;base64,YmFzZQ=="
 
@@ -3464,16 +3466,6 @@ def test_stitch_takes_gif_from_video_takes_with_ffmpeg(proxy, tmp_path, monkeypa
         assert getattr(opened, "n_frames", 1) >= 2
 
 
-def test_composite_instruction_forbids_two_women_or_same_sex_couple(proxy):
-    instruction = proxy._COMPOSITE_STILL_INSTRUCTION.lower()
-    assert "exactly two people in the frame and no one else" in instruction
-    assert "one adult woman" in instruction and "one adult man" in instruction
-    assert "opposite sex" in instruction
-    assert "never depict two women kissing" in instruction
-    assert "never depict two men kissing" in instruction
-    assert "same-sex couple" in instruction
-    caption = proxy._composite_caption(2, "face", 3, True, "the wife").lower()
-    assert "opposite-sex married couple" in caption
-    assert "never depict two women" in caption
-    assert "two men" in caption
-    assert "same-sex couple" in caption
+def test_proxy_uses_caller_composition_prompt_without_hardcoded_couple_prompt(proxy):
+    assert not hasattr(proxy, "_COMPOSITE_STILL_INSTRUCTION")
+    assert not hasattr(proxy, "_composite_caption")
