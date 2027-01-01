@@ -5968,6 +5968,8 @@ class _StubIdentityRestore:
         self.planned = []
         self.starts = []
         self.restored = []
+        self.identify_calls = []
+        self.identify_result = [{"box": [1, 2, 3, 4], "name": "Michele", "match": 0.7, "score": 0.9}]
 
     def build_reference_embeddings(self, groups, start_image_bytes=None):
         self.planned.append(list(groups))
@@ -5977,6 +5979,13 @@ class _StubIdentityRestore:
     def restore_video_bytes(self, blob, refs, keep_audio=True):
         self.restored.append((blob, keep_audio))
         return b"\x00\x00\x00 ftypisomrestored"
+
+    def restore_enabled(self):
+        return True
+
+    def identify_faces(self, image, references, min_score=0.4, max_faces=8):
+        self.identify_calls.append((image, dict(references), min_score, max_faces))
+        return self.identify_result
 
 
 def _mp4_blob():
@@ -6109,3 +6118,63 @@ def test_persist_take_items_untouched_without_profiles(monkeypatch):
     out = alpaca_proxy._persist_take_items(items, "video-model", "video", keep_audio=True)
     assert stub.restored == []
     assert out[0]["b64_json"] == base64.b64encode(blob).decode("ascii")
+
+
+def _vision_request(payload=None, *, fail_json=False):
+    class _Request:
+        async def json(self):
+            if fail_json:
+                raise ValueError("not json")
+            return payload
+
+    return _Request()
+
+
+def _vision_stub(monkeypatch, *, enabled=True):
+    stub = _StubIdentityRestore()
+    stub.restore_enabled = lambda: enabled
+    monkeypatch.setattr(alpaca_proxy, "identity_restore", stub)
+    return stub
+
+
+def test_vision_faces_names_from_references(monkeypatch):
+    stub = _vision_stub(monkeypatch)
+    image = base64.b64encode(b"photo-bytes").decode("ascii")
+    reference = base64.b64encode(b"reference-bytes").decode("ascii")
+    payload = {
+        "image": f"data:image/jpeg;base64,{image}",
+        "references": [
+            {"name": " Michele ", "images": [f"data:image/jpeg;base64,{reference}"]},
+            {"name": "", "images": [reference]},
+            {"name": "Blank", "images": []},
+        ],
+        "max_faces": 99,
+    }
+    out = asyncio.run(alpaca_proxy.vision_faces(_vision_request(payload)))
+    assert out.status_code == 200
+    assert json.loads(out.body)["faces"] == stub.identify_result
+    assert len(stub.identify_calls) == 1
+    call_image, refs, _min_score, max_faces = stub.identify_calls[0]
+    assert call_image == b"photo-bytes"
+    assert list(refs) == ["Michele"]
+    assert refs["Michele"] == [b"reference-bytes"]
+    assert max_faces == 32
+
+
+def test_vision_faces_rejects_missing_image(monkeypatch):
+    _vision_stub(monkeypatch)
+    out = asyncio.run(alpaca_proxy.vision_faces(_vision_request({"references": []})))
+    assert out.status_code == 400
+
+
+def test_vision_faces_rejects_bad_json(monkeypatch):
+    _vision_stub(monkeypatch)
+    out = asyncio.run(alpaca_proxy.vision_faces(_vision_request(fail_json=True)))
+    assert out.status_code == 400
+
+
+def test_vision_faces_unavailable_without_portrait_stack(monkeypatch):
+    _vision_stub(monkeypatch, enabled=False)
+    payload = {"image": base64.b64encode(b"photo-bytes").decode("ascii")}
+    out = asyncio.run(alpaca_proxy.vision_faces(_vision_request(payload)))
+    assert out.status_code == 503
