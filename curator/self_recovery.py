@@ -35,7 +35,7 @@ CONTINUE_MARK = "<!-- curator:continue -->"
 #: try gets a fresh budget and can change the outcome. It is retried with the
 #: normal delay/try accounting and a person is asked only after tries exhaust.
 AUTO_FINAL_REASONS = ("age limit",)
-FINAL_REASONS = ("worktree or brief gone", "sent back too often", "cannot land by itself", *AUTO_FINAL_REASONS)
+FINAL_REASONS = ("worktree or brief gone", *AUTO_FINAL_REASONS)
 #: Stop reasons that warrant an immediate rethink on automatic recovery instead
 #: of waiting for RETHINK_AFTER tries.
 IMMEDIATE_RETHINK_REASONS = ("total limit", "across commits/models")

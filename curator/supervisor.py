@@ -2430,7 +2430,7 @@ class Supervisor:
 
         reason = "; ".join(reasons)
         age_stop = any("age limit" in item or "attempt time limit" in item for item in reasons)
-        new_state = "failed" if age_stop else "needs_human"
+        new_state = "failed"
         logger = logging.getLogger(__name__)
         logger.warning("curator watchdog escalating job %s (%s): %s", job_id, state, reason)
         self.emit(
@@ -2458,19 +2458,12 @@ class Supervisor:
         if getattr(cursor, "rowcount", 0) <= 0:
             return None
 
-        if age_stop:
-            self.emit(
-                job_id,
-                "FAILED",
-                {"job_id": job_id, "reason": reason, "reasons": reasons, "source": "watchdog",
-                 "previous_state": state, "needs_human": False},
-            )
-        else:
-            self.emit(
-                job_id,
-                "JOB_NEEDS_HUMAN",
-                {"job_id": job_id, "reason": reason, "reasons": reasons, "source": "watchdog", "previous_state": state},
-            )
+        self.emit(
+            job_id,
+            "FAILED",
+            {"job_id": job_id, "reason": reason, "reasons": reasons, "source": "watchdog",
+             "previous_state": state, "needs_human": False},
+        )
 
         # If no live supervisor/worker remains, clean up now. A live worker
         # will observe the needs_human state and exit its own watch loop.
@@ -3504,7 +3497,7 @@ class Supervisor:
                                 f"post-commit verification failed {count} time(s) for commit {head[:12] or '?'}"
                                 f" (limit {limit}): {'; '.join(reasons) or outcome.terminal.detail or 'verification_failed'}"
                             )
-                            self._set_state(job_id, "needs_human")
+                            self._set_state(job_id, "failed")
                             self.emit(
                                 job_id,
                                 "VERIFICATION_CIRCUIT_BREAKER",
@@ -3517,9 +3510,13 @@ class Supervisor:
                                     "native_id": entry.native_id,
                                 },
                             )
-                            self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "needs_human": True})
+                            self.emit(
+                                job_id,
+                                "FAILED",
+                                {"job_id": job_id, "reason": reason, "needs_human": False},
+                            )
                             return {
-                                "status": "needs_human",
+                                "status": "failed",
                                 "reason": reason,
                                 "attempts": attempts,
                                 "fallthroughs": fallthroughs,
