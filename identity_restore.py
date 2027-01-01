@@ -352,7 +352,14 @@ def _detect_faces(bgr: np.ndarray) -> list[dict]:
     for row in rows:
         kps = row[4:14].reshape(5, 2).astype(np.float32) * back
         box = row[:4] * back
-        faces.append({"kps": kps, "score": float(row[14]), "area": float(box[2] * box[3])})
+        faces.append(
+            {
+                "kps": kps,
+                "score": float(row[14]),
+                "area": float(box[2] * box[3]),
+                "box": np.rint(box).astype(int).tolist(),
+            }
+        )
     return faces
 
 
@@ -535,6 +542,61 @@ def plan_source_embeddings(groups: list[list[bytes]]) -> list[np.ndarray] | None
         mean = np.stack(keep).mean(axis=0)
         refs.append(mean / (np.linalg.norm(mean) + 1e-9))
     return refs or None
+
+
+def identify_faces(
+    image: bytes,
+    references: dict[str, list[bytes]],
+    min_score: float = 0.4,
+    max_faces: int = 8,
+) -> list[dict]:
+    """Name the faces of one still photo against named reference photo groups.
+
+    Returns one dict per detected face, largest first:
+    ``{"box": [x, y, w, h], "score": detector score, "name": best match or
+    None, "match": cosine to the matched reference}``.  Reference groups may
+    hold several photos; the average of their face descriptors names the
+    person.  Faces below ``min_score`` cosine stay unnamed.
+    """
+    frame = _decode_bgr(image)
+    if frame is None:
+        return []
+    refs: list[tuple[str, np.ndarray]] = []
+    for name, photos in references.items():
+        embeddings = [
+            emb
+            for photo in photos or []
+            if (decoded := _decode_bgr(photo)) is not None
+            and (faces := _detect_faces(decoded))
+            and (emb := _embed(decoded, max(faces, key=lambda f: f["area"])["kps"]))
+            is not None
+        ]
+        if not embeddings:
+            continue
+        mean = np.stack(embeddings).mean(axis=0)
+        refs.append((name, mean / (np.linalg.norm(mean) + 1e-9)))
+    faces = sorted(_detect_faces(frame), key=lambda f: -f["area"])[: max(0, max_faces)]
+    named: list[dict] = []
+    for face in faces:
+        embedding = _embed(frame, face["kps"])
+        name = None
+        match = 0.0
+        if embedding is not None:
+            for candidate, ref in refs:
+                similarity = float(np.dot(embedding, ref))
+                if similarity > match:
+                    name, match = candidate, similarity
+        if match < min_score:
+            name, match = None, match
+        named.append(
+            {
+                "box": face["box"],
+                "score": face["score"],
+                "name": name,
+                "match": round(match, 4),
+            }
+        )
+    return named
 
 
 def build_reference_embeddings(

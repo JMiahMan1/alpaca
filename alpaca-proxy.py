@@ -10210,6 +10210,54 @@ async def _compose_reference_start_frame(
     )
 
 
+def _vision_reference_payload(payload: dict) -> dict[str, list[bytes]]:
+    """Named reference photo groups (data URLs or base64) from a vision request."""
+    references: dict[str, list[bytes]] = {}
+    for entry in payload.get("references") or []:
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            continue
+        photos = []
+        for image in entry.get("images") or []:
+            data = _decode_image_data(_normalize_media_data_url(image))
+            if data:
+                photos.append(data)
+        if photos:
+            references[name] = photos
+    return references
+
+
+@app.post("/vision/faces")
+async def vision_faces(request: Request) -> JSONResponse:
+    """Detect and name the faces of one still photo.
+
+    Body: ``{"image": <data url or base64>, "references": [{"name", "images":
+    [data url, ...]}, ...], "max_faces": int}``.  Returns ``{"faces":
+    [{"box", "score", "name", "match"}]}`` largest first; ``name`` is null
+    when no reference reaches the match threshold.  Runs entirely on the
+    local portrait stack.
+    """
+    if identity_restore is None or not identity_restore.restore_enabled():
+        return JSONResponse(status_code=503, content={"error": {"message": "Portrait stack unavailable."}})
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"error": {"message": "Invalid JSON body."}})
+    image_data = _decode_image_data(_normalize_media_data_url(payload.get("image") or ""))
+    if not image_data:
+        return JSONResponse(status_code=400, content={"error": {"message": "Missing image."}})
+    try:
+        max_faces = int(payload.get("max_faces") or 8)
+    except (TypeError, ValueError):
+        max_faces = 8
+    faces = identity_restore.identify_faces(
+        image_data,
+        _vision_reference_payload(payload),
+        max_faces=max(1, min(max_faces, 32)),
+    )
+    return JSONResponse({"faces": faces})
+
+
 @app.post("/v1/videos/generations")
 async def generate_videos(request: Request) -> JSONResponse:
     """OpenAI-compatible video generations endpoint.
