@@ -540,9 +540,16 @@ def test_watchdog_retires_job_at_hard_wall_age_even_after_auto_restarts(
     assert status["asks_person"] is False
 
 
-def test_hard_verification_limit_is_not_reset_by_auto_fixup(
+def test_verification_limit_does_not_retrip_after_recovery(
     store, worktree, harness, tmp_path, monkeypatch
 ):
+    """Pre-recovery verification failures must not re-stop a recovered job.
+
+    A job that ever hit the total verification cap used to be re-stopped a
+    minute after every JOB_RECOVERED, because the lifetime count tripped again
+    with zero new failures. The accounting is scoped to the current restart
+    phase now, so the fresh phase gets a fresh budget.
+    """
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("CURATOR_JOB_MAX_VERIFICATION_FAILURES_TOTAL", "4")
     supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
@@ -551,7 +558,34 @@ def test_hard_verification_limit_is_not_reset_by_auto_fixup(
     store.append_event(job_id, "VERIFICATION_FAILED", {"native_id": MODEL_A, "commit": "c1", "reasons": ["ui-browser failed"]})
     store.append_event(job_id, "VERIFY_FIXUP", {"native_id": MODEL_B, "reasons": ["ui-browser failed"]})
     store.append_event(job_id, "VERIFICATION_FAILED", {"native_id": MODEL_B, "commit": "c2", "reasons": ["ui-browser failed"]})
-    store.append_event(job_id, "AI_FIXUP_QUEUED", {"fixup_round": 1})
+    # The job is recovered with a fresh budget, and no new verification has
+    # failed since: the watchdog must leave it alone.
+    store.append_event(job_id, "JOB_RECOVERED", {"attempt_try": 3})
+    store.append_event(job_id, "ATTEMPT_STARTED", {"native_id": MODEL_B})
+    store.append_event(job_id, "HEARTBEAT", {"last_activity_at": epoch_to_iso(start)})
+    job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+
+    action = supervisor._watchdog_check_job(job, start + 120, watchdog_config_from_env())
+
+    assert action is None
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "running"
+
+
+def test_verification_limit_still_trips_within_the_new_phase(
+    store, worktree, harness, tmp_path, monkeypatch
+):
+    """Failures accumulated after JOB_RECOVERED still hit the phase limit."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CURATOR_JOB_MAX_VERIFICATION_FAILURES_TOTAL", "4")
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id, start = _running_job(store, supervisor, worktree, tmp_path)
+    # Old-phase failures do not count, but four failures in the new phase do.
+    store.append_event(job_id, "VERIFY_FIXUP", {"native_id": MODEL_A, "reasons": ["ui-browser failed"]})
+    store.append_event(job_id, "JOB_RECOVERED", {"attempt_try": 1})
+    store.append_event(job_id, "VERIFY_FIXUP", {"native_id": MODEL_A, "reasons": ["ui-browser failed"]})
+    store.append_event(job_id, "VERIFICATION_FAILED", {"native_id": MODEL_A, "commit": "c1", "reasons": ["ui-browser failed"]})
+    store.append_event(job_id, "VERIFY_FIXUP", {"native_id": MODEL_B, "reasons": ["ui-browser failed"]})
+    store.append_event(job_id, "VERIFICATION_FAILED", {"native_id": MODEL_B, "commit": "c2", "reasons": ["ui-browser failed"]})
     store.append_event(job_id, "ATTEMPT_STARTED", {"native_id": MODEL_B})
     store.append_event(job_id, "HEARTBEAT", {"last_activity_at": epoch_to_iso(start)})
     job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
@@ -560,7 +594,7 @@ def test_hard_verification_limit_is_not_reset_by_auto_fixup(
 
     assert action is not None
     assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "needs_human"
-    assert "across this job" in action["reason"]
+    assert "across commits/models" in action["reason"]
 
 def test_watchdog_hard_failure_stops_worker_route_loop(
     store, worktree, harness, tmp_path, monkeypatch
