@@ -719,3 +719,43 @@ def test_restore_frame_anchors_color_per_slot(monkeypatch):
     assert wife_states[0] is wife_states[1]  # One anchor object per subject across frames.
     assert husband_states[0] is husband_states[1]
     assert wife_states[0] is not husband_states[0]
+
+
+def test_identify_faces_names_matched_faces(monkeypatch):
+    probe, ref_a, ref_b = b"probe", b"ref-a", b"ref-b"
+    probe_bgr, ref_a_bgr, ref_b_bgr = (
+        np.zeros((6, 6, 3), np.uint8),
+        np.ones((6, 6, 3), np.uint8),
+        np.full((6, 6, 3), 2, np.uint8),
+    )
+    hers, theirs = np.eye(512, dtype=np.float32)[0], np.eye(512, dtype=np.float32)[1]
+    kps_close, kps_far = np.zeros((5, 2), np.float32), np.full((5, 2), 4.0, np.float32)
+    decode_map = {probe: probe_bgr, ref_a: ref_a_bgr, ref_b: ref_b_bgr}
+    detect_map = {
+        id(ref_a_bgr): [dict(_fake_det(kps_close, 10), box=[0, 0, 6, 6])],
+        id(ref_b_bgr): [dict(_fake_det(kps_close, 10), box=[0, 0, 6, 6])],
+        id(probe_bgr): [
+            dict(_fake_det(kps_close, 50), box=[2, 2, 8, 8]),
+            dict(_fake_det(kps_far, 20), box=[9, 9, 4, 4]),
+        ],
+    }
+    embed_map = {
+        (id(ref_a_bgr), 0.0): hers,
+        (id(ref_b_bgr), 0.0): theirs,
+        (id(probe_bgr), 0.0): hers * 0.8,
+        (id(probe_bgr), 4.0): theirs * 0.7,
+    }
+    monkeypatch.setattr(identity_restore, "_decode_bgr", lambda data: decode_map.get(data))
+    monkeypatch.setattr(
+        identity_restore, "_detect_faces", lambda bgr: detect_map.get(id(bgr), [])
+    )
+    monkeypatch.setattr(
+        identity_restore,
+        "_embed",
+        lambda bgr, kps: embed_map.get((id(bgr), float(kps[0, 0]))),
+    )
+    faces = identity_restore.identify_faces(probe, {"Michele": [ref_a], "Jeremiah": [ref_b]})
+    assert faces == [
+        {"box": [2, 2, 8, 8], "score": 0.99, "name": "Michele", "match": pytest.approx(0.8, abs=1e-4)},
+        {"box": [9, 9, 4, 4], "score": 0.99, "name": "Jeremiah", "match": pytest.approx(0.7, abs=1e-4)},
+    ]
