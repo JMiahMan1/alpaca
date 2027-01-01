@@ -7892,7 +7892,7 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
         in ("1", "true", "yes")
         else ""
     )
-    cards = str(profile.get("cards") or profile.get("cards") or "").strip().upper()
+    cards = str(profile.get("cards") or "").strip().upper()
 
     # A language model that is loading right now is not listed as loaded yet, so nobody would ask it to
     # leave. Let it finish; the next one sees this picture's claim and steps aside.
@@ -7941,6 +7941,7 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
                 and active_llm_vision == profile_llm_vision
                 and active_te == profile_te
                 and active_offload == str(offload_to_cpu or "")
+                and active_cards == str(cards or "")
             ):
                 is_sd_loaded = True
 
@@ -7964,6 +7965,7 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
                 cache_option=profile.get("cache-option") or profile.get("cache_option"),
                 te_device=te_device,
                 offload_to_cpu=offload_to_cpu,
+                cards=cards,
             )
 
             try:
@@ -9927,8 +9929,9 @@ def _best_face_reference(group: list[Any]) -> str | None:
     if not candidates:
         return None
     try:
-        import face_swap
         from PIL import Image, ImageOps
+
+        import face_swap
 
         best: tuple[Image.Image, Any, str] | None = None
         best_score = -1.0
@@ -9966,7 +9969,7 @@ def _best_face_reference(group: list[Any]) -> str | None:
         side = min(side, image.width, image.height)
         if side < 8:
             return normalized
-        box = (int(round(left)), int(round(top)), int(round(left + side)), int(round(top + side)))
+        box = (round(left), round(top), round(left + side), round(top + side))
         face_crop = image.crop(box).resize((512, 512), Image.Resampling.LANCZOS)
         buf = BytesIO()
         face_crop.save(buf, format="JPEG", quality=92, optimize=True)

@@ -21,15 +21,15 @@ import json
 import os
 import sys
 from pathlib import Path
-
-_LORA_HEADER = json.dumps({"blocks.0.lora_A.weight": {"dtype": "F16", "shape": [1], "data_offsets": [0, 2]}}).encode()
-_LORA_FILE = len(_LORA_HEADER).to_bytes(8, "little") + _LORA_HEADER + b"\0\0"
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
 
 import image_loras
+
+_LORA_HEADER = json.dumps({"blocks.0.lora_A.weight": {"dtype": "F16", "shape": [1], "data_offsets": [0, 2]}}).encode()
+_LORA_FILE = len(_LORA_HEADER).to_bytes(8, "little") + _LORA_HEADER + b"\0\0"
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -3563,6 +3563,7 @@ def test_video_model_selector_and_model_forwarding_are_wired():
 
 def _solid_gif_bytes(colors=("red", "blue")):
     from io import BytesIO
+
     from PIL import Image
 
     frames = [Image.new("RGB", (32, 32), color) for color in colors]
@@ -3618,6 +3619,7 @@ def test_persist_take_items_gif_rejects_failed_conversion(proxy, monkeypatch):
 def test_transcode_video_to_gif_uses_ffmpeg_when_available(proxy, tmp_path):
     import shutil
     import subprocess
+
     from PIL import Image
 
     if not shutil.which("ffmpeg"):
@@ -3658,6 +3660,7 @@ def test_frames_from_blob_decodes_video_for_gif_stitch(proxy, tmp_path):
 def test_stitch_takes_gif_from_video_takes_with_ffmpeg(proxy, tmp_path, monkeypatch):
     import shutil
     import subprocess
+
     from PIL import Image
 
     if not shutil.which("ffmpeg"):

@@ -5,7 +5,6 @@ geometry/assignment/blend math or asserts the disabled/degraded paths.
 """
 
 import importlib.util
-import os
 import pathlib
 
 import cv2

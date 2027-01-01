@@ -2945,6 +2945,9 @@ def test_write_active_model_config_persists_last_good(tmp_path, monkeypatch):
         gpu_layers="40",
         threads="6",
         extra_args="--offload-to-cpu",
+        te_device="cpu",
+        offload_to_cpu="1",
+        cards="AUTO",
     )
 
     assert str(router_dir) == alpaca_proxy.ROUTER_MODELS_DIR
@@ -2960,6 +2963,9 @@ def test_write_active_model_config_persists_last_good(tmp_path, monkeypatch):
     assert last["vae_path"] == "/models/vae.safetensors"
     assert last["llm_vision_path"] == "/models/mmproj.gguf"
     assert last["gpu_layers"] == "40"
+    assert active["cards"] == "AUTO"
+    assert active["te_device"] == "cpu"
+    assert active["offload_to_cpu"] == "1"
     assert alpaca_proxy.get_last_model_config()["model_path"] == "/models/qwen.gguf"
 
     # Simulate intentional unload: active blanks, last survives.

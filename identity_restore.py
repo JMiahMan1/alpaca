@@ -21,6 +21,7 @@ in this file. Configuration comes from the environment at runtime.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import os
 import subprocess
@@ -318,7 +319,7 @@ def _detect_faces(bgr: np.ndarray) -> list[dict]:
         scale = limit / float(side)
         det_img = cv2.resize(
             bgr,
-            (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+            (max(1, round(width * scale)), max(1, round(height * scale))),
         )
     detector.setInputSize((det_img.shape[1], det_img.shape[0]))
     _retval, rows = detector.detect(det_img)
@@ -847,15 +848,11 @@ def restore_video_bytes(blob: bytes, refs: list[np.ndarray], keep_audio: bool = 
             cap.release()
             if proc is not None:
                 if proc.stdin is not None and not proc.stdin.closed:
-                    try:
+                    with contextlib.suppress(Exception):
                         proc.stdin.close()
-                    except Exception:
-                        pass
                 if proc.poll() is None:
-                    try:
+                    with contextlib.suppress(Exception):
                         proc.kill()
-                    except Exception:
-                        pass
 
 
 def shutil_which(binary: str) -> str | None:
