@@ -360,6 +360,7 @@ services:
       # already renders confidently untouched (hysteresis enter/exit bars) and
       # color strength blends the swapped crop toward the scene's LAB tone.
       ALPACA_IDENTITY_MODE: "${ALPACA_IDENTITY_MODE:-selective}"
+      ALPACA_IDENTITY_MAX_FACES: "${ALPACA_IDENTITY_MAX_FACES:-2}"
       ALPACA_IDENTITY_COLOR_STRENGTH: "${ALPACA_IDENTITY_COLOR_STRENGTH:-0.7}"
       ALPACA_IDENTITY_ENHANCE_STRENGTH: "${ALPACA_IDENTITY_ENHANCE_STRENGTH:-0.75}"
       ALPACA_IDENTITY_ENHANCE_MODEL: "${ALPACA_IDENTITY_ENHANCE_MODEL:-gfpgan}"
