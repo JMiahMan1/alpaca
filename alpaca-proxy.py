@@ -9874,7 +9874,7 @@ def _best_face_reference(group: list[Any]) -> str | None:
         side = min(side, image.width, image.height)
         if side < 8:
             return normalized
-        box = (int(round(left)), int(round(top)), int(round(left + side)), int(round(top + side)))
+        box = (round(left), round(top), round(left + side), round(top + side))
         face_crop = image.crop(box).resize((512, 512), Image.Resampling.LANCZOS)
         buf = BytesIO()
         face_crop.save(buf, format="JPEG", quality=92, optimize=True)
