@@ -1077,7 +1077,8 @@ async def test_ensure_model_recovers_from_crash_for_large_models():
 
 
 @pytest.mark.asyncio
-async def test_restore_models_on_recovery_only_preloads_last():
+async def test_restore_models_on_recovery_only_preloads_last(monkeypatch):
+    monkeypatch.setattr(alpaca_proxy, "DEFAULT_KEEP_ALIVE", "-1")
     alpaca_proxy.load_loaded_models_state = AsyncMock(
         return_value=["model-A:latest", "model-B:latest", "model-C:latest"]
     )
@@ -1089,7 +1090,21 @@ async def test_restore_models_on_recovery_only_preloads_last():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("policy", ["10m", "0"])
+async def test_boot_reload_skipped_under_idle_unload_policy(monkeypatch, policy):
+    monkeypatch.setattr(alpaca_proxy, "DEFAULT_KEEP_ALIVE", policy)
+    alpaca_proxy.load_loaded_models_state = AsyncMock(return_value=["model-A:latest"])
+    alpaca_proxy.ensure_model = AsyncMock()
+
+    await alpaca_proxy.restore_models_on_recovery()
+
+    alpaca_proxy.load_loaded_models_state.assert_not_called()
+    alpaca_proxy.ensure_model.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_after_a_restart_the_household_model_comes_first(monkeypatch):
+    monkeypatch.setattr(alpaca_proxy, "DEFAULT_KEEP_ALIVE", "-1")
     monkeypatch.setattr(alpaca_proxy, "HOME_MODEL", "home:latest")
     alpaca_proxy.load_loaded_models_state = AsyncMock(return_value=["home:latest", "model-C:latest"])
     alpaca_proxy.ensure_model = AsyncMock()

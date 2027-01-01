@@ -12786,6 +12786,17 @@ async def record_model_unloaded_by_backend_id(backend_id):
 
 
 async def restore_models_on_recovery():
+    # An idle-unload policy and a boot-time reload cancel each other out: the
+    # auto-loaded model would sit pinned on the cards with nobody using it,
+    # then unload again after its idle window. With that policy active the
+    # cards stay free after startup and the first request loads on demand.
+    seconds = parse_keep_alive(effective_keep_alive(None))
+    if seconds is not None and seconds >= 0:
+        logger.info(
+            "Skipping boot reload: the idle-unload policy (%s) keeps the cards free until the first request.",
+            effective_keep_alive(None),
+        )
+        return
     loaded_models = await load_loaded_models_state()
     if not loaded_models:
         logger.info("No persisted loaded models to restore.")
