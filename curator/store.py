@@ -899,7 +899,7 @@ def _migration_031(conn: sqlite3.Connection) -> None:
     # don't re-dispatch on the very next tick.
     conn.executescript(
         """
-        ALTER TABLE task_file_items ADD COLUMN next_retry_at REAL;
+        ALTER TABLE task_file_items ADD COLUMN next_retry_at TEXT;
         """
     )
 
