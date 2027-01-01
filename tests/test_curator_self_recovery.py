@@ -278,3 +278,27 @@ def test_landing_fixup_queued_advances_restart_sequence(world):
     event("LANDING_FIXUP_QUEUED", NOW - 60, why="the checks failed twice")
     after = sr.restart_sequence(store, row["id"])
     assert after > before
+
+
+def test_attempt_time_limit_is_not_final(world):
+    """An attempt time limit stop is retried, not dead-ended as failed."""
+    store, job, event, *_ = world
+    row = job(state="failed")
+    event("FAILED", NOW - 120, reason="attempt time limit: worked for 4000s across attempts (limit 3600s)")
+    # A fresh try gets a fresh budget: not final, so it goes on after the delay.
+    assert decide(store, row).action == "continue"
+    assert decide(store, row).tries == 0
+    # Too soon after the stop: it waits instead of running at once.
+    event("FAILED", NOW - 30, reason="attempt time limit: worked for 4000s across attempts (limit 3600s)")
+    assert decide(store, row).action == "wait"
+
+
+def test_attempt_time_limit_asks_after_exhausted_tries(world):
+    """After the recovery tries are exhausted, a person is asked."""
+    store, job, event, *_ = world
+    row = job(state="failed")
+    for _ in range(sr.max_recoveries()):
+        event("JOB_RECOVERED", NOW - 9000)
+    event("FAILED", NOW - 120, reason="attempt time limit: worked for 4000s across attempts (limit 3600s)")
+    found = decide(store, row)
+    assert (found.action, found.tries) == ("ask", sr.max_recoveries())
