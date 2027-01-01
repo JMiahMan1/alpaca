@@ -18,7 +18,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .store import Store, new_id, utc_now_iso, iso_to_epoch, epoch_to_iso
+from .store import Store, epoch_to_iso, iso_to_epoch, new_id, utc_now_iso
 
 log = logging.getLogger(__name__)
 
