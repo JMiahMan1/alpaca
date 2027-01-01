@@ -747,16 +747,17 @@ services:
     # in page cache (~30.5 GB total), which caused exit 137 OOM kills on back-to-back
     # and multi-keyframe video jobs at 24g while 46 GB host RAM sat free. 36g left
     # ~28 GB headroom for the OS and other containers on the 64 GB host. The larger
-    # 22.8 GB variant of the distilled weights peaks near 37.5 GB anon during
-    # sampling, so the ceiling is now 48g (host free RAM allows it; verify before
+    # 22.8 GB distilled weights peak near 37.5 GB anon during resident sampling,
+    # and near 50 GB anon when the text encoder streams from CPU memory with the
+    # weights, so the ceiling is now 54g (host free RAM allows it; verify before
     # running with the peak checks below). Verify with:
     #   docker exec sd-server cat /sys/fs/cgroup/memory.stat | grep -E '^(anon|file) '
     #   docker exec sd-server cat /sys/fs/cgroup/memory.peak
-    mem_limit: 48g
+    mem_limit: 54g
     deploy:
       resources:
         limits:
-          memory: 48G
+          memory: 54G
         reservations:
           devices:
             - driver: cdi
