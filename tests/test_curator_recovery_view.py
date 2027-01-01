@@ -108,15 +108,20 @@ def test_jobs_that_are_not_stopped_never_ask(world):
     assert status == {"recovery_try": 0, "continues_at": None, "asks_person": False}
 
 
-def test_a_job_outside_the_recovery_window_asks_a_person(world):
+def test_a_job_outside_the_recovery_window_recovers_in_seconds(world):
+    """Old failures outside the old 48h window now recover immediately with seconds-scale delay."""
     store, job, event, *_ = world
     row = job()
+    # Stop was many hours ago: still recoverable (new behavior removes 48h window for old failures)
     event("JOB_NEEDS_HUMAN", NOW - 49 * 3600, reason="running for 3605s without a commit (limit 3600s)")
 
     status = sr.stop_status(store, row, NOW, alive=lambda _j: False)
 
-    assert status["asks_person"] is True
-    assert status["continues_at"] is None
+    # Old jobs now recover after seconds delay, not ask a person
+    assert status["asks_person"] is False
+    assert status["continues_at"] is not None
+    assert status["continues_at"] <= NOW + 1  # due within 1 second, not 60s
+    assert status["recovery_try"] == 0
 
 
 def test_a_job_whose_worktree_is_gone_asks_a_person(world):
