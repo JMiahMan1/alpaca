@@ -142,8 +142,9 @@ def decide(store: Store, job: dict[str, Any], now: float, *, alive: Callable[[di
     stop = _last_stop(store, job_id)
     if stop is None:
         return Decision("leave", "no stop on record")
-    if now - stop["at"] > window_s():
-        return Decision("leave", "stopped too long ago")
+    # Old failures are recoverable too: the 48 h window no longer parks them.
+    # Anti-stampede protection comes from the batch limit in self_recovery_once,
+    # and the real retry cap comes from max_recoveries().
     if any(text in stop["reason"] for text in FINAL_REASONS):
         return Decision("leave", stop["reason"])
     if any(text in stop["reason"] for text in GENUINE_BLOCKER_REASONS):
@@ -270,9 +271,9 @@ def next_delay(tries: int) -> float:
 
 
 #: Leave reasons that mean a person must decide; no automatic try will come.
+#: "stopped too long ago" is removed: old failures are recoverable now.
 PERSON_NEEDED_REASONS = (
     *(reason for reason in FINAL_REASONS if reason not in AUTO_FINAL_REASONS),
-    "stopped too long ago",
     "worktree or brief is gone",
     "no longer a git worktree",
     *GENUINE_BLOCKER_REASONS,
