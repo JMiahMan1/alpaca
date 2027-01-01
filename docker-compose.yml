@@ -263,8 +263,9 @@ services:
 
   alpaca-proxy:
     # routing state plus the completed-request buffer, which is capped
-    # at 200 records and observed carrying ~1.9 MB of base64 image each.
-    mem_limit: 4g
+    # at 200 records and observed carrying ~1.9 MB of base64 image each,
+    # plus the CPU portrait-restoration sessions and one BGR frame buffer.
+    mem_limit: 6g
     build:
       context: .
       dockerfile: Dockerfile.proxy
@@ -295,6 +296,7 @@ services:
       - ./online_providers.py:/app/online_providers.py:ro
       - ./face_swap.py:/app/face_swap.py:ro
       - ./image_loras.py:/app/image_loras.py:ro
+      - ./identity_restore.py:/app/identity_restore.py:ro
       - ./data:/app/data
     environment:
       TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC
@@ -354,6 +356,14 @@ services:
       # displaced it. Empty = off. See "home model" in alpaca-proxy.py.
       PROXY_HOME_MODEL: "${PROXY_HOME_MODEL:-}"
       PROXY_HOME_MODEL_RETURN_S: "${PROXY_HOME_MODEL_RETURN_S:-60}"
+      # Portrait restoration tuning: selective mode leaves faces the generator
+      # already renders confidently untouched (hysteresis enter/exit bars) and
+      # color strength blends the swapped crop toward the scene's LAB tone.
+      ALPACA_IDENTITY_MODE: "${ALPACA_IDENTITY_MODE:-selective}"
+      ALPACA_IDENTITY_MAX_FACES: "${ALPACA_IDENTITY_MAX_FACES:-2}"
+      ALPACA_IDENTITY_COLOR_STRENGTH: "${ALPACA_IDENTITY_COLOR_STRENGTH:-0.7}"
+      ALPACA_IDENTITY_ENHANCE_STRENGTH: "${ALPACA_IDENTITY_ENHANCE_STRENGTH:-0.75}"
+      ALPACA_IDENTITY_ENHANCE_MODEL: "${ALPACA_IDENTITY_ENHANCE_MODEL:-gfpgan}"
       # Containers that may use the home model but not load another one instead.
       PROXY_HOME_MODEL_ONLY_CLIENTS: "${PROXY_HOME_MODEL_ONLY_CLIENTS:-alpaca-curator}"
     extra_hosts:
@@ -736,15 +746,19 @@ services:
     # counts page cache as well as anonymous memory, and LTX-2.5 video generation
     # holds 13.6 GB diffusion weights + 15.4 GB Gemma-4 text encoder + 1.5 GB VAE
     # in page cache (~30.5 GB total), which caused exit 137 OOM kills on back-to-back
-    # and multi-keyframe video jobs at 24g while 46 GB host RAM sat free. 36g leaves
-    # ~28 GB headroom for the OS and other containers on the 64 GB host. Verify with:
+    # and multi-keyframe video jobs at 24g while 46 GB host RAM sat free. 36g left
+    # ~28 GB headroom for the OS and other containers on the 64 GB host. The larger
+    # 22.8 GB distilled weights peak near 37.5 GB anon during resident sampling,
+    # and near 50 GB anon when the text encoder streams from CPU memory with the
+    # weights, so the ceiling is now 54g (host free RAM allows it; verify before
+    # running with the peak checks below). Verify with:
     #   docker exec sd-server cat /sys/fs/cgroup/memory.stat | grep -E '^(anon|file) '
     #   docker exec sd-server cat /sys/fs/cgroup/memory.peak
-    mem_limit: 36g
+    mem_limit: 54g
     deploy:
       resources:
         limits:
-          memory: 36G
+          memory: 54G
         reservations:
           devices:
             - driver: cdi

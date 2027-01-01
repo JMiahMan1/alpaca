@@ -1897,9 +1897,17 @@ def create_app(
         )
         queue_fixup({**job, "priority": landing_priority}, str(path), 1, requested_by="landing")
 
-    def landing_needs_person(job_id: str, reason: str) -> None:
+    def landing_needs_person(job_id: str, reason: str, genuine: bool) -> None:
+        if genuine:
+            # A safety or merge approval only a person can give: this one really waits.
+            curator.store.execute("UPDATE jobs SET state='needs_human', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
+            curator.supervisor.emit(job_id, "JOB_NEEDS_HUMAN", {"job_id": job_id, "reason": reason, "source": "landing",
+                                                                "needs_human": True})
+            return
+        # An ordinary landing/check stop: recoverable failed, and self-recovery retries it.
         curator.store.execute("UPDATE jobs SET state='failed', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
-        curator.supervisor.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "source": "landing"})
+        curator.supervisor.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "source": "landing",
+                                                   "needs_human": False})
 
     lander = landing.Landing(curator.store, send_back_from_landing, landing_needs_person)
     app.state.lander = lander
@@ -1922,14 +1930,20 @@ def create_app(
         return job_in_new_folder(repo, base, head, name, lane=3, priority=3, requested_by="the plan", title=title, brief=brief)
 
     def plan_item_stuck(job_id: str, why: str) -> None:
-        curator.supervisor.emit(job_id, "JOB_NEEDS_HUMAN", {"job_id": job_id, "reason": why, "source": "the plan"})
+        # The planner puts the item aside by itself and picks it up again when its
+        # text changes: an ordinary mechanical hold, never a question for a person.
+        curator.supervisor.emit(job_id, "PLAN_ITEM_ASIDE", {"job_id": job_id, "reason": why, "source": "the plan",
+                                                            "needs_human": False})
 
     def not_live(repo: str, why: str) -> None:
         log.error("%s is not live: %s", repo, why)
         row = curator.store.fetchone(
             "SELECT job_id FROM landings WHERE repo=? AND state='merged' ORDER BY updated_at DESC LIMIT 1", (repo,))
         if row:
-            curator.supervisor.emit(str(row["job_id"]), "JOB_NEEDS_HUMAN", {"job_id": row["job_id"], "reason": why, "source": "going live"})
+            # A failed live check is recorded on the merged job (going live already
+            # retried and repaired within its budgets): never a person question.
+            curator.supervisor.emit(str(row["job_id"]), "GOING_LIVE_STUCK", {"job_id": row["job_id"], "reason": why,
+                                                                              "source": "going live", "needs_human": False})
 
     goer = going_live.GoingLive(curator.store, repair_on_base, not_live)
     app.state.goer = goer
@@ -2107,6 +2121,16 @@ def create_app(
         if env_disabled("CURATOR_SELF_RECOVERY"):
             return done
         now = curator.clock()
+        #: Bounded recovery: only this many jobs are continued per pass, so a
+        #: server restart does not launch every historical time-limit failure
+        #: at once. Deferred jobs stay stopped and are retried on the next
+        #: pass, freeing a slot as earlier recoveries leave the stopped state.
+        raw_batch = os.environ.get("CURATOR_RECOVERY_BATCH_SIZE", "3").strip()
+        try:
+            recovery_batch = max(1, int(raw_batch))
+        except ValueError:
+            recovery_batch = 3
+        continued_count = 0
         for job_id in self_recovery.close_finished_by_another(curator.store):
             log.info("job %s is closed: a later job finished the same task", job_id)
         for job in curator.store.fetchall(
@@ -2128,6 +2152,11 @@ def create_app(
                 )
                 done["asked"].append(job_id)
             elif decision.action == "continue":
+                if continued_count >= recovery_batch:
+                    # Deferred to the next pass: the batch is full, so this
+                    # stopped job waits rather than joining a restart stampede.
+                    continue
+                continued_count += 1
                 path = job_artifact_dir(job_id).resolve() / f"continue-{decision.tries + 1}.md"
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(self_recovery.continue_brief(job, decision.reason, decision.tries), encoding="utf-8")

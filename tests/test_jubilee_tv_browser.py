@@ -75,8 +75,9 @@ def test_the_tv_board_fits_and_every_space_looks_the_same(arcade_server, browser
     tiles = page.evaluate("() => document.querySelectorAll('.tvZoom > svg > g[transform]').length")
     assert tiles >= 40
     sizes = page.evaluate("""() => [...document.querySelectorAll('.tvZoom > svg text.tl')].map(t => +t.getAttribute('font-size'))""")
-    # One size for names, one for names on two lines, one for prices; only a very long name is smaller.
-    assert len(sizes) >= 50 and len(set(sizes)) <= 9 and min(sizes) >= 14.5, f"one look on every space, got {sorted(set(sizes))}"
+    # Bigger type for the couch: flat names 24, side names 22, two-line names
+    # 21.6, flat prices 27, side prices 25; only the longest names shrink (to ~17.5+).
+    assert len(sizes) >= 50 and len(set(sizes)) <= 14 and min(sizes) >= 17.5 and max(sizes) <= 28, f"one look on every space, got {sorted(set(sizes))}"
     assert "'s turn" in page.inner_text(".tvCenter")
     assert "Ann" in page.inner_text(".tvFrame.left") and code in page.inner_text(".tvFrame.left")
 

@@ -2577,7 +2577,14 @@ def _check_auto_advance_unlocked(room: dict[str, Any]) -> None:
         _advance_unlocked(room)
 
 
-AI_PROMPT_KINDS = ("blank_o_matic", "survey_says")
+AI_PROMPT_KINDS = (
+    "blank_o_matic",
+    "survey_says",
+    "parable_remix",
+    "bible_bios",
+    "hymn_remix",
+    "church_bulletin",
+)
 
 
 def round_kind(room: dict[str, Any], round_num: int) -> str:
@@ -2857,6 +2864,9 @@ def serialize_room(room: dict[str, Any], viewer_id: str | None = None, *, stage:
         "announcer_voice": room.get("voice") or DEFAULT_ANNOUNCER_VOICE,
         # A TV stage polled recently: it speaks the announcer, so phones stay quiet.
         "stage_connected": now - float(room.get("stage_seen_at") or 0) < STAGE_PRESENCE_SECONDS,
+        # The connected TV reported that its browser blocked sound: the host phone speaks instead.
+        "tv_sound_blocked": (now - float(room.get("stage_seen_at") or 0) < STAGE_PRESENCE_SECONDS
+                             and now - float(room.get("tv_sound_blocked_at") or 0) < STAGE_PRESENCE_SECONDS),
         # The TV is a video of the stage, this many seconds behind. Phones hold
         # each phase until it catches up (``phase_age_s`` avoids clock skew),
         # and the host phone speaks since a stream carries no announcer.
@@ -3225,7 +3235,7 @@ def set_room_music(code: str, on: bool, *, player_id: str | None = None) -> dict
 
 def get_room_state(code: str, viewer_id: str | None = None, *, stage: bool = False,
                    video: bool = False, ready: str | None = None, rtt: str | None = None,
-                   late: str | None = None) -> dict[str, Any]:
+                   late: str | None = None, sound: str | None = None) -> dict[str, Any]:
     """A room snapshot. ``stage=True`` is the TV stage polling, which marks it live;
     ``video`` says that stage is being rendered into a video stream."""
     now = time.time()
@@ -3251,6 +3261,13 @@ def get_room_state(code: str, viewer_id: str | None = None, *, stage: bool = Fal
             room["stage_seen_at"] = now
             if rtt is not None and not video:
                 room["tv_reports"] = True  # a current TV page: it reports, so it is waited for
+            if sound is not None and not video:
+                # The TV says whether its browser let audio play; a blocked TV hands the voice to the host phone.
+                want = str(sound).strip().lower()
+                if want in ("0", "off", "blocked", "false", "no"):
+                    room["tv_sound_blocked_at"] = now
+                elif want in ("1", "on", "ok", "true", "yes"):
+                    room["tv_sound_blocked_at"] = 0.0
             if video:
                 room["video_stage_seen_at"] = now
         if viewer_id and (room["players"].get(viewer_id) or {}).get("is_bot"):
@@ -3483,60 +3500,164 @@ def advance_phase(code: str, *, use_ai_prompt: bool = False, player_id: str | No
         return serialize_room(room, viewer_id=_clean_text(player_id, 64) or None)
 
 
-def _generate_ai_prompt(kind: str) -> dict[str, Any] | None:
-    """Optional live prompt + Scribe's Decoy generation via Alpaca Proxy."""
-    if kind not in ("blank_o_matic", "survey_says"):
-        return None
-    system = (
-        "You write warm, hilarious, family-safe Christian / Biblical worldview party game prompts "
-        "in the style of 'Use Your Words' and Jackbox Quiplash. Return ONLY valid JSON with keys: "
-        '{"prompt": "...with ______...", "decoy": "clever pre-written house trap answer", '
-        '"bot_answers": ["answer1", "answer2", "answer3"], "scripture_note": "Book Ch:V - brief note"}.'
-    )
-    user = (
+_AI_PROMPT_SYSTEM = (
+    "You write warm, hilarious, family-safe Christian / Biblical worldview party game prompts "
+    "in the style of 'Use Your Words' and Jackbox Quiplash. Keep everything kind, playful, and suitable "
+    "for all ages. Return ONLY one valid JSON object (no markdown) with the keys: "
+    '{"prompt": "...", "decoy": "clever pre-written house trap answer", '
+    '"bot_answers": ["answer1", "answer2", "answer3"], "scripture_note": "Book Ch:V - brief note", '
+    '"announcer": "short lively game-show line without a blank"}.'
+)
+
+_AI_PROMPT_GUIDANCE: dict[str, str] = {
+    "blank_o_matic": (
         "Write one fresh fill-in-the-blank prompt about everyday Christian family life, church potlucks, "
-        "or a famous Bible story (Noah, Moses, David, Jonah, Peter, Paul, Solomon, Proverbs)."
+        "or a famous Bible story (Noah, Moses, David, Jonah, Peter, Paul, Solomon, Proverbs). "
+        "The prompt must contain the blank written as exactly six underscores: ______."
+    ),
+    "survey_says": (
+        "Write one fresh family-friendly crowd survey prompt about everyday Christian family life, church "
+        "events, or Bible stories. Start the prompt with 'WE ASKED 100 KIDS: '."
+    ),
+    "parable_remix": (
+        "Write one fresh Parable Remix prompt asking players to retell a Bible parable or story in a funny "
+        "modern setting (for example a mall, road trip, group chat, or potluck). Keep it specific and playful."
+    ),
+    "bible_bios": (
+        "Write one fresh Bible Bios prompt asking for a funny social-media bio, headline, or job listing "
+        "for a Bible hero. Keep it kind and family-safe."
+    ),
+    "hymn_remix": (
+        "Write one fresh Hymn Remix prompt asking for a funny hymn title or one singable line about an "
+        "everyday family moment. Keep it warm and family-safe."
+    ),
+    "church_bulletin": (
+        "Write one fresh Church Bulletin prompt asking for a funny bulletin announcement or volunteer "
+        "sign-up notice about a Bible story or church-life moment. Keep it warm and family-safe."
+    ),
+}
+
+
+def _party_llm_model() -> str:
+    model = (os.getenv("PARTY_LLM_MODEL") or "").strip()
+    if not model or model.lower() == "default":
+        model = (os.getenv("PROXY_HOME_MODEL") or "").strip()
+    return model
+
+
+def _party_llm_number(name: str, default: float, low: float, high: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except ValueError:
+        value = default
+    return max(low, min(high, value))
+
+
+def _ai_prompt_item(kind: str, content: str) -> dict[str, Any] | None:
+    text = re.sub(r"<think>.*?</think>\s*", "", content or "", flags=re.S).strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
+    match = re.search(r"\{.*\}", text, flags=re.S)
+    if not match:
+        return None
+    try:
+        parsed = json.loads(match.group(0))
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+
+    prompt_str = _clean_text(parsed.get("prompt"), 220)
+    if kind == "blank_o_matic":
+        prompt_str = _clean_text(re.sub(r"_{2,}", "______", prompt_str), 220)
+        if "______" not in prompt_str:
+            prompt_str = _clean_text(prompt_str.rstrip(" .!?") + ": ______.", 220)
+    elif kind == "survey_says" and not prompt_str.startswith("WE ASKED 100 "):
+        stripped = re.sub(r"^WE ASKED 100[^A-Za-z0-9]*", "", prompt_str, flags=re.I).strip()
+        prompt_str = _clean_text(f"WE ASKED 100 KIDS: {stripped or prompt_str}", 220)
+    decoy_str = _clean_text(parsed.get("decoy"), 100)
+    if not prompt_str or not decoy_str:
+        return None
+
+    answers: list[str] = []
+    seen_answers = {decoy_str.casefold()}
+    for raw in parsed.get("bot_answers") or []:
+        answer = _clean_text(raw, 100)
+        if not answer or answer.casefold() in seen_answers:
+            continue
+        seen_answers.add(answer.casefold())
+        answers.append(answer)
+        if len(answers) == 3:
+            break
+    if not answers:
+        return None
+
+    announcer = _clean_text(parsed.get("announcer"), 180)
+    if not announcer or "_" in announcer:
+        title = ROUND_META[kind]["title"]
+        announcer = _clean_text(f"{title}! {prompt_str.replace('______', 'blank')}", 180)
+    scripture = _clean_text(parsed.get("scripture_note"), 160) or (
+        "Colossians 4:6 - Let your speech always be gracious, seasoned with salt!"
     )
+    return {
+        "id": f"ai_{int(time.time() * 1000)}_{secrets.token_hex(2)}",
+        "kind": kind,
+        "prompt": prompt_str,
+        "decoy": decoy_str,
+        "bot_answers": answers,
+        "scripture_note": scripture,
+        "announcer": announcer,
+    }
+
+
+def _generate_ai_prompt(kind: str) -> dict[str, Any] | None:
+    """Generate one fresh family-safe prompt through the Alpaca Proxy."""
+    if kind not in AI_PROMPT_KINDS:
+        return None
+    model = _party_llm_model()
+    if not model:
+        log.info("ai prompt %s skipped: set PARTY_LLM_MODEL or PROXY_HOME_MODEL", kind)
+        return None
+    timeout_s = _party_llm_number("PARTY_LLM_TIMEOUT_S", 30.0, 5.0, 120.0)
+    attempts = int(_party_llm_number("PARTY_LLM_ATTEMPTS", 2, 1, 3))
     payload = json.dumps(
         {
-            "model": os.getenv("PARTY_LLM_MODEL", "default"),
+            "model": model,
             "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
+                {"role": "system", "content": _AI_PROMPT_SYSTEM},
+                {"role": "user", "content": _AI_PROMPT_GUIDANCE[kind]},
             ],
+            "stream": False,
             "think": False,
             "temperature": 0.85,
-            "max_tokens": 260,
+            "max_tokens": 320,
+            "response_format": {"type": "json_object"},
         }
     ).encode("utf-8")
-    req = urllib.request.Request(
-        f"{PROXY_URL}/v1/chat/completions",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=3.5) as resp:
-            raw = json.loads(resp.read().decode("utf-8"))
-        content = (((raw.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
-        content = re.sub(r"<think>.*?</think>\s*", "", content, flags=re.S)
-        m = re.search(r"\{.*\}", content, flags=re.S)
-        if not m:
-            return None
-        parsed = json.loads(m.group(0))
-        prompt_str = _clean_text(parsed.get("prompt"), 220)
-        decoy_str = _clean_text(parsed.get("decoy"), 100)
-        if not prompt_str or not decoy_str:
-            return None
-        return {
-            "id": f"ai_{int(time.time() * 1000)}",
-            "kind": kind,
-            "prompt": prompt_str,
-            "decoy": decoy_str,
-            "bot_answers": [_clean_text(x, 100) for x in (parsed.get("bot_answers") or []) if _clean_text(x, 100)][:3],
-            "scripture_note": _clean_text(parsed.get("scripture_note"), 160) or "Colossians 4:6 - Let your speech always be gracious, seasoned with salt!",
-        }
-    except Exception:
-        return None
+    headers = {"Content-Type": "application/json", "x-request-source": "arcade/party"}
+    last_error = ""
+    for attempt in range(1, attempts + 1):
+        started = time.monotonic()
+        req = urllib.request.Request(f"{PROXY_URL}/v1/chat/completions", data=payload, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+            content = (((raw.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+            item = _ai_prompt_item(kind, content)
+            if item:
+                log.info("ai prompt %s ok model=%s attempt=%d in %.2fs", kind, model, attempt, time.monotonic() - started)
+                return item
+            last_error = "invalid JSON or incomplete prompt"
+        except urllib.error.HTTPError as exc:
+            last_error = f"HTTP {exc.code}"
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+        log.warning(
+            "ai prompt %s failed attempt %d/%d model=%s after %.2fs: %s",
+            kind, attempt, attempts, model, time.monotonic() - started, last_error,
+        )
+        if attempt < attempts and "timed out" not in last_error.lower() and "timeout" not in last_error.lower():
+            time.sleep(0.5 * attempt)
+    return None
 
 
 # --- Alpaca TTS (Kokoro-82M Neural Voices + OpenVoice V2 Voice Clones) ---

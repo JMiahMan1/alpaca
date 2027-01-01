@@ -156,7 +156,7 @@ _ON_THE_WAY = ("waiting", "checks", "needs a person", "reviewed again")
 
 
 class Landing:
-    def __init__(self, store: Store, send_back: SendBack, needs_person: Callable[[str, str], None],
+    def __init__(self, store: Store, send_back: SendBack, needs_person: Callable[[str, str, bool], None],
                  *, fetch: Fetch = read_github, address: Callable[[str], str] = push_address,
                  now: Callable[[], float] = time.time) -> None:
         self.store, self.send_back, self.needs_person = store, send_back, needs_person
@@ -343,18 +343,18 @@ class Landing:
             job_base = str(job.get("base_sha") or "")
             folder = self._folder(row)
             if not job_base or not folder:
-                self._stop(row, "it shares no history with the base: please look at it and merge it")
+                self._genuine_stop(row, "it shares no history with the base: please look at it and merge it")
                 return False
             try:
                 changed = git(folder, "diff", "--name-only", f"{job_base}..{sha}").splitlines()
             except GitError:
-                self._stop(row, "it shares no history with the base: please look at it and merge it")
+                self._genuine_stop(row, "it shares no history with the base: please look at it and merge it")
                 return False
         if not changed:
             self._done(row, base_sha, "it was already there")
             return False
         if any(name.startswith(_PROTECTED) for name in changed):
-            self._stop(row, "it changes the checks themselves (.github/workflows): please look at it and merge it")
+            self._genuine_stop(row, "it changes the checks themselves (.github/workflows): please look at it and merge it")
             return False
         if unrelated:
             patch = git(folder, "diff", "--binary", f"{job_base}..{sha}")
@@ -719,8 +719,16 @@ class Landing:
         self.send_back(dict(self.store.fetchone("SELECT * FROM jobs WHERE id=?", (row["job_id"],)) or {}), why, points)
 
     def _stop(self, row: dict[str, Any], why: str) -> None:
+        """An ordinary mechanical landing stop: the job fails recoverably and self-recovery retries it."""
+        self._set(row, "failed", why)
+        # Move the job itself to recoverable failed and emit FAILED so self_recovery
+        # can pick it up again; a landing row alone leaves the job stuck as done.
+        self.needs_person(row["job_id"], f"Approved, but it cannot land by itself: {why}", False)
+
+    def _genuine_stop(self, row: dict[str, Any], why: str) -> None:
+        """A safety or merge approval only a person can give: the job waits for them, not for a retry."""
         self._set(row, "needs a person", why)
-        self.needs_person(row["job_id"], f"Approved, but it cannot land by itself: {why}")
+        self.needs_person(row["job_id"], f"Approved, but it cannot land by itself: {why}", True)
 
 
 def _family(run: dict[str, Any]) -> str:

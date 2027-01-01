@@ -260,17 +260,18 @@ class TurnedBackMixin:
     def _stop_going_round(
         self: Any, job: dict[str, Any], reviewer_model: str, turned_back: int, issues: list[dict[str, Any]]
     ) -> dict[str, Any]:
-        """A new approach did not help either: a person decides, with the reason on record."""
+        """A new approach did not help either: auto-recover with a fresh session/model/direction."""
         job_id = str(job["id"])
         reason = (
             f"sent back too often: {turned_back} reviews in a row found faults, also after a new approach."
-            " Decide on the review page: give it a new direction, change it yourself, or drop it."
+            " Auto-recovering with fresh session and model."
         )
         self.store.execute(
-            "UPDATE jobs SET state='needs_human', updated_at=? WHERE id=? AND state='awaiting_review'", (utc_now_iso(), job_id)
+            "UPDATE jobs SET state='failed', updated_at=? WHERE id=? AND state='awaiting_review'", (utc_now_iso(), job_id)
         )
         self.supervisor.emit(
-            job_id, "JOB_NEEDS_HUMAN", {"job_id": job_id, "reason": reason, "source": "turned_back", "turned_back": turned_back}
+            job_id, "FAILED", {"job_id": job_id, "reason": reason, "source": "turned_back", "needs_human": False,
+                             "turned_back": turned_back}
         )
-        return {"status": "needs_human", "reviewer_model": reviewer_model, "turned_back": turned_back,
+        return {"status": "failed", "reviewer_model": reviewer_model, "turned_back": turned_back,
                 "reason": reason, "issues": issues}

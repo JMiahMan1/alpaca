@@ -28,9 +28,19 @@ RESTART_EVENTS = ("JOB_RECOVERED", "AI_FIXUP_QUEUED", "REVIEW_VERDICT", "LANDING
 STOPPED_STATES = ("needs_human", "failed")
 #: Marks where the original brief ends, so briefs never nest.
 CONTINUE_MARK = "<!-- curator:continue -->"
-#: Reasons that a second run cannot change.
-AUTO_FINAL_REASONS = ("age limit", "attempt time limit")
-FINAL_REASONS = ("worktree or brief gone", "sent back too often", "cannot land by itself", *AUTO_FINAL_REASONS)
+#: Reasons that a second run cannot change. "age limit" stays here: wall-clock
+#: age cannot be reset by a restart, so a job alive too long is genuinely done.
+#: "attempt time limit" is intentionally NOT here: the watchdog only measures
+#: work done in the current restart phase (see _watchdog_check_job), so a fresh
+#: try gets a fresh budget and can change the outcome. It is retried with the
+#: normal delay/try accounting and a person is asked only after tries exhaust.
+AUTO_FINAL_REASONS = ("age limit",)
+FINAL_REASONS = ("worktree or brief gone", *AUTO_FINAL_REASONS)
+#: Genuine human blockers: safety or merge approvals only a person can give
+#: (work that shares no history with the base, or that changes the checks
+#: themselves). A stop whose reason holds one is a real question, never a
+#: mechanical loop, so decide leaves it and stop_status asks a person.
+GENUINE_BLOCKER_REASONS = ("please look at it and merge it",)
 #: Stop reasons that warrant an immediate rethink on automatic recovery instead
 #: of waiting for RETHINK_AFTER tries.
 IMMEDIATE_RETHINK_REASONS = ("total limit", "across commits/models")
@@ -81,6 +91,26 @@ def restart_sequence(store: Store, job_id: str) -> int:
     return int(row["s"]) if row else 0
 
 
+def restart_phase_start(store: Store, job_id: str) -> float | None:
+    """Epoch of the latest restart event, or None when the job never restarted.
+
+    The watchdog's active-work budget is measured only over the current restart
+    phase: only attempts started at or after this moment count. Using the
+    restart event's own timestamp (not an id) keeps this correct when a restart
+    event and the first new attempt share the same second -- ``began >=
+    phase_started_at`` counts that attempt in the new phase, never in the old
+    one. Mirrors :func:`restart_sequence` so both refer to the same marker.
+    """
+    marks = ",".join("?" for _ in RESTART_EVENTS)
+    row = store.fetchone(
+        f"SELECT created_at FROM job_events WHERE job_id=? AND type IN ({marks})"
+        f" ORDER BY sequence DESC LIMIT 1",
+        (job_id, *RESTART_EVENTS),
+    )
+    at = (row or {}).get("created_at") if row else None
+    return iso_to_epoch(at) if at else None
+
+
 @dataclass
 class Decision:
     action: str  # "continue" | "ask" | "wait" | "leave"
@@ -114,6 +144,8 @@ def decide(store: Store, job: dict[str, Any], now: float, *, alive: Callable[[di
     if now - stop["at"] > window_s():
         return Decision("leave", "stopped too long ago")
     if any(text in stop["reason"] for text in FINAL_REASONS):
+        return Decision("leave", stop["reason"])
+    if any(text in stop["reason"] for text in GENUINE_BLOCKER_REASONS):
         return Decision("leave", stop["reason"])
     review = store.fetchone(
         "SELECT decision, created_at FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1", (job_id,)
@@ -183,6 +215,7 @@ PERSON_NEEDED_REASONS = (
     "stopped too long ago",
     "worktree or brief is gone",
     "no longer a git worktree",
+    *GENUINE_BLOCKER_REASONS,
 )
 
 

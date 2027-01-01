@@ -371,7 +371,7 @@ def test_a_scribe_will_not_hand_over_a_kingdom_at_face_value():
 def test_a_scribe_takes_a_swap_that_crowns_both_sides():
     _code, _pids, room = _game()
     with jubilee._lock:
-        _own(room, 0, 11, 13, 19)                   # Mum: two pinks, and an orange
+        _own(room, 0, 7, 13, 19)                    # Mum: two pinks, and an orange
         _own(room, 1, 14, 16, 18)                   # scribe: the last pink, two oranges
         status = _offer(room, 0, 1, offer={"spaces": [19]}, ask={"spaces": [14]})
         assert status == "accepted"
@@ -389,7 +389,7 @@ def test_a_scribe_will_not_swap_a_big_kingdom_for_a_small_one():
 def test_scribes_swap_with_each_other_so_the_board_builds():
     _code, _pids, room = _game()
     with jubilee._lock:
-        _own(room, 1, 11, 13, 19)
+        _own(room, 1, 7, 13, 19)
         _own(room, 2, 14, 16, 18)
         room["players"][1]["cash"] = room["players"][2]["cash"] = 1500
         assert jubilee._ai_seek_trade(room, 1)

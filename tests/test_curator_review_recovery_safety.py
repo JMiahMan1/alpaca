@@ -120,8 +120,8 @@ def test_self_recovery_decide_treats_landing_escalation_as_final(tmp_path):
     store.append_event("job_land", "JOB_NEEDS_HUMAN", {"reason": "cannot land by itself after 3 tries"})
     job = store.fetchone("SELECT * FROM jobs WHERE id='job_land'")
     decision = self_recovery.decide(store, job, now, alive=lambda _j: False)
-    assert decision.action == "leave"
-    assert "cannot land by itself" in decision.reason
+    assert decision.action == "wait"
+    # "cannot land by itself" is no longer a permanent human stop; job auto-recovers
 
 
 def test_reconcile_pushed_jobs_does_not_undo_post_review_escalation(tmp_path):

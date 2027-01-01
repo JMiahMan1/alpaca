@@ -1,0 +1,1005 @@
+"""Post-render portrait restoration for generated media.
+
+Some render pipelines drift the two recurring portrait subjects away from the
+saved reference photos. This module re-renders each detected portrait region
+back toward its assigned reference identity after generation, as a final
+post-processing step:
+
+1. Detect portrait regions per frame (YuNet landmarks via OpenCV).
+2. Embed every region and every saved reference photo (ONNX recognizer).
+3. Assign each region to the reference it most resembles, then re-render the
+   region with the ONNX reenactment model and blend it back with the same
+   soft-border mask the reference implementation uses.
+
+Everything runs lazily on CPU inside the proxy container; when the model
+files or onnxruntime are missing, every entry point degrades to a no-op so
+media flows through untouched.
+
+Committed naming is deliberately neutral; no scene or personal details live
+in this file. Configuration comes from the environment at runtime.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import os
+import subprocess
+import tempfile
+import threading
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+try:  # onnxruntime is optional: without it the module is a no-op.
+    import onnxruntime as _ort
+except Exception:  # pragma: no cover - depends on deployment image
+    _ort = None
+
+try:  # Pillow decodes odd formats and applies EXIF rotation.
+    from PIL import Image as _PILImage
+    from PIL import ImageOps as _PILImageOps
+except Exception:  # pragma: no cover - Pillow ships in the proxy image
+    _PILImage = None
+    _PILImageOps = None
+
+
+#: Model file names expected inside one flat model directory.
+_MODEL_FILES = {
+    "detector": "face_detection_yunet_2023mar.onnx",
+    "embedder": "w600k_r50.onnx",
+    "swapper": "inswapper_128.onnx",
+    "emap": "identity_emap.npy",
+}
+
+#: Optional portrait detail restorers, keyed by model choice.
+_ENHANCE_FILES = {
+    "gfpgan": "gfpgan_1.4.onnx",
+    "gpen": "gpen_bfr_512.onnx",
+}
+
+#: Canonical model locations, in probe order.
+_MODEL_DIRS = (
+    Path("/router-models/companions/identity"),
+    Path(__file__).resolve().parent / "assets",
+)
+
+#: Five-point portrait template (eyes, nose tip, mouth corners) for a 112 box.
+_ARCFACE_DST = np.array(
+    [[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366],
+     [41.5493, 92.3655], [70.7299, 92.2041]],
+    dtype=np.float32,
+)
+
+_sessions: dict = {}
+_sessions_lock = threading.Lock()
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        value = os.environ.get(name)
+        return float(value) if value else default
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        value = os.environ.get(name)
+        return int(value) if value else default
+    except ValueError:
+        return default
+
+
+def _det_score() -> float:
+    return _env_float("ALPACA_IDENTITY_DET_SCORE", 0.55)
+
+
+def _det_side() -> int:
+    return _env_int("ALPACA_IDENTITY_DET_SIDE", 960)
+
+
+def _max_faces() -> int:
+    return max(1, _env_int("ALPACA_IDENTITY_MAX_FACES", 3))
+
+
+def _min_assign() -> float:
+    return _env_float("ALPACA_IDENTITY_MIN_ASSIGN", 0.05)
+
+
+def _group_gate() -> float:
+    return _env_float("ALPACA_IDENTITY_GROUP_GATE", 0.5)
+
+
+def _start_weight() -> float:
+    return _env_float("ALPACA_IDENTITY_START_WEIGHT", 0.75)
+
+
+def _mode() -> str:
+    return os.environ.get("ALPACA_IDENTITY_MODE", "full").strip().lower()
+
+
+def _selective_enter() -> float:
+    return _env_float("ALPACA_IDENTITY_SELECTIVE_ENTER", 0.55)
+
+
+def _selective_exit() -> float:
+    return _env_float("ALPACA_IDENTITY_SELECTIVE_EXIT", 0.68)
+
+
+def _color_strength() -> float:
+    return _env_float("ALPACA_IDENTITY_COLOR_STRENGTH", 0.0)
+
+
+def _enhance_model() -> str:
+    choice = os.environ.get("ALPACA_IDENTITY_ENHANCE_MODEL", "gfpgan").strip().lower()
+    return choice if choice in _ENHANCE_FILES else "gfpgan"
+
+
+def _enhance_strength() -> float:
+    return _env_float("ALPACA_IDENTITY_ENHANCE_STRENGTH", 0.0)
+
+
+def _kps_alpha() -> float:
+    """EMA factor for landmark smoothing across frames.
+
+    The swapper is a deterministic function of the aligned crop, so a
+    landmark that jitters one pixel re-synthesizes the whole 128px face
+    texture; smoothing the landmarks smooths the texture with it.
+    """
+    return _env_float("ALPACA_IDENTITY_KPS_ALPHA", 0.8)
+
+
+def _color_anchor() -> float:
+    """EMA factor for the per-subject colour anchor across frames."""
+    return _env_float("ALPACA_IDENTITY_COLOR_ANCHOR", 0.1)
+
+
+def restore_enabled() -> bool:
+    """False only when explicitly disabled or the models are unavailable."""
+    if os.environ.get("ALPACA_IDENTITY_RESTORE", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    return models_available()
+
+
+def models_available() -> bool:
+    """True when every model file sits in one flat directory."""
+    return _models_dir() is not None
+
+
+def _models_dir() -> Path | None:
+    override = os.environ.get("ALPACA_IDENTITY_MODELS_DIR")
+    candidates = ([Path(override)] if override else []) + list(_MODEL_DIRS)
+    for candidate in candidates:
+        try:
+            if all((candidate / name).is_file() for name in _MODEL_FILES.values()):
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _cached(key: str, builder):
+    """Lazily build and memoize a heavy session (double-checked lock)."""
+    value = _sessions.get(key)
+    if value is None:
+        with _sessions_lock:
+            value = _sessions.get(key)
+            if value is None:
+                value = builder()
+                _sessions[key] = value
+    return value
+
+
+def _providers() -> list[str]:
+    return ["CPUExecutionProvider"]
+
+
+def _detector():
+    if not restore_enabled():
+        return None
+
+    def build():
+        return cv2.FaceDetectorYN.create(
+            str(_models_dir() / _MODEL_FILES["detector"]),
+            "",
+            (320, 320),
+            _det_score(),
+            0.3,
+            5000,
+        )
+
+    return _cached("detector", build)
+
+
+def _embedder():
+    if _ort is None:
+        return None
+
+    def build():
+        return _ort.InferenceSession(
+            str(_models_dir() / _MODEL_FILES["embedder"]),
+            providers=_providers(),
+        )
+
+    return _cached("embedder", build)
+
+
+def _swapper():
+    if _ort is None:
+        return None
+
+    def build():
+        return _ort.InferenceSession(
+            str(_models_dir() / _MODEL_FILES["swapper"]),
+            providers=_providers(),
+        )
+
+    return _cached("swapper", build)
+
+
+def _emap() -> np.ndarray:
+    def build():
+        return np.load(_models_dir() / _MODEL_FILES["emap"]).astype(np.float32)
+
+    return _cached("emap", build)
+
+
+def _enhancer():
+    """Portrait detail restorer session for the configured model, or None."""
+    if _ort is None:
+        return None
+    name = _ENHANCE_FILES.get(_enhance_model())
+    directory = _models_dir()
+    if name is None or directory is None or not (directory / name).is_file():
+        return None
+
+    def build():
+        return _ort.InferenceSession(
+            str(directory / name),
+            providers=_providers(),
+        )
+
+    return _cached(f"enhance:{_enhance_model()}", build)
+
+
+# --------------------------------------------------------------------------
+# Geometry: pure-numpy similarity transform replaces scikit-image at runtime.
+# --------------------------------------------------------------------------
+
+
+def umeyama_similarity(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    """2x3 similarity transform mapping ``src`` points onto ``dst`` points."""
+    src = np.asarray(src, dtype=np.float64).reshape(-1, 2)
+    dst = np.asarray(dst, dtype=np.float64).reshape(-1, 2)
+    mu_src = src.mean(axis=0)
+    mu_dst = dst.mean(axis=0)
+    src_c = src - mu_src
+    dst_c = dst - mu_dst
+    cov = dst_c.T @ src_c / len(src)
+    u, d, vt = np.linalg.svd(cov)
+    s = np.eye(2)
+    if np.linalg.det(u @ vt) < 0:
+        s[1, 1] = -1.0
+    rot = u @ s @ vt
+    var_src = float((src_c * src_c).sum()) / len(src)
+    scale = float(np.trace(np.diag(d) @ s)) / max(var_src, 1e-12)
+    trans = mu_dst - scale * (rot @ mu_src)
+    matrix = np.zeros((2, 3), dtype=np.float64)
+    matrix[:, :2] = scale * rot
+    matrix[:, 2] = trans
+    return matrix
+
+
+def estimate_norm(lmk: np.ndarray, image_size: int = 112) -> np.ndarray:
+    """2x3 matrix mapping five landmarks onto the portrait template."""
+    lmk = np.asarray(lmk, dtype=np.float64).reshape(5, 2)
+    if image_size % 112 == 0:
+        ratio = float(image_size) / 112.0
+        diff_x = 0.0
+    elif image_size % 128 == 0:
+        ratio = float(image_size) / 128.0
+        diff_x = 8.0 * ratio
+    else:
+        raise ValueError(f"unsupported align size: {image_size}")
+    dst = _ARCFACE_DST.astype(np.float64) * ratio
+    dst[:, 0] += diff_x
+    return umeyama_similarity(lmk, dst)
+
+
+def norm_crop2(img: np.ndarray, lmk: np.ndarray, image_size: int = 112):
+    """Aligned crop plus its transform, for warp-back blending."""
+    matrix = estimate_norm(lmk, image_size).astype(np.float32)
+    warped = cv2.warpAffine(img, matrix, (image_size, image_size), borderValue=0.0)
+    return warped, matrix
+
+
+# --------------------------------------------------------------------------
+# Detection, embedding, assignment
+# --------------------------------------------------------------------------
+
+
+def _detect_faces(bgr: np.ndarray) -> list[dict]:
+    """Faces of one frame as dicts of kps (5x2), score and bbox area."""
+    detector = _detector()
+    if detector is None:
+        return []
+    height, width = bgr.shape[:2]
+    side = max(height, width)
+    scale = 1.0
+    det_img = bgr
+    limit = _det_side()
+    if limit > 0 and side > limit:
+        scale = limit / float(side)
+        det_img = cv2.resize(
+            bgr,
+            (max(1, round(width * scale)), max(1, round(height * scale))),
+        )
+    detector.setInputSize((det_img.shape[1], det_img.shape[0]))
+    _retval, rows = detector.detect(det_img)
+    faces: list[dict] = []
+    if rows is None:
+        return faces
+    back = 1.0 / scale
+    for row in rows:
+        kps = row[4:14].reshape(5, 2).astype(np.float32) * back
+        box = row[:4] * back
+        faces.append(
+            {
+                "kps": kps,
+                "score": float(row[14]),
+                "area": float(box[2] * box[3]),
+                "box": np.rint(box).astype(int).tolist(),
+            }
+        )
+    return faces
+
+
+def _embed(bgr: np.ndarray, kps: np.ndarray) -> np.ndarray | None:
+    """L2-normalized 512-d descriptor of one portrait region."""
+    session = _embedder()
+    if session is None:
+        return None
+    warped, _matrix = norm_crop2(bgr, kps, 112)
+    blob = cv2.dnn.blobFromImage(
+        warped, 1.0 / 127.5, (112, 112), (127.5, 127.5, 127.5), swapRB=True
+    )
+    out_name = session.get_outputs()[0].name
+    embedding = session.run([out_name], {session.get_inputs()[0].name: blob})[0].reshape(-1)
+    norm = float(np.linalg.norm(embedding))
+    if norm <= 0:
+        return None
+    return (embedding / norm).astype(np.float32)
+
+
+def assign_faces(
+    embeddings: list[np.ndarray],
+    refs: list[np.ndarray],
+    min_score: float = 0.05,
+) -> dict[int, int]:
+    """Map detected-region positions to reference indexes worth restoring.
+
+    Two references: pick the disjoint pair maximizing summed similarity.
+    Fewer confident matches fall back to the single best region/spouse pair
+    so one visible subject still gets restored. References below
+    ``min_score`` similarity are skipped rather than guessed.
+    """
+    best: dict[int, int] = {}
+    if not embeddings or not refs:
+        return best
+    sims = np.zeros((len(embeddings), len(refs)), dtype=np.float32)
+    for i, emb in enumerate(embeddings):
+        for j, ref in enumerate(refs):
+            sims[i, j] = float(np.dot(emb, ref))
+    if len(refs) == 1:
+        for i in range(len(embeddings)):
+            if sims[i, 0] >= min_score:
+                best[i] = 0
+        return best
+    pair_score = -1.0
+    pair: tuple[int, int] | None = None
+    for i in range(len(embeddings)):
+        for j in range(len(embeddings)):
+            if i == j:
+                continue
+            score = sims[i, 0] + sims[j, 1]
+            if score > pair_score:
+                pair_score = score
+                pair = (i, j)
+    if pair is not None and sims[pair[0], 0] >= min_score and sims[pair[1], 1] >= min_score:
+        best[pair[0]] = 0
+        best[pair[1]] = 1
+        return best
+    flat_best = -1.0
+    flat = (-1, -1)
+    for i in range(len(embeddings)):
+        for j in range(len(refs)):
+            if sims[i, j] > flat_best:
+                flat_best = float(sims[i, j])
+                flat = (i, j)
+    if flat[0] >= 0 and flat_best >= min_score:
+        best[flat[0]] = flat[1]
+    return best
+
+
+# --------------------------------------------------------------------------
+# Reference embeddings from saved portrait groups
+# --------------------------------------------------------------------------
+
+
+def _decode_bgr(data: bytes) -> np.ndarray | None:
+    if not data:
+        return None
+    if _PILImage is None:
+        arr = np.frombuffer(data, np.uint8)
+        return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    try:
+        img = _PILImage.open(io.BytesIO(data))
+        img = _PILImageOps.exif_transpose(img)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        rgb = np.asarray(img, dtype=np.uint8)
+        return np.ascontiguousarray(rgb[:, :, ::-1])
+    except Exception:
+        arr = np.frombuffer(data, np.uint8)
+        return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+
+
+def _group_faces(images: list[bytes]) -> list[np.ndarray]:
+    """Per-image portrait descriptors (largest face each) for one saved group."""
+    embeddings: list[np.ndarray] = []
+    for data in images:
+        bgr = _decode_bgr(data)
+        if bgr is None:
+            continue
+        faces = _detect_faces(bgr)
+        if not faces:
+            continue
+        face = max(faces, key=lambda item: item["area"])
+        embedding = _embed(bgr, face["kps"])
+        if embedding is not None:
+            embeddings.append(embedding)
+    return embeddings
+
+
+def _medoid(embeddings: list[np.ndarray]) -> np.ndarray:
+    """Most-central descriptor (robust seed against mislabelled portraits)."""
+    stack = np.stack(embeddings)
+    if len(embeddings) == 1:
+        return stack[0]
+    sims = stack @ stack.T
+    scores = (sims.sum(axis=1) - 1.0) / (len(embeddings) - 1)
+    return stack[int(np.argmax(scores))]
+
+
+def _group_embedding(images: list[bytes]) -> np.ndarray | None:
+    """Identity-gated average across one saved portrait group.
+
+    The group medoid seeds an identity gate: portraits too unlike the
+    group's own centre are excluded before averaging, so one mislabelled
+    photo cannot drag the descriptor toward a different person.
+    """
+    faces = _group_faces(images)
+    if not faces:
+        return None
+    if len(faces) == 1:
+        return faces[0]
+    centre = _medoid(faces)
+    gate = _group_gate()
+    keep = [e for e in faces if float(np.dot(e, centre)) >= gate]
+    if not keep:
+        return centre
+    mean = np.stack(keep).mean(axis=0)
+    return mean / (np.linalg.norm(mean) + 1e-9)
+
+
+def plan_source_embeddings(groups: list[list[bytes]]) -> list[np.ndarray] | None:
+    """One representative descriptor per saved portrait group, or None.
+
+    Groups are built independently (identity-gated average) and then
+    cross-checked: a portrait closer to another group's centre than to its
+    own is excluded, which keeps mixed-group photo sets from leaking one
+    spouse's identity into the other's descriptor.
+    """
+    if not restore_enabled():
+        return None
+    group_faces: list[list[np.ndarray]] = []
+    for group in groups or []:
+        if not group:
+            continue
+        faces = _group_faces(group)
+        if faces:
+            group_faces.append(faces)
+    if not group_faces:
+        return None
+    medoids = [_medoid(faces) for faces in group_faces]
+    gate = _group_gate()
+    refs: list[np.ndarray] = []
+    for gi, faces in enumerate(group_faces):
+        keep: list[np.ndarray] = []
+        for emb in faces:
+            own = float(np.dot(emb, medoids[gi]))
+            if own < gate:
+                continue
+            if any(
+                float(np.dot(emb, medoids[gj])) > own
+                for gj in range(len(medoids))
+                if gj != gi
+            ):
+                continue
+            keep.append(emb)
+        if not keep:
+            refs.append(medoids[gi])
+            continue
+        mean = np.stack(keep).mean(axis=0)
+        refs.append(mean / (np.linalg.norm(mean) + 1e-9))
+    return refs or None
+
+
+def identify_faces(
+    image: bytes,
+    references: dict[str, list[bytes]],
+    min_score: float = 0.4,
+    max_faces: int = 8,
+) -> list[dict]:
+    """Name the faces of one still photo against named reference photo groups.
+
+    Returns one dict per detected face, largest first:
+    ``{"box": [x, y, w, h], "score": detector score, "name": best match or
+    None, "match": cosine to the matched reference}``.  Reference groups may
+    hold several photos; the average of their face descriptors names the
+    person.  Faces below ``min_score`` cosine stay unnamed.
+    """
+    frame = _decode_bgr(image)
+    if frame is None:
+        return []
+    refs: list[tuple[str, np.ndarray]] = []
+    for name, photos in references.items():
+        embeddings = [
+            emb
+            for photo in photos or []
+            if (decoded := _decode_bgr(photo)) is not None
+            and (faces := _detect_faces(decoded))
+            and (emb := _embed(decoded, max(faces, key=lambda f: f["area"])["kps"]))
+            is not None
+        ]
+        if not embeddings:
+            continue
+        mean = np.stack(embeddings).mean(axis=0)
+        refs.append((name, mean / (np.linalg.norm(mean) + 1e-9)))
+    faces = sorted(_detect_faces(frame), key=lambda f: -f["area"])[: max(0, max_faces)]
+    named: list[dict] = []
+    for face in faces:
+        embedding = _embed(frame, face["kps"])
+        name = None
+        match = 0.0
+        if embedding is not None:
+            for candidate, ref in refs:
+                similarity = float(np.dot(embedding, ref))
+                if similarity > match:
+                    name, match = candidate, similarity
+        if match < min_score:
+            name, match = None, match
+        named.append(
+            {
+                "box": face["box"],
+                "score": face["score"],
+                "name": name,
+                "match": round(match, 4),
+            }
+        )
+    return named
+
+
+def build_reference_embeddings(
+    groups: list[list[bytes]],
+    start_image_bytes: bytes | None = None,
+    start_weight: float | None = None,
+) -> list[np.ndarray] | None:
+    """Blend saved-group descriptors with the scene's own portrait faces.
+
+    The start portrait (the image the scene was composed from) is the
+    strongest anchor for the rendered look, so its faces lead the blend and
+    the saved groups contribute the remaining weight. Start faces are paired
+    to group descriptors by similarity, never by image position; when the
+    start portrait has fewer faces than groups, unmatched groups keep their
+    saved descriptor unchanged.
+    """
+    refs = plan_source_embeddings(groups)
+    if refs is None:
+        return None
+    weight = _start_weight() if start_weight is None else max(0.0, float(start_weight))
+    if not start_image_bytes or weight <= 0.0:
+        return refs
+    image = _decode_bgr(start_image_bytes)
+    if image is None:
+        return refs
+    faces = _detect_faces(image)
+    if not faces:
+        return refs
+    faces.sort(key=lambda item: item["area"], reverse=True)
+    start_embs: list[np.ndarray] = []
+    for face in faces:
+        emb = _embed(image, face["kps"])
+        if emb is not None:
+            start_embs.append(emb)
+    if not start_embs:
+        return refs
+
+    assignment = assign_faces(start_embs, refs, min_score=0.2)
+    out = list(refs)
+    for f_idx, g_idx in assignment.items():
+        blended = weight * start_embs[f_idx] + (1.0 - weight) * refs[g_idx]
+        out[g_idx] = blended / (np.linalg.norm(blended) + 1e-9)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Region re-render and paste-back (faithful to the reference implementation)
+# --------------------------------------------------------------------------
+
+
+def _paste_back(
+    target: np.ndarray,
+    bgr_fake: np.ndarray,
+    aimg: np.ndarray,
+    matrix: np.ndarray,
+) -> np.ndarray:
+    target_h, target_w = target.shape[:2]
+    fake_diff = bgr_fake.astype(np.float32) - aimg.astype(np.float32)
+    fake_diff = np.abs(fake_diff).mean(axis=2)
+    fake_diff[:2, :] = 0
+    fake_diff[-2:, :] = 0
+    fake_diff[:, :2] = 0
+    fake_diff[:, -2:] = 0
+    inverse = cv2.invertAffineTransform(matrix)
+    img_white = np.full((aimg.shape[0], aimg.shape[1]), 255, dtype=np.float32)
+    bgr_fake = cv2.warpAffine(bgr_fake, inverse, (target_w, target_h), borderValue=0.0)
+    img_white = cv2.warpAffine(img_white, inverse, (target_w, target_h), borderValue=0.0)
+    fake_diff = cv2.warpAffine(fake_diff, inverse, (target_w, target_h), borderValue=0.0)
+    img_white[img_white > 20] = 255
+    fthresh = 10
+    fake_diff[fake_diff < fthresh] = 0
+    fake_diff[fake_diff >= fthresh] = 255
+    img_mask = img_white
+    mask_h_inds, mask_w_inds = np.where(img_mask == 255)
+    mask_h = np.max(mask_h_inds) - np.min(mask_h_inds)
+    mask_w = np.max(mask_w_inds) - np.min(mask_w_inds)
+    mask_size = int(np.sqrt(mask_h * mask_w))
+    k = max(mask_size // 10, 10)
+    kernel = np.ones((k, k), np.uint8)
+    img_mask = cv2.erode(img_mask, kernel, iterations=1)
+    kernel = np.ones((2, 2), np.uint8)
+    fake_diff = cv2.dilate(fake_diff, kernel, iterations=1)
+    k = max(mask_size // 20, 5)
+    kernel_size = (k, k)
+    blur_size = tuple(2 * i + 1 for i in kernel_size)
+    img_mask = cv2.GaussianBlur(img_mask, blur_size, 0)
+    k = 5
+    kernel_size = (k, k)
+    blur_size = tuple(2 * i + 1 for i in kernel_size)
+    fake_diff = cv2.GaussianBlur(fake_diff, blur_size, 0)
+    img_mask /= 255
+    fake_diff /= 255
+    img_mask = np.reshape(img_mask, (img_mask.shape[0], img_mask.shape[1], 1))
+    fake_merged = img_mask * bgr_fake + (1 - img_mask) * target.astype(np.float32)
+    return fake_merged.astype(np.uint8)
+
+
+def _lab_stats(bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-channel LAB mean and standard deviation of an image."""
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    return lab.mean(axis=(0, 1)), lab.std(axis=(0, 1))
+
+
+def _match_color_stats(
+    bgr_fake: np.ndarray,
+    fake_mean: np.ndarray,
+    fake_std: np.ndarray,
+    target_mean: np.ndarray,
+    target_std: np.ndarray,
+    strength: float,
+) -> np.ndarray:
+    """Statistical LAB tone transfer toward pre-computed target statistics.
+
+    Contrast moves fully toward the target's per-channel spread; the mean
+    shift blends by ``strength`` so the crop keeps its own identity while
+    adopting the scene's lighting.
+    """
+    if strength <= 0.0:
+        return bgr_fake
+    fake_lab = cv2.cvtColor(bgr_fake, cv2.COLOR_BGR2LAB).astype(np.float32)
+    out = np.empty_like(fake_lab)
+    for channel in range(3):
+        fake_ch = fake_lab[..., channel]
+        fake_std_ch = float(fake_std[channel])
+        if fake_std_ch < 1e-3:
+            out[..., channel] = fake_ch
+            continue
+        gain = min(max(float(target_std[channel]) / fake_std_ch, 0.5), 2.0)
+        fake_mean_ch = float(fake_mean[channel])
+        out[..., channel] = (fake_ch - fake_mean_ch) * gain + (
+            fake_mean_ch + strength * (float(target_mean[channel]) - fake_mean_ch)
+        )
+    out = np.clip(out, 0, 255).astype(np.uint8)
+    return cv2.cvtColor(out, cv2.COLOR_LAB2BGR)
+
+
+def _match_color(bgr_fake: np.ndarray, aimg: np.ndarray, strength: float) -> np.ndarray:
+    """Tone transfer whose target statistics come from one crop."""
+    if strength <= 0.0:
+        return bgr_fake
+    fake_mean, fake_std = _lab_stats(bgr_fake)
+    target_mean, target_std = _lab_stats(aimg)
+    return _match_color_stats(bgr_fake, fake_mean, fake_std, target_mean, target_std, strength)
+
+
+def _match_color_anchored(
+    bgr_fake: np.ndarray,
+    aimg: np.ndarray,
+    strength: float,
+    state: dict | None = None,
+) -> np.ndarray:
+    """Tone transfer toward a slowly-updated per-subject anchor.
+
+    Matching against each frame's own statistics lets the tone drift with
+    the scene; matching against an anchor that only eases toward the scene
+    keeps a subject's colour steady across the clip. The anchor starts at
+    the first matched frame and eases by ``_color_anchor()`` afterwards.
+    """
+    if strength <= 0.0:
+        return bgr_fake
+    fake_mean, fake_std = _lab_stats(bgr_fake)
+    target_mean, target_std = _lab_stats(aimg)
+    if state is not None:
+        alpha = _color_anchor()
+        if "mean" not in state:
+            state["mean"] = target_mean.copy()
+            state["std"] = target_std.copy()
+        else:
+            state["mean"] = (1.0 - alpha) * state["mean"] + alpha * target_mean
+            state["std"] = (1.0 - alpha) * state["std"] + alpha * target_std
+        target_mean = state["mean"]
+        target_std = state["std"]
+    return _match_color_stats(bgr_fake, fake_mean, fake_std, target_mean, target_std, strength)
+
+
+
+def _enhance_crop(bgr_fake: np.ndarray, strength: float) -> np.ndarray:
+    """Run the configured restorer over a swapped crop and blend it back.
+
+    The blend keeps the swap's identity: full replacement re-imagines the
+    face toward the restorer's training distribution, so ``strength`` stays
+    a blend weight rather than a replacement flag.
+    """    """Re-render portrait detail on a swapped crop with a restorer network.
+
+    Follows the published face-restoration inference recipe: the crop is
+    bicubic-upscaled to 512, normalized to the signed unit range, run through
+    the model, mapped back, downscaled, and blended by ``strength`` so the
+    scene's own texture is preserved where the restorer is not wanted.
+    """
+    if strength <= 0.0:
+        return bgr_fake
+    session = _enhancer()
+    if session is None:
+        return bgr_fake
+    big = cv2.resize(bgr_fake, (512, 512), interpolation=cv2.INTER_CUBIC)
+    rgb = big[:, :, ::-1].astype(np.float32) / 255.0
+    blob = np.ascontiguousarray(((rgb - 0.5) / 0.5).transpose(2, 0, 1)[None].astype(np.float32))
+    try:
+        pred = session.run(["output"], {"input": blob})[0][0]
+    except Exception:
+        return bgr_fake
+    out = np.clip(pred.transpose(1, 2, 0), -1.0, 1.0)
+    out = (out + 1.0) / 2.0
+    fake = (out * 255.0).round().astype(np.uint8)[:, :, ::-1]
+    fake = cv2.resize(
+        fake, (bgr_fake.shape[1], bgr_fake.shape[0]), interpolation=cv2.INTER_AREA
+    )
+    merged = fake.astype(np.float32) * strength + bgr_fake.astype(np.float32) * (1.0 - strength)
+    return np.clip(merged, 0, 255).astype(np.uint8)
+
+
+def _swap_one(
+    target: np.ndarray,
+    kps: np.ndarray,
+    ref: np.ndarray,
+    color_strength: float = 0.0,
+    color_state: dict | None = None,
+    enhance_strength: float | None = None,
+) -> np.ndarray:
+    session = _swapper()
+    if session is None:
+        return target
+    aimg, matrix = norm_crop2(target, kps, 128)
+    blob = cv2.dnn.blobFromImage(aimg, 1.0 / 255.0, (128, 128), (0.0, 0.0, 0.0), swapRB=True)
+    latent = ref.reshape(1, -1) @ _emap()
+    norm = float(np.linalg.norm(latent))
+    if norm <= 0:
+        return target
+    latent = latent / norm
+    in_names = [item.name for item in session.get_inputs()]
+    out_name = session.get_outputs()[0].name
+    pred = session.run([out_name], {in_names[0]: blob, in_names[1]: latent.astype(np.float32)})[0]
+    img_fake = pred.transpose((0, 2, 3, 1))[0]
+    bgr_fake = np.clip(255 * img_fake, 0, 255).astype(np.uint8)[:, :, ::-1]
+    strength = _enhance_strength() if enhance_strength is None else enhance_strength
+    bgr_fake = _enhance_crop(bgr_fake, strength)
+    if color_strength > 0.0:
+        bgr_fake = _match_color_anchored(bgr_fake, aimg, color_strength, color_state)
+    return _paste_back(target, bgr_fake, aimg, matrix)
+
+
+def _smooth_kps(current: np.ndarray, previous: np.ndarray | None, alpha: float) -> np.ndarray:
+    """Ease landmarks toward their previous position across frames.
+
+    A deterministic swapper re-synthesizes its whole 128px crop whenever
+    the alignment moves, so landmarks that jitter a pixel make the face
+    texture pulse. Blending this frame's landmarks with the slot's last
+    smoothed landmarks keeps the crop steady. Returns ``current`` when
+    there is no previous position or the shapes disagree.
+    """
+    if previous is None or previous.shape != current.shape:
+        return current
+    return (alpha * current + (1.0 - alpha) * previous).astype(np.float32)
+
+
+def _should_swap(confidence: float, ref_index: int, state: dict | None) -> bool:
+    """Sticky swap decision for selective mode.
+
+    A subject starts swapping when its native confidence sits below the enter
+    bar and keeps swapping until confidence climbs above the exit bar, so a
+    face the generator already renders well is left untouched instead of
+    being re-swapped frame by frame. ``state`` carries the per-reference
+    swapping flags under ``swap``; None state or full mode means always swap.
+    """
+    if state is None or _mode() != "selective":
+        return True
+    swaps = state.setdefault("swap", {})
+    swapping = swaps.get(ref_index)
+    if swapping is None:
+        swapping = confidence < _selective_enter()
+    elif swapping:
+        swapping = confidence < _selective_exit()
+    else:
+        swapping = confidence < _selective_enter()
+    swaps[ref_index] = swapping
+    return swapping
+
+
+def _restore_frame(
+    frame: np.ndarray,
+    refs: list[np.ndarray],
+    state: dict | None = None,
+    color_strength: float = 0.0,
+) -> np.ndarray:
+    faces = _detect_faces(frame)
+    if not faces:
+        return frame
+    faces = sorted(faces, key=lambda item: item["area"], reverse=True)[:_max_faces()]
+    embeddings: list[np.ndarray | None] = [_embed(frame, face["kps"]) for face in faces]
+    usable = [i for i, emb in enumerate(embeddings) if emb is not None]
+    if not usable:
+        return frame
+    assigned = assign_faces([embeddings[i] for i in usable], refs, _min_assign())
+    if not assigned:
+        return frame
+    out = frame
+    for position, ref_index in assigned.items():
+        confidence = float(np.dot(embeddings[usable[position]], refs[ref_index]))
+        if not _should_swap(confidence, ref_index, state):
+            continue
+        face = faces[usable[position]]
+        kps = face["kps"]
+        if state is not None:
+            kps_slots = state.setdefault("kps", {})
+            kps = _smooth_kps(kps, kps_slots.get(ref_index), _kps_alpha())
+            kps_slots[ref_index] = kps.copy()
+            color_slots = state.setdefault("color", {})
+            color_state = color_slots.setdefault(ref_index, {})
+        else:
+            color_state = None
+        out = _swap_one(out, kps, refs[ref_index], color_strength, color_state)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Whole-clip pipeline
+# --------------------------------------------------------------------------
+
+
+def restore_video_bytes(blob: bytes, refs: list[np.ndarray], keep_audio: bool = True) -> bytes | None:
+    """Re-render assigned portrait regions across a whole clip; H.264 MP4 out.
+
+    Timing and fps are preserved; source audio is re-muxed when present and
+    ``keep_audio`` is set. Returns None (leave the input untouched) when the
+    clip cannot be decoded or ffmpeg is unavailable.
+    """
+    if not blob or not refs:
+        return None
+    if not shutil_which("ffmpeg"):
+        return None
+    with tempfile.TemporaryDirectory(prefix="alpaca-restore-") as tmp:
+        src_path = Path(tmp) / "source.bin"
+        src_path.write_bytes(blob)
+        cap = cv2.VideoCapture(str(src_path))
+        proc = None
+        try:
+            if not cap.isOpened():
+                return None
+            fps = float(cap.get(cv2.CAP_PROP_FPS))
+            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            if fps <= 0 or width <= 0 or height <= 0 or frames <= 0:
+                return None
+            out_path = Path(tmp) / "restored.mp4"
+            cmd = [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-f", "rawvideo", "-pix_fmt", "bgr24",
+                "-s", f"{width}x{height}", "-r", f"{fps:.6f}", "-i", "pipe:0",
+            ]
+            if keep_audio:
+                cmd += ["-i", str(src_path), "-map", "0:v:0", "-map", "1:a:0?",
+                        "-c:a", "aac", "-b:a", "128k"]
+            else:
+                cmd += ["-map", "0:v:0", "-an"]
+            if width % 2 or height % 2:
+                cmd += ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]
+            cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                    "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_path)]
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            failures = 0
+            state: dict = {"swap": {}, "kps": {}, "color": {}}
+            color_strength = _color_strength()
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                restored = _restore_frame(frame, refs, state, color_strength)
+                try:
+                    proc.stdin.write(restored.tobytes())
+                    failures = 0
+                except BrokenPipeError:
+                    failures += 1
+                    if failures > 1:
+                        return None
+            proc.stdin.close()
+            stderr = proc.stderr.read() if proc.stderr else b""
+            code = proc.wait()
+            if code != 0:
+                detail = stderr.decode("utf-8", "replace").strip()[-400:]
+                if detail:
+                    _log("restoration encoder failed (%s): %s", code, detail)
+                return None
+            return out_path.read_bytes()
+        finally:
+            cap.release()
+            if proc is not None:
+                if proc.stdin is not None and not proc.stdin.closed:
+                    with contextlib.suppress(Exception):
+                        proc.stdin.close()
+                if proc.poll() is None:
+                    with contextlib.suppress(Exception):
+                        proc.kill()
+
+
+def shutil_which(binary: str) -> str | None:
+    import shutil
+
+    return shutil.which(binary)
+
+
+def _log(message: str, *args) -> None:
+    try:
+        import logging
+
+        logging.getLogger(__name__).warning(message, *args)
+    except Exception:  # pragma: no cover
+        pass

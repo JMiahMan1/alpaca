@@ -79,7 +79,7 @@ from .router import (
 )
 from .scheduler import JobView, LaneScheduler, LeaseManager, urgency
 from .scoring import job_track_record, local_is_faster, loop_record
-from .self_recovery import restart_sequence
+from .self_recovery import restart_phase_start, restart_sequence
 from .session_notes import NOTES_DIR, notes_reminder, write_session_notes
 from .sessions import interrupt_active_in_worktree, list_sessions, verify_no_writer
 from .store import (
@@ -2225,6 +2225,16 @@ class Supervisor:
         # A continued or sent-back job starts its counts again: with the old
         # ones it would be stopped at once for what the last run did.
         since = restart_sequence(self.store, job_id)
+        # Phase boundary: the moment of the latest restart event
+        # (JOB_RECOVERED, AI_FIXUP_QUEUED, REVIEW_VERDICT,
+        # LANDING_FIXUP_QUEUED). The active-work budget is measured only over
+        # the current restart phase, so effort spent before this marker was
+        # already budgeted in the phase that produced the stop and must not
+        # burn the new phase's budget. Using the restart event's own timestamp
+        # (not an id) keeps this right when a restart event and the first new
+        # attempt share the same second: ``began >= phase_started_at`` counts
+        # that attempt in the new phase, never in the old one.
+        phase_started_at = restart_phase_start(self.store, job_id)
 
         attempts = self.store.fetchall(
             "SELECT id, started_at, ended_at, error_class FROM attempts WHERE job_id=? ORDER BY started_at ASC",
@@ -2233,8 +2243,12 @@ class Supervisor:
         attempt_work_s = 0.0
         for attempt in attempts:
             began = iso_to_epoch(attempt.get("started_at"))
+            if began is None or (phase_started_at is not None and began < phase_started_at):
+                # Not started yet, or belongs to an earlier phase: its work was
+                # already measured before the restart and is not counted again.
+                continue
             ended = iso_to_epoch(attempt.get("ended_at")) if attempt.get("ended_at") else now
-            if began and ended and ended > began:
+            if ended and ended > began:
                 attempt_work_s += ended - began
         attempt_count = len(attempts) if not since else len(self.store.fetchall(
             "SELECT 1 FROM job_events WHERE job_id=? AND type='ATTEMPT_STARTED' AND sequence>?", (job_id, since)
@@ -2262,18 +2276,26 @@ class Supervisor:
             " AND sequence>? ORDER BY sequence ASC",
             (job_id, since),
         )
+        # Verification-failure accounting is scoped to the current restart
+        # phase like every other counter here: ``since`` is the sequence of the
+        # latest restart event (JOB_RECOVERED, AI_FIXUP_QUEUED, REVIEW_VERDICT,
+        # LANDING_FIXUP_QUEUED), so a recovered job gets a genuinely fresh
+        # verification budget instead of being re-stopped a minute later for
+        # failures the last phase already paid for. Each event is one distinct
+        # failed check, not one counted twice: VERIFY_FIXUP is a failed check
+        # the session was told to fix and kept going (capped by
+        # MAX_VERIFY_FIXUPS per route run), VERIFICATION_FAILED is a failed
+        # check that ended the route's turn; no path emits both for the same
+        # check. Runaway protection across phases is CURATOR_MAX_RECOVERIES:
+        # after that many automatic recoveries a person is asked (see
+        # self_recovery.decide), so a job cannot loop through fresh budgets
+        # forever.
         total_verif_row = self.store.fetchone(
             "SELECT COUNT(*) AS n FROM job_events WHERE job_id=?"
             " AND type IN ('VERIFICATION_FAILED', 'VERIFY_FIXUP') AND sequence>?",
             (job_id, since),
         ) or {"n": 0}
         total_verification_failures = int(total_verif_row["n"])
-        hard_verif_row = self.store.fetchone(
-            "SELECT COUNT(*) AS n FROM job_events WHERE job_id=?"
-            " AND type IN ('VERIFICATION_FAILED', 'VERIFY_FIXUP')",
-            (job_id,),
-        ) or {"n": 0}
-        hard_verification_failures = int(hard_verif_row["n"])
         newest_attempt = self.store.fetchone(
             "SELECT payload_json FROM job_events WHERE job_id=? AND type='ATTEMPT_STARTED' ORDER BY sequence DESC LIMIT 1",
             (job_id,),
@@ -2365,11 +2387,6 @@ class Supervisor:
                     f"verification failed {total_verification_failures} times across commits/models"
                     f" (limit {cfg.get('max_verification_failures_total', 10)})"
                 )
-            if hard_verification_failures >= cfg.get("max_verification_failures_total", 10):
-                reasons.append(
-                    f"verification failed {hard_verification_failures} times across this job"
-                    f" (limit {cfg.get('max_verification_failures_total', 10)})"
-                )
             if attempt_work_s >= cfg.get("max_job_age_s", 3600):
                 reasons.append(
                     f"attempt time limit: worked for {int(attempt_work_s)}s across attempts"
@@ -2413,7 +2430,7 @@ class Supervisor:
 
         reason = "; ".join(reasons)
         age_stop = any("age limit" in item or "attempt time limit" in item for item in reasons)
-        new_state = "failed" if age_stop else "needs_human"
+        new_state = "failed"
         logger = logging.getLogger(__name__)
         logger.warning("curator watchdog escalating job %s (%s): %s", job_id, state, reason)
         self.emit(
@@ -2441,22 +2458,15 @@ class Supervisor:
         if getattr(cursor, "rowcount", 0) <= 0:
             return None
 
-        if age_stop:
-            self.emit(
-                job_id,
-                "FAILED",
-                {"job_id": job_id, "reason": reason, "reasons": reasons, "source": "watchdog",
-                 "previous_state": state, "needs_human": False},
-            )
-        else:
-            self.emit(
-                job_id,
-                "JOB_NEEDS_HUMAN",
-                {"job_id": job_id, "reason": reason, "reasons": reasons, "source": "watchdog", "previous_state": state},
-            )
+        self.emit(
+            job_id,
+            "FAILED",
+            {"job_id": job_id, "reason": reason, "reasons": reasons, "source": "watchdog",
+             "previous_state": state, "needs_human": False},
+        )
 
         # If no live supervisor/worker remains, clean up now. A live worker
-        # will observe the needs_human state and exit its own watch loop.
+        # will observe the stopped state and exit its own watch loop.
         if state == "running" and (age_stop or not self._cancel_observer_alive({"id": job_id, "state": "running"})):
             try:
                 interrupt_active_in_worktree(
@@ -3487,7 +3497,7 @@ class Supervisor:
                                 f"post-commit verification failed {count} time(s) for commit {head[:12] or '?'}"
                                 f" (limit {limit}): {'; '.join(reasons) or outcome.terminal.detail or 'verification_failed'}"
                             )
-                            self._set_state(job_id, "needs_human")
+                            self._set_state(job_id, "failed")
                             self.emit(
                                 job_id,
                                 "VERIFICATION_CIRCUIT_BREAKER",
@@ -3500,9 +3510,13 @@ class Supervisor:
                                     "native_id": entry.native_id,
                                 },
                             )
-                            self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "needs_human": True})
+                            self.emit(
+                                job_id,
+                                "FAILED",
+                                {"job_id": job_id, "reason": reason, "needs_human": False},
+                            )
                             return {
-                                "status": "needs_human",
+                                "status": "failed",
                                 "reason": reason,
                                 "attempts": attempts,
                                 "fallthroughs": fallthroughs,

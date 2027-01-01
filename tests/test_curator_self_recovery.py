@@ -278,3 +278,121 @@ def test_landing_fixup_queued_advances_restart_sequence(world):
     event("LANDING_FIXUP_QUEUED", NOW - 60, why="the checks failed twice")
     after = sr.restart_sequence(store, row["id"])
     assert after > before
+
+
+def test_attempt_time_limit_is_not_final(world):
+    """An attempt time limit stop is retried, not dead-ended as failed."""
+    store, job, event, *_ = world
+    row = job(state="failed")
+    event("FAILED", NOW - 120, reason="attempt time limit: worked for 4000s across attempts (limit 3600s)")
+    # A fresh try gets a fresh budget: not final, so it goes on after the delay.
+    assert decide(store, row).action == "continue"
+    assert decide(store, row).tries == 0
+    # Too soon after the stop: it waits instead of running at once.
+    event("FAILED", NOW - 30, reason="attempt time limit: worked for 4000s across attempts (limit 3600s)")
+    assert decide(store, row).action == "wait"
+
+
+def test_attempt_time_limit_asks_after_exhausted_tries(world):
+    """After the recovery tries are exhausted, a person is asked."""
+    store, job, event, *_ = world
+    row = job(state="failed")
+    for _ in range(sr.max_recoveries()):
+        event("JOB_RECOVERED", NOW - 9000)
+    event("FAILED", NOW - 120, reason="attempt time limit: worked for 4000s across attempts (limit 3600s)")
+    found = decide(store, row)
+    assert (found.action, found.tries) == ("ask", sr.max_recoveries())
+
+
+def test_stop_status_attempt_time_limit_continues_not_asks(world):
+    """An attempt time limit stop shows continues_at and never asks a person before exhaustion."""
+    store, job, event, *_ = world
+    row = job(state="failed")
+    event("FAILED", NOW - 120, reason="attempt time limit: worked for 4000s across attempts (limit 3600s)")
+    status = sr.stop_status(store, row, NOW, alive=lambda _job: False)
+    assert status["asks_person"] is False
+    assert status["continues_at"] is not None
+    # The 60 s delay for try 1 has passed (stop was 120 s ago), so the job is due.
+    assert status["continues_at"] <= NOW
+    assert status["recovery_try"] == 0
+
+
+def test_verification_failure_stop_continues_automatically(world):
+    """An ordinary verification-failure stop is retried by itself, never parked."""
+    store, job, event, *_ = world
+    row = job()
+    event("JOB_NEEDS_HUMAN", NOW - 120, reason="verification failed 10 times across commits/models (limit 10)")
+    found = decide(store, row)
+    assert found.action == "continue"
+    # The recovery brief asks for a different way right away: looping on the
+    # same verification is exactly what a rethink is for.
+    brief_text = sr.continue_brief(row, found.reason, tries=0)
+    assert "contradicts a passing" in brief_text
+
+
+def test_verification_failure_asks_after_exhausted_tries(world):
+    """A person is asked only once the recovery budget is spent, not before."""
+    store, job, event, *_ = world
+    row = job()
+    reason = "verification failed 10 times across commits/models (limit 10)"
+    for _ in range(sr.max_recoveries() - 1):
+        event("JOB_RECOVERED", NOW - 9000)
+    event("JOB_NEEDS_HUMAN", NOW - 120, reason=reason)
+    status = sr.stop_status(store, row, NOW, alive=lambda _job: False)
+    assert status["asks_person"] is False
+    event("JOB_RECOVERED", NOW - 60, attempt_try=sr.max_recoveries())
+    event("JOB_NEEDS_HUMAN", NOW - 30, reason=reason)
+    found = decide(store, row)
+    assert (found.action, found.tries) == ("ask", sr.max_recoveries())
+    status = sr.stop_status(store, row, NOW, alive=lambda _job: False)
+    assert status["asks_person"] is True
+    assert status["continues_at"] is None
+
+
+def test_stop_status_attempt_time_limit_after_recovery_resets_phase(world):
+    """After JOB_RECOVERED advances restart_sequence, stop_status counts the new try."""
+    store, job, event, *_ = world
+    row = job(state="failed")
+    event("FAILED", NOW - 120, reason="attempt time limit: worked for 4000s across attempts (limit 3600s)")
+    event("JOB_RECOVERED", NOW - 60, attempt_try=1, reason="attempt time limit", was="failed")
+    status = sr.stop_status(store, row, NOW, alive=lambda _job: False)
+    assert status["asks_person"] is False
+    assert status["recovery_try"] == 1
+
+
+def test_a_genuine_merge_approval_waits_for_a_person(world):
+    """A safety/merge approval is a real question: no automatic try, and a person is asked."""
+    store, job, event, *_ = world
+    row = job(state="needs_human")
+    event("JOB_NEEDS_HUMAN", NOW - 120,
+          reason="Approved, but it cannot land by itself: it shares no history with the base:"
+                 " please look at it and merge it")
+    assert decide(store, row).action == "leave"
+    status = sr.stop_status(store, row, NOW, alive=lambda _job: False)
+    assert status["asks_person"] is True
+    assert status["continues_at"] is None
+
+
+def test_an_ordinary_landing_stop_recovers_without_a_person(world):
+    """A mechanical landing stop (no checks started, checks do not finish) is retried, not parked."""
+    store, job, event, *_ = world
+    row = job(state="failed")
+    event("FAILED", NOW - 120,
+          reason="Approved, but it cannot land by itself: no checks started for it, twice", needs_human=False)
+    assert decide(store, row).action == "continue"
+    status = sr.stop_status(store, row, NOW, alive=lambda _job: False)
+    assert status["asks_person"] is False
+    assert status["continues_at"] is not None
+
+
+def test_age_limit_stays_final_even_after_many_tries(world):
+    """Wall-clock age cannot be reset by a restart: an age-limit stop never comes back automatically."""
+    store, job, event, *_ = world
+    row = job(state="failed")
+    for _ in range(sr.max_recoveries()):
+        event("JOB_RECOVERED", NOW - 9000)
+    event("FAILED", NOW - 120, reason="alive for 90000s (age limit 86400s)")
+    found = decide(store, row)
+    assert found.action == "leave"
+    status = sr.stop_status(store, row, NOW, alive=lambda _job: False)
+    assert status["asks_person"] is False

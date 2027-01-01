@@ -34,6 +34,11 @@ from starlette.background import BackgroundTask
 
 import image_loras
 
+try:  # Optional post-render portrait restoration; the proxy boots fine without it.
+    import identity_restore
+except Exception:  # pragma: no cover - degraded path only
+    identity_restore = None
+
 # Precise logging setup with memory buffer
 LOG_BUFFER = deque(maxlen=1000)
 
@@ -7570,6 +7575,9 @@ def write_active_model_config(
     threads: str | None = None,
     cache_mode: str | None = None,
     cache_option: str | None = None,
+    te_device: str | None = None,
+    offload_to_cpu: str | None = None,
+    cards: str | None = None,
 ) -> None:
     """Writes the active model and companion configuration to the router models directory."""
     config_path = os.path.join(ROUTER_MODELS_DIR, "sd_active_model.json")
@@ -7588,6 +7596,9 @@ def write_active_model_config(
         "threads": threads,
         "cache_mode": cache_mode,
         "cache_option": cache_option,
+        "te_device": te_device,
+        "offload_to_cpu": offload_to_cpu,
+        "cards": cards,
     }
     try:
         temp_path = config_path + ".tmp"
@@ -7762,6 +7773,9 @@ async def _unload_sd_now() -> bool:
             "extra_args": "",
             "gpu_layers": "",
             "threads": "",
+            "te_device": "",
+            "offload_to_cpu": "",
+            "cards": "",
         }
         temp_path = config_path + ".tmp"
         with open(temp_path, "w") as f:
@@ -7871,6 +7885,14 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
     # Read gpu_layers and threads config overrides
     gpu_layers = profile.get("n-gpu-layers") or profile.get("n_gpu_layers") or profile.get("gpu_layers")
     threads = profile.get("n-cpu-moe") or profile.get("n_cpu_moe") or profile.get("threads")
+    te_device = (profile.get("te-device") or profile.get("te_device") or "").lower()
+    offload_to_cpu = (
+        "1"
+        if str(profile.get("offload-to-cpu") or profile.get("offload_to_cpu") or "").strip().lower()
+        in ("1", "true", "yes")
+        else ""
+    )
+    cards = str(profile.get("cards") or "").strip().upper()
 
     # A language model that is loading right now is not listed as loaded yet, so nobody would ask it to
     # leave. Let it finish; the next one sees this picture's claim and steps aside.
@@ -7896,6 +7918,9 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
             active_vae = str(active_config.get("vae_path") or "")
             active_llm = str(active_config.get("llm_path") or "")
             active_llm_vision = str(active_config.get("llm_vision_path") or "")
+            active_te = str(active_config.get("te_device") or "")
+            active_offload = str(active_config.get("offload_to_cpu") or "")
+            active_cards = str(active_config.get("cards") or "").upper()
 
             profile_gpu = str(gpu_layers or "")
             profile_threads = str(threads or "")
@@ -7903,6 +7928,7 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
             profile_vae = str(vae_path or "")
             profile_llm = str(llm_path or "")
             profile_llm_vision = str(llm_vision_path or "")
+            profile_te = str(te_device or "")
 
             if (
                 os.path.abspath(target_path) == os.path.abspath(active_path)
@@ -7913,6 +7939,9 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
                 and active_vae == profile_vae
                 and active_llm == profile_llm
                 and active_llm_vision == profile_llm_vision
+                and active_te == profile_te
+                and active_offload == str(offload_to_cpu or "")
+                and active_cards == str(cards or "")
             ):
                 is_sd_loaded = True
 
@@ -7934,6 +7963,9 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
                 threads=threads,
                 cache_mode=profile.get("cache-mode") or profile.get("cache_mode"),
                 cache_option=profile.get("cache-option") or profile.get("cache_option"),
+                te_device=te_device,
+                offload_to_cpu=offload_to_cpu,
+                cards=cards,
             )
 
             try:
@@ -9066,6 +9098,8 @@ def _stitch_takes(
     *,
     ephemeral: bool = False,
     keep_audio: bool = True,
+    restore_profiles: list[list[bytes]] | None = None,
+    start_image_bytes: bytes | None = None,
 ) -> dict[str, Any]:
     """Join several FLF2V takes into one clip, dropping duplicate boundary frames.
 
@@ -9073,7 +9107,9 @@ def _stitch_takes(
     ffmpeg, which the proxy image does not ship, so a build without it falls back
     to the frame path instead of returning a broken join. When ``ephemeral`` is
     True, nothing is persisted into ``video_clips_dir()`` and all temporary work
-    files live in a short-lived TemporaryDirectory removed on exit.
+    files live in a short-lived TemporaryDirectory removed on exit. When
+    ``restore_profiles`` is given and ffmpeg is present, every video take blob is
+    post-processed for portrait restoration before it is joined.
     """
     with tempfile.TemporaryDirectory(prefix="alpaca-stitch-") as tmp_dir:
         workdir = Path(tmp_dir)
@@ -9087,6 +9123,12 @@ def _stitch_takes(
                     break
             if not blob:
                 continue
+            if restore_profiles and output_format == "video":
+                restored = _restore_take_blob(
+                    blob, restore_profiles, keep_audio=keep_audio, start_image_bytes=start_image_bytes
+                )
+                if restored:
+                    blob = restored
             clip_blobs.append(blob)
             if output_format == "gif":
                 frames = _frames_from_blob(blob, workdir, index, fps=fps)
@@ -9488,19 +9530,23 @@ def _dgl_required_components(requested_model: str, with_audio: bool) -> dict[str
     }
 
 
-def _dgl_lora_paths(loras: list[dict[str, Any]]) -> list[str]:
-    """The absolute LoRA safetensors paths for the selected (allowlisted) video LoRAs."""
-    paths: list[str] = []
+def _dgl_lora_paths(loras: list[dict[str, Any]]) -> list[tuple[str, float]]:
+    """The absolute LoRA safetensors paths and strengths for the selected video LoRAs."""
+    pairs: list[tuple[str, float]] = []
     for lora in loras or []:
         path = str(lora.get("path") or "")
         if path:
-            paths.append(path)
-    return paths
+            try:
+                strength = float(lora.get("strength") or 1.0)
+            except (TypeError, ValueError):
+                strength = 1.0
+            pairs.append((path, strength))
+    return pairs
 
 
 def _build_dgl_script(
     components: dict[str, str | None],
-    lora_paths: list[str],
+    lora_paths: list[tuple[str, float]],
     width: int,
     height: int,
     frames: int,
@@ -9532,8 +9578,8 @@ def _build_dgl_script(
     lines.append(f"latent_upscaler = load_latent_upscaler(path={_q(components['upscaler_path'])})")
     if components.get("audio_vae_path"):
         lines.append(f"audio_vae::load(path={_q(components['audio_vae_path'])})")
-    for path in lora_paths:
-        lines.append(f"lora::load(path={_q(path)}, multiplier=1.0)")
+    for path, strength in lora_paths:
+        lines.append(f"lora::load(path={_q(path)}, multiplier={strength})")
     lines.append("")
 
     draft_w = max(1, width // 2)
@@ -9738,6 +9784,32 @@ def _save_clip_bytes(raw: bytes, model: str, output_format: str, fps: int = 8) -
     return {"filename": name, "url": f"/api/video/clips/{name}", "mime": mime, "bytes": len(raw)}
 
 
+def _restore_take_blob(
+    blob: bytes,
+    restore_profiles: list[list[bytes]],
+    keep_audio: bool = True,
+    start_image_bytes: bytes | None = None,
+) -> bytes | None:
+    """Best-effort post-render portrait restoration for one generated clip.
+
+    Runs on the proxy host when its optional models are present; returns the
+    original bytes untouched (and never raises) when the models are missing,
+    the clip cannot be decoded, or anything goes wrong mid-run.
+    """
+    if identity_restore is None or not restore_profiles:
+        return None
+    try:
+        refs = identity_restore.build_reference_embeddings(restore_profiles, start_image_bytes)
+        if not refs:
+            return None
+        restored = identity_restore.restore_video_bytes(blob, refs, keep_audio=keep_audio)
+        if restored:
+            return restored
+    except Exception as exc:
+        logger.warning("Portrait restoration skipped: %s", exc)
+    return None
+
+
 def _persist_take_items(
     items: list[dict],
     model: str,
@@ -9746,6 +9818,8 @@ def _persist_take_items(
     keep_audio: bool = True,
     ephemeral: bool = False,
     fps: int = 8,
+    restore_profiles: list[list[bytes]] | None = None,
+    start_image_bytes: bytes | None = None,
 ) -> list[dict]:
     """Prepare a finished take's first decodable media blob and optionally save it.
 
@@ -9753,7 +9827,9 @@ def _persist_take_items(
     to H.264 MP4 for video output, or to a real animated GIF when GIF output is
     requested, when ffmpeg is available. When ``ephemeral`` is True (for example,
     Private Gallery clips that are encrypted client-side before storage),
-    nothing is written to ``video_clips_dir()``.
+    nothing is written to ``video_clips_dir()``. When ``restore_profiles`` is
+    given, decodable video blobs first pass through post-render portrait
+    restoration (gated callers only).
     """
     enriched: list[dict] = []
     processed = False
@@ -9766,6 +9842,18 @@ def _persist_take_items(
         if blob and not processed:
             processed = True
             suffix, mime = _guess_container(blob)
+            if (
+                restore_profiles
+                and output_format == "video"
+                and suffix in (".mp4", ".avi", ".webm")
+            ):
+                restored = _restore_take_blob(
+                    blob, restore_profiles, keep_audio=keep_audio, start_image_bytes=start_image_bytes
+                )
+                if restored:
+                    blob = restored
+                    current["b64_json"] = base64.b64encode(restored).decode("ascii")
+                    suffix, mime = _guess_container(restored)
             if output_format == "video" and suffix in (".avi", ".webm"):
                 mp4_bytes = _transcode_video_to_mp4(blob, suffix, keep_audio=keep_audio)
                 if mp4_bytes:
@@ -9797,9 +9885,15 @@ def _persist_take_items(
 
 
 def _default_scene_composite_model() -> str:
-    """Return the fastest installed Qwen image-edit model for multi-reference scene composition."""
-    rapid = ""
+    """Return the best installed Qwen image-edit model for multi-reference scene composition.
+
+    The 20-step edit model holds likeness, wardrobe and photorealism better than
+    the rapid 6-step model, which drifts toward a stylized cutout look and
+    hallucinated figures on multi-reference composites. Rapid stays as the
+    fallback when only it is installed.
+    """
     fallback = ""
+    rapid = ""
     for name, _blob, _meta in iter_all_sd_models():
         low = name.lower()
         if "qwen-image-edit" in low:
@@ -9807,7 +9901,7 @@ def _default_scene_composite_model() -> str:
                 rapid = rapid or name
             else:
                 fallback = fallback or name
-    return rapid or fallback
+    return fallback or rapid
 
 
 #: A Qwen image-edit call reads at most this many reference images at once.
@@ -9908,6 +10002,16 @@ def _composite_image_entries(
     return entries
 
 
+def _composite_prompt_for_model(comp_prompt: str, edit_model: str, count: int) -> str:
+    """Name the reference inputs the way the edit model was taught to read them.
+
+    The edit model was trained on "Picture 1", "Picture 2" and so on. Raw
+    <imageN> tags do not bind to the face references, so the model renders them
+    as extra characters instead of applying the likeness.
+    """
+    return name_pictures_like_the_model(comp_prompt, edit_model, count)
+
+
 async def _composite_edit_call(
     sd_url: str,
     edit_model: str,
@@ -9948,7 +10052,9 @@ async def _composite_edit_call(
         )
 
     files = normalize_edit_image_parts(files, roles)
-    comp_prompt = (composition_prompt or "").strip() or prompt_text
+    comp_prompt = _composite_prompt_for_model(
+        (composition_prompt or "").strip() or prompt_text, edit_model, len(entries)
+    )
     data: dict[str, Any] = {
         "model": edit_model,
         "prompt": comp_prompt,
@@ -10104,6 +10210,54 @@ async def _compose_reference_start_frame(
     )
 
 
+def _vision_reference_payload(payload: dict) -> dict[str, list[bytes]]:
+    """Named reference photo groups (data URLs or base64) from a vision request."""
+    references: dict[str, list[bytes]] = {}
+    for entry in payload.get("references") or []:
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            continue
+        photos = []
+        for image in entry.get("images") or []:
+            data = _decode_image_data(_normalize_media_data_url(image))
+            if data:
+                photos.append(data)
+        if photos:
+            references[name] = photos
+    return references
+
+
+@app.post("/vision/faces")
+async def vision_faces(request: Request) -> JSONResponse:
+    """Detect and name the faces of one still photo.
+
+    Body: ``{"image": <data url or base64>, "references": [{"name", "images":
+    [data url, ...]}, ...], "max_faces": int}``.  Returns ``{"faces":
+    [{"box", "score", "name", "match"}]}`` largest first; ``name`` is null
+    when no reference reaches the match threshold.  Runs entirely on the
+    local portrait stack.
+    """
+    if identity_restore is None or not identity_restore.restore_enabled():
+        return JSONResponse(status_code=503, content={"error": {"message": "Portrait stack unavailable."}})
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"error": {"message": "Invalid JSON body."}})
+    image_data = _decode_image_data(_normalize_media_data_url(payload.get("image") or ""))
+    if not image_data:
+        return JSONResponse(status_code=400, content={"error": {"message": "Missing image."}})
+    try:
+        max_faces = int(payload.get("max_faces") or 8)
+    except (TypeError, ValueError):
+        max_faces = 8
+    faces = identity_restore.identify_faces(
+        image_data,
+        _vision_reference_payload(payload),
+        max_faces=max(1, min(max_faces, 32)),
+    )
+    return JSONResponse({"faces": faces})
+
+
 @app.post("/v1/videos/generations")
 async def generate_videos(request: Request) -> JSONResponse:
     """OpenAI-compatible video generations endpoint.
@@ -10130,8 +10284,8 @@ async def generate_videos(request: Request) -> JSONResponse:
         if not isinstance(face_profiles, list) or len(face_profiles) > 2:
             raise HTTPException(status_code=400, detail="face_profiles must be a list of up to 2 spouse groups")
         for group in face_profiles:
-            if not isinstance(group, list) or len(group) == 0 or len(group) > 4:
-                raise HTTPException(status_code=400, detail="each face_profile group must contain 1-4 images")
+            if not isinstance(group, list) or len(group) == 0 or len(group) > 16:
+                raise HTTPException(status_code=400, detail="each face_profile group must contain 1-16 images")
             for img in group:
                 if not _normalize_media_data_url(img):
                     raise HTTPException(status_code=400, detail="invalid image data in face_profiles")
@@ -10145,6 +10299,24 @@ async def generate_videos(request: Request) -> JSONResponse:
     # Only the sanctioned true/1 values are trusted, case-insensitively; a privacy gate
     # must not widen to other truthy words a client might happen to send.
     is_beloved = str(request.headers.get("X-Beloved-Request", "") or "").strip().lower() in ("1", "true")
+
+    # Optional post-render portrait restoration: only for gated requests that
+    # supplied both saved portrait groups, and only when the proxy host has
+    # the optional models. Image bytes are decoded once, up front.
+    restore_profiles: list[list[bytes]] | None = None
+    if is_beloved and face_profiles and identity_restore is not None:
+        decoded_groups: list[list[bytes]] = []
+        for group in face_profiles:
+            blobs: list[bytes] = []
+            for img in group:
+                raw = _decode_image_data(_normalize_media_data_url(img))
+                if raw:
+                    blobs.append(raw)
+            if blobs:
+                decoded_groups.append(blobs)
+        if len(decoded_groups) == 2:
+            restore_profiles = decoded_groups
+
     try:
         # Capture LoRA list for video generation
         loras = settle_loras(payload, requested_model, is_video=True, is_beloved=is_beloved)
@@ -10293,6 +10465,13 @@ async def generate_videos(request: Request) -> JSONResponse:
         # /sdcpp/v1/vid_gen path and renders through sd-server's DGL API instead,
         # returning MP4 media extracted into the existing result shape.
         quality = str(payload.get("quality") or "draft").strip().lower()
+        # The composed/selected start portrait is the strongest identity anchor
+        # for post-render restoration, so decode it once, after init_image is final.
+        restore_start_bytes = (
+            _decode_image_data(_normalize_media_data_url(init_image))
+            if restore_profiles and init_image
+            else None
+        )
         if quality == "high":
             dgl_items = await _generate_video_dgl_high(
                 sd_url,
@@ -10312,8 +10491,16 @@ async def generate_videos(request: Request) -> JSONResponse:
                 ephemeral,
                 output_format,
             )
-            dgl_items = _persist_take_items(
-                dgl_items, requested_model, output_format, keep_audio=with_audio, ephemeral=ephemeral, fps=fps
+            dgl_items = await asyncio.to_thread(
+                _persist_take_items,
+                dgl_items,
+                requested_model,
+                output_format,
+                keep_audio=with_audio,
+                ephemeral=ephemeral,
+                fps=fps,
+                restore_profiles=restore_profiles,
+                start_image_bytes=restore_start_bytes,
             )
             result_data = {
                 "id": f"dgl-{uuid.uuid4().hex[:8]}",
@@ -10470,25 +10657,31 @@ async def generate_videos(request: Request) -> JSONResponse:
         # GIF, join the frame lists and encode once.
         if len(takes) == 1:
             items, answer = takes[0]
-            items = _persist_take_items(
+            items = await asyncio.to_thread(
+                _persist_take_items,
                 items,
                 requested_model,
                 output_format,
                 keep_audio=with_audio,
                 ephemeral=ephemeral,
                 fps=int(native_payload.get("fps") or default_fps),
+                restore_profiles=restore_profiles,
+                start_image_bytes=restore_start_bytes,
             )
             result_data = {**answer, "data": items}
             if items and items[0].get("mime"):
                 result_data["mime"] = items[0]["mime"]
         else:
-            result_data = _stitch_takes(
+            result_data = await asyncio.to_thread(
+                _stitch_takes,
                 takes,
                 requested_model,
                 output_format,
                 int(native_payload.get("fps") or default_fps),
                 ephemeral=ephemeral,
                 keep_audio=with_audio,
+                restore_profiles=restore_profiles,
+                start_image_bytes=restore_start_bytes,
             )
             if result_data.get("data") and result_data["data"][0].get("mime"):
                 result_data["mime"] = result_data["data"][0]["mime"]
@@ -12641,6 +12834,17 @@ async def record_model_unloaded_by_backend_id(backend_id):
 
 
 async def restore_models_on_recovery():
+    # An idle-unload policy and a boot-time reload cancel each other out: the
+    # auto-loaded model would sit pinned on the cards with nobody using it,
+    # then unload again after its idle window. With that policy active the
+    # cards stay free after startup and the first request loads on demand.
+    seconds = parse_keep_alive(effective_keep_alive(None))
+    if seconds is not None and seconds >= 0:
+        logger.info(
+            "Skipping boot reload: the idle-unload policy (%s) keeps the cards free until the first request.",
+            effective_keep_alive(None),
+        )
+        return
     loaded_models = await load_loaded_models_state()
     if not loaded_models:
         logger.info("No persisted loaded models to restore.")
