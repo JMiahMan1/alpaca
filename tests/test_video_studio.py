@@ -21,15 +21,15 @@ import json
 import os
 import sys
 from pathlib import Path
-
-_LORA_HEADER = json.dumps({"blocks.0.lora_A.weight": {"dtype": "F16", "shape": [1], "data_offsets": [0, 2]}}).encode()
-_LORA_FILE = len(_LORA_HEADER).to_bytes(8, "little") + _LORA_HEADER + b"\0\0"
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
 
 import image_loras
+
+_LORA_HEADER = json.dumps({"blocks.0.lora_A.weight": {"dtype": "F16", "shape": [1], "data_offsets": [0, 2]}}).encode()
+_LORA_FILE = len(_LORA_HEADER).to_bytes(8, "little") + _LORA_HEADER + b"\0\0"
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -3345,6 +3345,7 @@ def test_video_model_selector_and_model_forwarding_are_wired():
 
 def _solid_gif_bytes(colors=("red", "blue")):
     from io import BytesIO
+
     from PIL import Image
 
     frames = [Image.new("RGB", (32, 32), color) for color in colors]
