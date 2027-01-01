@@ -1126,7 +1126,7 @@ def create_app(
             threading.Thread(
                 target=recovery_loop, args=(stop_sweep, RECOVERY_POLL_S), name="curator-recovery", daemon=True
             ).start()
-        watchdog_s = int(os.environ.get("CURATOR_WATCHDOG_S") or 60)
+        watchdog_s = int(os.environ.get("CURATOR_WATCHDOG_S") or 5)
         if watchdog_s > 0:
             threading.Thread(
                 target=watchdog_loop, args=(stop_sweep, watchdog_s), name="curator-watchdog", daemon=True
@@ -2142,14 +2142,16 @@ def create_app(
         except ValueError:
             recovery_batch = 3
         continued_count = 0
-        for job_id in self_recovery.close_finished_by_another(curator.store):
-            log.info("job %s is closed: a later job finished the same task", job_id)
+        for job_id in self_recovery.close_finished_by_another(
+            curator.store, alive=curator.supervisor._cancel_observer_alive
+        ):
+            log.info("job %s is closed: a later job finished or superseded it, or its work vanished", job_id)
         for job in curator.store.fetchall(
             "SELECT * FROM jobs WHERE state IN ('needs_human', 'failed') ORDER BY priority, updated_at"
         ):
             job_id = str(job["id"])
             with pending_lock:
-                if job_id in pending:
+                if job_id in pending or jobs_pool.tracks(job_id):
                     continue
             decision = self_recovery.decide(
                 curator.store, job, now, alive=curator.supervisor._cancel_observer_alive
@@ -2167,6 +2169,15 @@ def create_app(
                     # Deferred to the next pass: the batch is full, so this
                     # stopped job waits rather than joining a restart stampede.
                     continue
+                # Re-check the state right before re-queueing: another pass or
+                # a worker may have moved the job in between. A job that is
+                # running or already queued must never get a second executor.
+                current = curator.store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+                if not current or str(current["state"]) not in self_recovery.STOPPED_STATES:
+                    continue
+                with pending_lock:
+                    if job_id in pending or jobs_pool.tracks(job_id):
+                        continue
                 continued_count += 1
                 path = job_artifact_dir(job_id).resolve() / f"continue-{decision.tries + 1}.md"
                 path.parent.mkdir(parents=True, exist_ok=True)

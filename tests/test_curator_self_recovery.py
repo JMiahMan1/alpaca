@@ -64,17 +64,17 @@ def test_a_job_stopped_by_the_watchdog_goes_on(world):
     assert decide(store, row, alive=True).action == "wait"
 
 
-def test_it_waits_longer_each_time_and_then_asks(world):
+def test_it_waits_a_moment_and_then_goes_on_and_then_asks(world):
     store, job, event, *_ = world
     row = job()
     event("JOB_RECOVERED", NOW - 4000)
-    event("FAILED", NOW - 200, reason="every eligible route recorded a terminal outcome")
+    event("FAILED", NOW - 0.5, reason="every eligible route recorded a terminal outcome")
     assert decide(store, row).action == "wait"
-    event("FAILED", NOW - 700, reason="every eligible route recorded a terminal outcome")
+    event("FAILED", NOW - 3.0, reason="every eligible route recorded a terminal outcome")
     assert decide(store, row).action == "continue"
     for _ in range(sr.max_recoveries() - 1):
         event("JOB_RECOVERED", NOW - 3000)
-    event("FAILED", NOW - 7300, reason="again")
+    event("FAILED", NOW - 7.0, reason="again")
     found = decide(store, row)
     assert (found.action, found.tries) == ("ask", sr.max_recoveries())
 
@@ -92,13 +92,32 @@ def test_what_a_person_decided_or_replaced_is_left_alone(world):
     assert decide(store, row).action == "leave"
 
 
-def test_old_history_and_cancelled_jobs_never_restart(world):
+def test_old_history_recovers_in_seconds_not_minutes(world):
+    """Old failures outside the old 48h window now recover immediately with seconds-scale delay."""
     store, job, event, *_ = world
     row = job()
+    # Stop was many hours ago: still recoverable (new behavior removes 48h window for old failures)
     event("FAILED", NOW - sr.window_s() - 5, reason="crashed")
-    assert decide(store, row).action == "leave"
+    # Should continue after seconds delay (1s for try 0), not wait minutes
+    found = decide(store, row)
+    assert found.action == "continue"
+    assert found.reason == "crashed"
+    assert found.tries == 0
+    # Check stop_status shows it's due to continue within seconds
+    status = sr.stop_status(store, row, NOW, alive=lambda _j: False)
+    assert status["asks_person"] is False
+    assert status["continues_at"] is not None
+    assert status["continues_at"] <= NOW + 1  # due within 1 second, not 60s
+
+
+def test_cancelled_jobs_never_restart(world):
+    """Cancelled, rejected, done, and unrelated states are never retried."""
+    store, job, event, *_ = world
+    row = job()
+    event("FAILED", NOW - 3000, reason="crashed")
     assert decide(store, dict(row, state="cancelled")).action == "leave"
     assert decide(store, dict(row, state="rejected")).action == "leave"
+    assert decide(store, dict(row, state="done")).action == "leave"
 
 
 def test_a_job_whose_folder_is_gone_is_left(world):
@@ -289,7 +308,7 @@ def test_attempt_time_limit_is_not_final(world):
     assert decide(store, row).action == "continue"
     assert decide(store, row).tries == 0
     # Too soon after the stop: it waits instead of running at once.
-    event("FAILED", NOW - 30, reason="attempt time limit: worked for 4000s across attempts (limit 3600s)")
+    event("FAILED", NOW - 0.5, reason="attempt time limit: worked for 4000s across attempts (limit 3600s)")
     assert decide(store, row).action == "wait"
 
 
