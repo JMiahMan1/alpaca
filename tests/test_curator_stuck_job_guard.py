@@ -15,7 +15,6 @@ from curator.router import Router
 from curator.sessions import verify_no_writer
 from curator.store import Store, epoch_to_iso, iso_to_epoch
 from curator.supervisor import (
-    JobCancelled,
     Supervisor,
     SupervisorConfig,
     WorkerReport,
