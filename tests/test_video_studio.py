@@ -217,7 +217,125 @@ def test_sd_entrypoint_audio_flag_parsing_roundtrip(tmp_path):
 
 def test_sd_entrypoint_keeps_multi_gpu_backend_default():
     """Video models must not be pinned to one card: the all-devices backend stays."""
-    assert "--backend diffusion=$all,te=$all,vae=$largest" in ENTRYPOINT
+    assert "--backend diffusion=$all,te=$te_part,vae=$largest" in ENTRYPOINT
+    assert "te_part=$all" in ENTRYPOINT
+
+
+def test_sd_entrypoint_places_text_encoder_on_cpu_when_profile_asks(tmp_path):
+    """A profile te_device=cpu moves the text reader out of the cards entirely."""
+    model_file = tmp_path / "video.gguf"
+    model_file.write_bytes(b"fake")
+    config_path = tmp_path / "sd_active_model.json"
+    config_path.write_text(json.dumps({"model_path": str(model_file), "te_device": "cpu"}), encoding="utf-8")
+    import subprocess
+
+    # Two fake cards with memory, newest design first ordering: 4060 then P100.
+    fake_bin = tmp_path / "sd-server"
+    fake_bin.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--list-devices" ]; then\n'
+        '    echo "ggml_cuda_init: found 2 CUDA devices (Total VRAM: 23563 MiB):"\n'
+        '    echo "  Device 0: Tesla P100-PCIE-16GB, compute capability 6.0, VMM: yes, VRAM: 15872 MiB"\n'
+        '    echo "  Device 1: NVIDIA GeForce RTX 4060, compute capability 8.9, VMM: yes, VRAM: 7691 MiB"\n'
+        "    printf 'CUDA0\\tTesla P100-PCIE-16GB\\n'\n"
+        "    printf 'CUDA1\\tNVIDIA GeForce RTX 4060\\n'\n"
+        "    exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(0o755)
+
+    real_script = (REPO_ROOT / "sd-entrypoint.sh").read_text(encoding="utf-8")
+    harness = real_script.replace('CONFIG_FILE="/router-models/sd_active_model.json"', 'CONFIG_FILE="${CONFIG_FILE:-/router-models/sd_active_model.json}"', 1)
+    harness = harness.replace('BINARY_PATH="$BUILD_DIR/bin/sd-server"', 'BINARY_PATH="$BUILD_DIR/bin/sd-server"\nif [ -n "${SD_TEST_BINARY:-}" ] && [ -x "${SD_TEST_BINARY}" ]; then BINARY_PATH="$SD_TEST_BINARY"; SD_TEST_MODE=1; fi', 1)
+    harness = harness.replace('if [ -x "/sd.cpp/bin/sd-server" ]; then', 'if [ -n "${SD_TEST_MODE:-}" ]; then\n    echo "[sd-entrypoint] Using test binary at $BINARY_PATH. Skipping compilation."\nelif [ -x "/sd.cpp/bin/sd-server" ]; then', 1)
+    harness = harness.replace(
+        "# Run sd-server in the foreground but trap its exit so a failed model load\n# (e.g. incompatible GGUF) drops the container into an idle loop instead of\n# exiting and crash-looping under `restart: always`.\nset +e\n",
+        'if [ -n "${SD_TEST_CMD_OUT:-}" ]; then printf \'%s\\n\' "${CMD[@]}" > "$SD_TEST_CMD_OUT"; exit 0; fi\nset +e\n',
+        1,
+    )
+    harness_path = tmp_path / "entrypoint-te-cpu.sh"
+    harness_path.write_text(harness, encoding="utf-8")
+    harness_path.chmod(0o755)
+
+    cmd_out = tmp_path / "cmd.txt"
+    env = os.environ.copy()
+    env.update(
+        {
+            "CONFIG_FILE": str(config_path),
+            "ROUTER_MODELS_DIR": str(tmp_path / "router-models"),
+            "MODELS_DIR": str(tmp_path / "models"),
+            "SD_TEST_BINARY": str(fake_bin),
+            "SD_TEST_CMD_OUT": str(cmd_out),
+            "SD_CPU_THREADS": "2",
+        }
+    )
+    result = subprocess.run(["bash", str(harness_path)], capture_output=True, text=True, env=env, timeout=30)
+    assert result.returncode == 0, f"entrypoint failed:\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    cmd_lines = cmd_out.read_text(encoding="utf-8").splitlines()
+    # The entrypoint adds the backend as separate words: the value follows the flag.
+    assert "--backend" in cmd_lines
+    assert cmd_lines[cmd_lines.index("--backend") + 1] == "diffusion=CUDA1&CUDA0,te=cpu,vae=CUDA0"
+    assert "--params-backend" in cmd_lines
+    assert cmd_lines[cmd_lines.index("--params-backend") + 1] == "te=cpu"
+
+
+def test_sd_entrypoint_keeps_text_encoder_on_cards_by_default(tmp_path):
+    """Without te_device the text reader stays on the cards (existing behavior)."""
+    import subprocess
+
+    model_file = tmp_path / "video.gguf"
+    model_file.write_bytes(b"fake")
+    config_path = tmp_path / "sd_active_model.json"
+    config_path.write_text(json.dumps({"model_path": str(model_file)}), encoding="utf-8")
+
+    fake_bin = tmp_path / "sd-server"
+    fake_bin.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--list-devices" ]; then\n'
+        '    echo "ggml_cuda_init: found 2 CUDA devices (Total VRAM: 23563 MiB):"\n'
+        '    echo "  Device 0: Tesla P100-PCIE-16GB, compute capability 6.0, VMM: yes, VRAM: 15872 MiB"\n'
+        '    echo "  Device 1: NVIDIA GeForce RTX 4060, compute capability 8.9, VMM: yes, VRAM: 7691 MiB"\n'
+        "    printf 'CUDA0\\tTesla P100-PCIE-16GB\\n'\n"
+        "    printf 'CUDA1\\tNVIDIA GeForce RTX 4060\\n'\n"
+        "    exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(0o755)
+
+    real_script = (REPO_ROOT / "sd-entrypoint.sh").read_text(encoding="utf-8")
+    harness = real_script.replace('CONFIG_FILE="/router-models/sd_active_model.json"', 'CONFIG_FILE="${CONFIG_FILE:-/router-models/sd_active_model.json}"', 1)
+    harness = harness.replace('BINARY_PATH="$BUILD_DIR/bin/sd-server"', 'BINARY_PATH="$BUILD_DIR/bin/sd-server"\nif [ -n "${SD_TEST_BINARY:-}" ] && [ -x "${SD_TEST_BINARY}" ]; then BINARY_PATH="$SD_TEST_BINARY"; SD_TEST_MODE=1; fi', 1)
+    harness = harness.replace('if [ -x "/sd.cpp/bin/sd-server" ]; then', 'if [ -n "${SD_TEST_MODE:-}" ]; then\n    echo "[sd-entrypoint] Using test binary at $BINARY_PATH. Skipping compilation."\nelif [ -x "/sd.cpp/bin/sd-server" ]; then', 1)
+    harness = harness.replace(
+        "# Run sd-server in the foreground but trap its exit so a failed model load\n# (e.g. incompatible GGUF) drops the container into an idle loop instead of\n# exiting and crash-looping under `restart: always`.\nset +e\n",
+        'if [ -n "${SD_TEST_CMD_OUT:-}" ]; then printf \'%s\\n\' "${CMD[@]}" > "$SD_TEST_CMD_OUT"; exit 0; fi\nset +e\n',
+        1,
+    )
+    harness_path = tmp_path / "entrypoint-te-cards.sh"
+    harness_path.write_text(harness, encoding="utf-8")
+    harness_path.chmod(0o755)
+
+    cmd_out = tmp_path / "cmd.txt"
+    env = os.environ.copy()
+    env.update(
+        {
+            "CONFIG_FILE": str(config_path),
+            "ROUTER_MODELS_DIR": str(tmp_path / "router-models"),
+            "MODELS_DIR": str(tmp_path / "models"),
+            "SD_TEST_BINARY": str(fake_bin),
+            "SD_TEST_CMD_OUT": str(cmd_out),
+            "SD_CPU_THREADS": "2",
+        }
+    )
+    result = subprocess.run(["bash", str(harness_path)], capture_output=True, text=True, env=env, timeout=30)
+    assert result.returncode == 0, f"entrypoint failed:\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    cmd_lines = cmd_out.read_text(encoding="utf-8").splitlines()
+    assert "--backend" in cmd_lines
+    assert cmd_lines[cmd_lines.index("--backend") + 1] == "diffusion=CUDA1&CUDA0,te=CUDA1&CUDA0,vae=CUDA0"
 
 
 # ---------------------------------------------------------------------------
@@ -2341,10 +2459,11 @@ def test_generate_video_validates_face_profiles(proxy_client):
     resp = proxy_client.post("/v1/videos/generations", json={"face_profiles": [[]]})
     assert resp.status_code == 400
 
-    # Group with too many images (> 4).
+    # Group with too many images (> 16).
+    _seventeen = [_1px] * 17
     resp = proxy_client.post(
         "/v1/videos/generations",
-        json={"face_profiles": [[_1px, _1px, _1px, _1px, _1px]]},
+        json={"face_profiles": [_seventeen]},
     )
     assert resp.status_code == 400
 
@@ -2828,6 +2947,7 @@ def test_compose_reference_chunking_never_duplicates_the_base(proxy, monkeypatch
 
 def test_best_face_reference_prefers_a_close_up_face(proxy):
     """When a saved profile mixes a distant photo and a close-up, composition uses the close-up."""
+    pytest.importorskip("cv2")
     import io
     from pathlib import Path as _Path
 

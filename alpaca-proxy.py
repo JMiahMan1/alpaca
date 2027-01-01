@@ -7575,6 +7575,7 @@ def write_active_model_config(
     threads: str | None = None,
     cache_mode: str | None = None,
     cache_option: str | None = None,
+    te_device: str | None = None,
 ) -> None:
     """Writes the active model and companion configuration to the router models directory."""
     config_path = os.path.join(ROUTER_MODELS_DIR, "sd_active_model.json")
@@ -7593,6 +7594,7 @@ def write_active_model_config(
         "threads": threads,
         "cache_mode": cache_mode,
         "cache_option": cache_option,
+        "te_device": te_device,
     }
     try:
         temp_path = config_path + ".tmp"
@@ -7767,6 +7769,7 @@ async def _unload_sd_now() -> bool:
             "extra_args": "",
             "gpu_layers": "",
             "threads": "",
+            "te_device": "",
         }
         temp_path = config_path + ".tmp"
         with open(temp_path, "w") as f:
@@ -7876,6 +7879,7 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
     # Read gpu_layers and threads config overrides
     gpu_layers = profile.get("n-gpu-layers") or profile.get("n_gpu_layers") or profile.get("gpu_layers")
     threads = profile.get("n-cpu-moe") or profile.get("n_cpu_moe") or profile.get("threads")
+    te_device = (profile.get("te-device") or profile.get("te_device") or "").lower()
 
     # A language model that is loading right now is not listed as loaded yet, so nobody would ask it to
     # leave. Let it finish; the next one sees this picture's claim and steps aside.
@@ -7901,6 +7905,7 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
             active_vae = str(active_config.get("vae_path") or "")
             active_llm = str(active_config.get("llm_path") or "")
             active_llm_vision = str(active_config.get("llm_vision_path") or "")
+            active_te = str(active_config.get("te_device") or "")
 
             profile_gpu = str(gpu_layers or "")
             profile_threads = str(threads or "")
@@ -7908,6 +7913,7 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
             profile_vae = str(vae_path or "")
             profile_llm = str(llm_path or "")
             profile_llm_vision = str(llm_vision_path or "")
+            profile_te = str(te_device or "")
 
             if (
                 os.path.abspath(target_path) == os.path.abspath(active_path)
@@ -7918,6 +7924,7 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
                 and active_vae == profile_vae
                 and active_llm == profile_llm
                 and active_llm_vision == profile_llm_vision
+                and active_te == profile_te
             ):
                 is_sd_loaded = True
 
@@ -7939,6 +7946,7 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
                 threads=threads,
                 cache_mode=profile.get("cache-mode") or profile.get("cache_mode"),
                 cache_option=profile.get("cache-option") or profile.get("cache_option"),
+                te_device=te_device,
             )
 
             try:

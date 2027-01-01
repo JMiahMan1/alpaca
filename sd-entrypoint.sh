@@ -118,6 +118,7 @@ LISTEN_IP="0.0.0.0"
 LISTEN_PORT="8081"
 EXTRA_ARGS=""
 THREADS_CONF=""
+TE_DEVICE=""
 CONFIG_EXISTS=false
 INTENTIONAL_IDLE=false
 
@@ -173,7 +174,7 @@ if candidates:
     _, path, target, profile = candidates[0]
     print(path)
     # Emit profile fields on subsequent lines for the shell to consume.
-    for key in ("model_family", "vae", "vae_path", "llm", "llm_path", "gpu_layers", "threads", "extra_args", "llm_vision"):
+    for key in ("model_family", "vae", "vae_path", "llm", "llm_path", "gpu_layers", "threads", "extra_args", "llm_vision", "te_device"):
         val = profile.get(key) or ""
         if isinstance(val, bool):
             val = "true" if val else ""
@@ -199,6 +200,7 @@ if [ -f "$CONFIG_FILE" ]; then
     AUDIO_VAE_PATH=$(python3 -c "import json; print(json.load(open('$CONFIG_FILE')).get('audio_vae_path') or '')")
     AUDIO_ENCODER=$(python3 -c "import json; print(json.load(open('$CONFIG_FILE')).get('audio_encoder') or '')")
     EMBEDDINGS_CONNECTORS=$(python3 -c "import json; print(json.load(open('$CONFIG_FILE')).get('embeddings_connectors') or '')")
+    TE_DEVICE=$(python3 -c "import json; print((json.load(open('$CONFIG_FILE')).get('te_device') or '').lower())")
 
     if [ -z "$MODEL_PATH" ]; then
         # Empty model_path is written by the proxy on intentional unload (VRAM
@@ -251,6 +253,7 @@ if [ "$INTENTIONAL_IDLE" = false ] && [ -z "$MODEL_PATH" ]; then
         [ -z "$LLM_PATH" ] && [ -n "${DISC[5]:-}" ] && LLM_PATH="${DISC[5]}"
         [ -z "$THREADS_CONF" ] && [ -n "${DISC[7]:-}" ] && THREADS_CONF="${DISC[7]}"
         [ -z "$EXTRA_ARGS" ] && [ -n "${DISC[8]:-}" ] && EXTRA_ARGS="${DISC[8]}"
+        [ -z "$TE_DEVICE" ] && [ -n "${DISC[10]:-}" ] && TE_DEVICE=$(echo "${DISC[10]}" | tr '[:upper:]' '[:lower:]')
         if [ -z "$LLM_VISION_PATH" ] && [ -n "${DISC[9]:-}" ]; then
             if [ -f "${DISC[9]}" ]; then
                 LLM_VISION_PATH="${DISC[9]}"
@@ -418,7 +421,7 @@ esac
 # system memory while the picture is drawn, so its room is free for the drawing.
 # With one card nothing is added. Nothing here is a fixed card or a fixed size.
 all_cards_backend() {
-    local cards all largest
+    local cards all largest te_part
     # "<design> <memory in MiB> <name>" for every card, newest design first.
     cards=$("$1" --list-devices 2>&1 | awk -F'\t' '
         match($0, /Device [0-9]+:.*compute capability [0-9.]+/) {
@@ -431,7 +434,11 @@ all_cards_backend() {
     [ "$(printf '%s\n' "$cards" | grep -c .)" -gt 1 ] || return 0
     all=$(printf '%s\n' "$cards" | awk '{ printf "%s%s", (NR > 1 ? "&" : ""), $3 }')
     largest=$(printf '%s\n' "$cards" | sort -s -k2,2rn | awk 'NR == 1 { print $3 }')
-    echo "--backend diffusion=$all,te=$all,vae=$largest --params-backend te=cpu"
+    # A model may ask for its text reader to live in system memory: the big distilled
+    # video models need the card room they would otherwise hold.
+    te_part=$all
+    if [ "$TE_DEVICE" = "cpu" ]; then te_part=cpu; fi
+    echo "--backend diffusion=$all,te=$te_part,vae=$largest --params-backend te=cpu"
 }
 
 # A model's own settings may not put it on fewer cards: those options are taken out.
