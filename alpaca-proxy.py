@@ -9835,8 +9835,9 @@ def _best_face_reference(group: list[Any]) -> str | None:
     if not candidates:
         return None
     try:
-        import face_swap
         from PIL import Image, ImageOps
+
+        import face_swap
 
         best: tuple[Image.Image, Any, str] | None = None
         best_score = -1.0
