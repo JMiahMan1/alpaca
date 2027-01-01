@@ -4218,9 +4218,7 @@ def video_generate_api():
         raw_mode = str(_value("mode", "") or "").strip().lower()
         if raw_mode in ("ai-video", "reference"):
             video_mode = "reference"
-        elif raw_mode in ("stitch", "keyframes"):
-            video_mode = "keyframes"
-        elif not raw_mode and payload.get("keyframes"):
+        elif raw_mode in ("stitch", "keyframes") or (not raw_mode and payload.get("keyframes")):
             video_mode = "keyframes"
         else:
             video_mode = ""
