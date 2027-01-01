@@ -2458,22 +2458,15 @@ class Supervisor:
         if getattr(cursor, "rowcount", 0) <= 0:
             return None
 
-        if age_stop:
-            self.emit(
-                job_id,
-                "FAILED",
-                {"job_id": job_id, "reason": reason, "reasons": reasons, "source": "watchdog",
-                 "previous_state": state, "needs_human": False},
-            )
-        else:
-            self.emit(
-                job_id,
-                "JOB_NEEDS_HUMAN",
-                {"job_id": job_id, "reason": reason, "reasons": reasons, "source": "watchdog", "previous_state": state},
-            )
+        self.emit(
+            job_id,
+            "FAILED",
+            {"job_id": job_id, "reason": reason, "reasons": reasons, "source": "watchdog",
+             "previous_state": state, "needs_human": False},
+        )
 
         # If no live supervisor/worker remains, clean up now. A live worker
-        # will observe the needs_human state and exit its own watch loop.
+        # will observe the stopped state and exit its own watch loop.
         if state == "running" and (age_stop or not self._cancel_observer_alive({"id": job_id, "state": "running"})):
             try:
                 interrupt_active_in_worktree(
@@ -3504,7 +3497,7 @@ class Supervisor:
                                 f"post-commit verification failed {count} time(s) for commit {head[:12] or '?'}"
                                 f" (limit {limit}): {'; '.join(reasons) or outcome.terminal.detail or 'verification_failed'}"
                             )
-                            self._set_state(job_id, "needs_human")
+                            self._set_state(job_id, "failed")
                             self.emit(
                                 job_id,
                                 "VERIFICATION_CIRCUIT_BREAKER",
@@ -3517,9 +3510,13 @@ class Supervisor:
                                     "native_id": entry.native_id,
                                 },
                             )
-                            self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "needs_human": True})
+                            self.emit(
+                                job_id,
+                                "FAILED",
+                                {"job_id": job_id, "reason": reason, "needs_human": False},
+                            )
                             return {
-                                "status": "needs_human",
+                                "status": "failed",
                                 "reason": reason,
                                 "attempts": attempts,
                                 "fallthroughs": fallthroughs,
