@@ -29,8 +29,15 @@ import tempfile
 import threading
 from pathlib import Path
 
-import cv2
-import numpy as np
+try:
+    import cv2
+except ImportError:
+    cv2 = None
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 try:  # onnxruntime is optional: without it the module is a no-op.
     import onnxruntime as _ort
