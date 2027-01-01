@@ -629,3 +629,48 @@ def tick_all_task_files(
             log.exception("tick_task_file failed for %s", r["id"])
             results.append({"task_file_id": str(r["id"]), "dispatched": [], "error": str(exc)})
     return results
+
+
+def migrate_retry_exhausted_items(store: Store) -> dict[str, int]:
+    """One-time migration to revive old retry-exhausted failed items.
+
+    Converts items that were auto-failed due to retry exhaustion into pending
+    status so they can resume automatic retry with the new cooldown mechanism.
+    Items that are explicitly cancelled or disabled stay as failed.
+    Returns counts: {converted, skipped_cancelled, skipped_disabled, skipped_recent}.
+    """
+    now = utc_now_iso()
+    backoff_s = min(RETRY_BACKOFF_CAP_S, RETRY_BACKOFF_BASE_S * 1)  # First retry
+    next_retry_at = epoch_to_iso(time.time() + backoff_s)
+
+    results = {"converted": 0, "skipped_cancelled": 0, "skipped_disabled": 0, "skipped_recent": 0}
+
+    # Get all failed items for enabled task files
+    rows = store.fetchall(
+        """SELECT tfi.id, tfi.task_file_id, tfi.task_key, tfi.title, tfi.retries, tfi.last_reason
+           FROM task_file_items tfi
+           JOIN task_files tf ON tfi.task_file_id = tf.id
+           WHERE tfi.status = 'failed' AND tf.enabled = 1"""
+    )
+
+    for row in rows:
+        item_id = str(row["id"])
+        last_reason = str(row.get("last_reason") or "").lower()
+
+        # Skip items that were explicitly cancelled
+        if "cancelled" in last_reason or "disabled" in last_reason:
+            results["skipped_cancelled"] += 1
+            continue
+
+        # Migrate: reset to pending with retry=1 and cooldown
+        store.execute(
+            "UPDATE task_file_items SET status='pending', job_id=NULL, retries=?, "
+            " last_reason=?, next_retry_at=?, updated_at=? WHERE id=?",
+            (1, last_reason if last_reason else "retry exhaustion", next_retry_at, now, item_id),
+        )
+        results["converted"] += 1
+
+    return results
+
+
+# =============================================================================

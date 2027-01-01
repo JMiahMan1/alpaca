@@ -380,3 +380,55 @@ def test_models_that_refuse_never_stop_a_job(store, tmp_path, monkeypatch, why, 
         store.execute("UPDATE jobs SET state=? WHERE id=?", (state, job_id))
         job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
         assert (supervisor._watchdog_check_job(job, iso_to_epoch(job["updated_at"]), cfg) is not None) == stopped
+
+
+
+
+# --------------------------------------------------- task file migration tests (point 4)
+def test_migrate_retry_exhausted_items_converts_failed_to_pending(store, tmp_path):
+    """migrate_retry_exhausted_items converts retry-exhausted failed items to pending."""
+    from curator.task_files import migrate_retry_exhausted_items
+
+    feed = Feed(store, tmp_path)
+    feed.tick()
+    # Simulate retry exhaustion - keep failing
+    for _i in range(3):
+        feed.end("failed", "all retries exhausted")
+        store.execute("UPDATE task_file_items SET next_retry_at=NULL")
+        feed.tick()
+    # Now manually set job to failed to simulate old behavior (retry exhaustion)
+    store.execute("UPDATE task_file_items SET status='failed', job_id=NULL, retries=10, last_reason='all retries exhausted'")
+    item = feed.item()
+    assert item["status"] == "failed"
+
+    # Run migration
+    results = migrate_retry_exhausted_items(store)
+    assert results["converted"] == 1
+    assert results["skipped_cancelled"] == 0
+
+    # Item should now be pending
+    item = feed.item()
+    assert item["status"] == "pending"
+    assert item["retries"] == 1
+    assert item["next_retry_at"] is not None
+
+
+def test_migrate_skips_cancelled_items(store, tmp_path):
+    """Items explicitly cancelled stay failed after migration."""
+    from curator.task_files import migrate_retry_exhausted_items
+
+    feed = Feed(store, tmp_path)
+    feed.tick()
+    # Manually set to cancelled
+    store.execute("UPDATE task_file_items SET status='failed', job_id=NULL, retries=10, last_reason='cancelled by operator'")
+    item = feed.item()
+    assert item["status"] == "failed"
+
+    # Run migration
+    results = migrate_retry_exhausted_items(store)
+    assert results["converted"] == 0
+    assert results["skipped_cancelled"] == 1
+
+    # Item should still be failed
+    item = feed.item()
+    assert item["status"] == "failed"
