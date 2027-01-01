@@ -52,6 +52,12 @@ _MODEL_FILES = {
     "emap": "identity_emap.npy",
 }
 
+#: Optional portrait detail restorers, keyed by model choice.
+_ENHANCE_FILES = {
+    "gfpgan": "gfpgan_1.4.onnx",
+    "gpen": "gpen_bfr_512.onnx",
+}
+
 #: Canonical model locations, in probe order.
 _MODEL_DIRS = (
     Path("/router-models/companions/identity"),
@@ -123,6 +129,15 @@ def _selective_exit() -> float:
 
 def _color_strength() -> float:
     return _env_float("ALPACA_IDENTITY_COLOR_STRENGTH", 0.0)
+
+
+def _enhance_model() -> str:
+    choice = os.environ.get("ALPACA_IDENTITY_ENHANCE_MODEL", "gfpgan").strip().lower()
+    return choice if choice in _ENHANCE_FILES else "gfpgan"
+
+
+def _enhance_strength() -> float:
+    return _env_float("ALPACA_IDENTITY_ENHANCE_STRENGTH", 0.0)
 
 
 def restore_enabled() -> bool:
@@ -213,6 +228,24 @@ def _emap() -> np.ndarray:
         return np.load(_models_dir() / _MODEL_FILES["emap"]).astype(np.float32)
 
     return _cached("emap", build)
+
+
+def _enhancer():
+    """Portrait detail restorer session for the configured model, or None."""
+    if _ort is None:
+        return None
+    name = _ENHANCE_FILES.get(_enhance_model())
+    directory = _models_dir()
+    if name is None or directory is None or not (directory / name).is_file():
+        return None
+
+    def build():
+        return _ort.InferenceSession(
+            str(directory / name),
+            providers=_providers(),
+        )
+
+    return _cached(f"enhance:{_enhance_model()}", build)
 
 
 # --------------------------------------------------------------------------
@@ -605,6 +638,36 @@ def _match_color(bgr_fake: np.ndarray, aimg: np.ndarray, strength: float) -> np.
     return cv2.cvtColor(out, cv2.COLOR_LAB2BGR)
 
 
+def _enhance_crop(bgr_fake: np.ndarray, strength: float) -> np.ndarray:
+    """Re-render portrait detail on a swapped crop with a restorer network.
+
+    Follows the published face-restoration inference recipe: the crop is
+    bicubic-upscaled to 512, normalized to the signed unit range, run through
+    the model, mapped back, downscaled, and blended by ``strength`` so the
+    scene's own texture is preserved where the restorer is not wanted.
+    """
+    if strength <= 0.0:
+        return bgr_fake
+    session = _enhancer()
+    if session is None:
+        return bgr_fake
+    big = cv2.resize(bgr_fake, (512, 512), interpolation=cv2.INTER_CUBIC)
+    rgb = big[:, :, ::-1].astype(np.float32) / 255.0
+    blob = np.ascontiguousarray(((rgb - 0.5) / 0.5).transpose(2, 0, 1)[None].astype(np.float32))
+    try:
+        pred = session.run(["output"], {"input": blob})[0][0]
+    except Exception:
+        return bgr_fake
+    out = np.clip(pred.transpose(1, 2, 0), -1.0, 1.0)
+    out = (out + 1.0) / 2.0
+    fake = (out * 255.0).round().astype(np.uint8)[:, :, ::-1]
+    fake = cv2.resize(
+        fake, (bgr_fake.shape[1], bgr_fake.shape[0]), interpolation=cv2.INTER_AREA
+    )
+    merged = fake.astype(np.float32) * strength + bgr_fake.astype(np.float32) * (1.0 - strength)
+    return np.clip(merged, 0, 255).astype(np.uint8)
+
+
 def _swap_one(
     target: np.ndarray,
     kps: np.ndarray,
@@ -626,6 +689,7 @@ def _swap_one(
     pred = session.run([out_name], {in_names[0]: blob, in_names[1]: latent.astype(np.float32)})[0]
     img_fake = pred.transpose((0, 2, 3, 1))[0]
     bgr_fake = np.clip(255 * img_fake, 0, 255).astype(np.uint8)[:, :, ::-1]
+    bgr_fake = _enhance_crop(bgr_fake, _enhance_strength())
     if color_strength > 0.0:
         bgr_fake = _match_color(bgr_fake, aimg, color_strength)
     return _paste_back(target, bgr_fake, aimg, matrix)

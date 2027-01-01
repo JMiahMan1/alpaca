@@ -523,3 +523,74 @@ def test_match_color_shifts_tone_toward_target():
         atol=2.0,
     )
     assert identity_restore._match_color(fake, target, 0.0) is fake
+
+
+class _FakeEnhanceSession:
+    """Marks bright pixels darker: cheap, deterministic stand-in."""
+
+    def run(self, _outputs, feeds):
+        blob = feeds["input"]
+        rgb = ((blob[0].transpose(1, 2, 0) * 0.5 + 0.5) * 255.0)
+        rgb = rgb[..., ::-1] * 0.5  # halve brightness, keep channels
+        out = (rgb[..., ::-1] / 127.5 - 1.0).transpose(2, 0, 1)[None]
+        return [out.astype(np.float32)]
+
+
+def test_enhance_crop_disabled_by_default(monkeypatch):
+    monkeypatch.setattr(identity_restore, "_enhance_strength", lambda: 0.0)
+    fake = np.full((128, 128, 3), 200, np.uint8)
+    assert identity_restore._enhance_crop(fake.copy(), 0.0) is not fake
+    assert np.array_equal(identity_restore._enhance_crop(fake.copy(), 0.0), fake)
+
+
+def test_enhance_crop_blends_by_strength(monkeypatch):
+    monkeypatch.setattr(identity_restore, "_enhance_strength", lambda: 1.0)
+    monkeypatch.setattr(identity_restore, "_enhancer", lambda: _FakeEnhanceSession())
+    fake = np.full((128, 128, 3), 200, np.uint8)
+    out = identity_restore._enhance_crop(fake, 1.0)
+    assert out.shape == fake.shape
+    assert out.mean() < 200  # the fake session darkened the crop
+
+
+def test_enhance_crop_partial_strength_stays_between(monkeypatch):
+    monkeypatch.setattr(identity_restore, "_enhance_strength", lambda: 0.5)
+    monkeypatch.setattr(identity_restore, "_enhancer", lambda: _FakeEnhanceSession())
+    fake = np.full((128, 128, 3), 200, np.uint8)
+    out = identity_restore._enhance_crop(fake, 0.5)
+    assert 60 < out.mean() < 200
+
+
+def test_enhance_crop_missing_session_passthrough(monkeypatch):
+    monkeypatch.setattr(identity_restore, "_enhance_strength", lambda: 0.9)
+    monkeypatch.setattr(identity_restore, "_enhancer", lambda: None)
+    fake = np.full((128, 128, 3), 120, np.uint8)
+    assert np.array_equal(identity_restore._enhance_crop(fake, 0.9), fake)
+
+
+def test_swap_one_applies_enhancement(monkeypatch):
+    calls = {}
+
+    class _FakeSwapSession:
+        def get_inputs(self):
+            return [type("I", (), {"name": "target"})(), type("I", (), {"name": "source"})()]
+
+        def get_outputs(self):
+            return [type("O", (), {"name": "out"})()]
+
+        def run(self, names, feeds):
+            calls["swap"] = True
+            return [np.zeros((1, 3, 128, 128), np.float32)]
+
+    def fake_enhance(crop, strength):
+        calls["strength"] = strength
+        return crop
+
+    emap = np.eye(512, dtype=np.float32)
+    monkeypatch.setattr(identity_restore, "_swapper", lambda: _FakeSwapSession())
+    monkeypatch.setattr(identity_restore, "_emap", lambda: emap)
+    monkeypatch.setattr(identity_restore, "_enhance_strength", lambda: 0.75)
+    monkeypatch.setattr(identity_restore, "_enhance_crop", fake_enhance)
+    target = np.zeros((64, 64, 3), np.uint8)
+    kps = np.full((5, 2), 20.0, np.float32)
+    identity_restore._swap_one(target, kps, np.eye(512, dtype=np.float32)[0], 0.0)
+    assert calls == {"swap": True, "strength": 0.75}
