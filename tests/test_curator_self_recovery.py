@@ -317,6 +317,38 @@ def test_stop_status_attempt_time_limit_continues_not_asks(world):
     assert status["recovery_try"] == 0
 
 
+def test_verification_failure_stop_continues_automatically(world):
+    """An ordinary verification-failure stop is retried by itself, never parked."""
+    store, job, event, *_ = world
+    row = job()
+    event("JOB_NEEDS_HUMAN", NOW - 120, reason="verification failed 10 times across commits/models (limit 10)")
+    found = decide(store, row)
+    assert found.action == "continue"
+    # The recovery brief asks for a different way right away: looping on the
+    # same verification is exactly what a rethink is for.
+    brief_text = sr.continue_brief(row, found.reason, tries=0)
+    assert "contradicts a passing" in brief_text
+
+
+def test_verification_failure_asks_after_exhausted_tries(world):
+    """A person is asked only once the recovery budget is spent, not before."""
+    store, job, event, *_ = world
+    row = job()
+    reason = "verification failed 10 times across commits/models (limit 10)"
+    for _ in range(sr.max_recoveries() - 1):
+        event("JOB_RECOVERED", NOW - 9000)
+    event("JOB_NEEDS_HUMAN", NOW - 120, reason=reason)
+    status = sr.stop_status(store, row, NOW, alive=lambda _job: False)
+    assert status["asks_person"] is False
+    event("JOB_RECOVERED", NOW - 60, attempt_try=sr.max_recoveries())
+    event("JOB_NEEDS_HUMAN", NOW - 30, reason=reason)
+    found = decide(store, row)
+    assert (found.action, found.tries) == ("ask", sr.max_recoveries())
+    status = sr.stop_status(store, row, NOW, alive=lambda _job: False)
+    assert status["asks_person"] is True
+    assert status["continues_at"] is None
+
+
 def test_stop_status_attempt_time_limit_after_recovery_resets_phase(world):
     """After JOB_RECOVERED advances restart_sequence, stop_status counts the new try."""
     store, job, event, *_ = world

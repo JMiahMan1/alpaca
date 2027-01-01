@@ -2276,18 +2276,26 @@ class Supervisor:
             " AND sequence>? ORDER BY sequence ASC",
             (job_id, since),
         )
+        # Verification-failure accounting is scoped to the current restart
+        # phase like every other counter here: ``since`` is the sequence of the
+        # latest restart event (JOB_RECOVERED, AI_FIXUP_QUEUED, REVIEW_VERDICT,
+        # LANDING_FIXUP_QUEUED), so a recovered job gets a genuinely fresh
+        # verification budget instead of being re-stopped a minute later for
+        # failures the last phase already paid for. Each event is one distinct
+        # failed check, not one counted twice: VERIFY_FIXUP is a failed check
+        # the session was told to fix and kept going (capped by
+        # MAX_VERIFY_FIXUPS per route run), VERIFICATION_FAILED is a failed
+        # check that ended the route's turn; no path emits both for the same
+        # check. Runaway protection across phases is CURATOR_MAX_RECOVERIES:
+        # after that many automatic recoveries a person is asked (see
+        # self_recovery.decide), so a job cannot loop through fresh budgets
+        # forever.
         total_verif_row = self.store.fetchone(
             "SELECT COUNT(*) AS n FROM job_events WHERE job_id=?"
             " AND type IN ('VERIFICATION_FAILED', 'VERIFY_FIXUP') AND sequence>?",
             (job_id, since),
         ) or {"n": 0}
         total_verification_failures = int(total_verif_row["n"])
-        hard_verif_row = self.store.fetchone(
-            "SELECT COUNT(*) AS n FROM job_events WHERE job_id=?"
-            " AND type IN ('VERIFICATION_FAILED', 'VERIFY_FIXUP')",
-            (job_id,),
-        ) or {"n": 0}
-        hard_verification_failures = int(hard_verif_row["n"])
         newest_attempt = self.store.fetchone(
             "SELECT payload_json FROM job_events WHERE job_id=? AND type='ATTEMPT_STARTED' ORDER BY sequence DESC LIMIT 1",
             (job_id,),
@@ -2377,11 +2385,6 @@ class Supervisor:
             if total_verification_failures >= cfg.get("max_verification_failures_total", 10):
                 reasons.append(
                     f"verification failed {total_verification_failures} times across commits/models"
-                    f" (limit {cfg.get('max_verification_failures_total', 10)})"
-                )
-            if hard_verification_failures >= cfg.get("max_verification_failures_total", 10):
-                reasons.append(
-                    f"verification failed {hard_verification_failures} times across this job"
                     f" (limit {cfg.get('max_verification_failures_total', 10)})"
                 )
             if attempt_work_s >= cfg.get("max_job_age_s", 3600):
