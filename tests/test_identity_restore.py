@@ -759,3 +759,31 @@ def test_identify_faces_names_matched_faces(monkeypatch):
         {"box": [2, 2, 8, 8], "score": 0.99, "name": "Michele", "match": pytest.approx(0.8, abs=1e-4)},
         {"box": [9, 9, 4, 4], "score": 0.99, "name": "Jeremiah", "match": pytest.approx(0.7, abs=1e-4)},
     ]
+
+
+def test_identify_faces_leaves_strangers_unnamed(monkeypatch):
+    probe, ref = b"probe", b"ref"
+    probe_bgr, ref_bgr = np.zeros((6, 6, 3), np.uint8), np.ones((6, 6, 3), np.uint8)
+    kps = np.zeros((5, 2), np.float32)
+    hers = np.eye(512, dtype=np.float32)[0]
+    stranger = np.eye(512, dtype=np.float32)[2]
+    monkeypatch.setattr(
+        identity_restore, "_decode_bgr", lambda data: {probe: probe_bgr, ref: ref_bgr}.get(data)
+    )
+    monkeypatch.setattr(
+        identity_restore,
+        "_detect_faces",
+        lambda bgr: {id(probe_bgr): [dict(_fake_det(kps, 10), box=[0, 0, 6, 6])], id(ref_bgr): [dict(_fake_det(kps, 10), box=[0, 0, 6, 6])]}.get(id(bgr), []),
+    )
+    monkeypatch.setattr(
+        identity_restore,
+        "_embed",
+        lambda bgr, kps: {(id(probe_bgr), 0.0): stranger, (id(ref_bgr), 0.0): hers}.get((id(bgr), float(kps[0, 0]))),
+    )
+    faces = identity_restore.identify_faces(probe, {"Michele": [ref]})
+    assert faces == [{"box": [0, 0, 6, 6], "score": 0.99, "name": None, "match": 0.0}]
+
+
+def test_identify_faces_skips_unreadable_input(monkeypatch):
+    monkeypatch.setattr(identity_restore, "_decode_bgr", lambda data: None)
+    assert identity_restore.identify_faces(b"junk", {"A": [b"r"]}) == []

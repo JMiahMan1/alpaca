@@ -2455,3 +2455,67 @@ def test_send_back_from_landing_resets_watchdog_and_promotes_priority(api, store
     assert ev["type"] == "LANDING_FIXUP_QUEUED"
     from curator.self_recovery import restart_sequence
     assert restart_sequence(store, job_id) > 0
+
+
+def _seed_job(store, job_id, state="done"):
+    now_iso = utc_now_iso()
+    store.execute(
+        "INSERT INTO jobs (id, worktree, kind, lane, priority, privacy, state, brief_path, created_at, updated_at)"
+        " VALUES (?, '', 'backend_agentic', 3, 2, 'dev', ?, '', ?, ?)",
+        (job_id, state, now_iso, now_iso),
+    )
+
+
+def test_mechanical_plan_and_going_live_stops_never_ask_a_person(store, api, tmp_path, monkeypatch):
+    """A plan item put aside and a deploy that never went live are mechanical records, never person questions."""
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    app = create_app(api, brief_dir=tmp_path / "briefs")
+    _seed_job(store, "job_plan")
+    _seed_job(store, "job_live")
+    store.execute(
+        "INSERT INTO landings (job_id, sha, state, repo, queued_at, updated_at) VALUES (?, ?, 'merged', ?, ?, ?)",
+        ("job_live", "abc123", "someone/thing", utc_now_iso(), utc_now_iso()),
+    )
+
+    app.state.planner.tell(
+        "job_plan", "The plan item \"thing\" did not move in 2 jobs; it is put aside until its text changes.")
+    app.state.goer.tell("someone/thing", "abc123 could not be put live, 3 times: boom")
+
+    for job_id in ("job_plan", "job_live"):
+        types = [event["type"] for event in store.events(job_id)]
+        assert "JOB_NEEDS_HUMAN" not in types
+    aside = next(event for event in store.events("job_plan") if event["type"] == "PLAN_ITEM_ASIDE")
+    assert aside["payload"]["needs_human"] is False
+    stuck = next(event for event in store.events("job_live") if event["type"] == "GOING_LIVE_STUCK")
+    assert stuck["payload"]["needs_human"] is False
+    assert "JOB_NEEDS_HUMAN" not in [event["type"] for event in store.events("job_live")]
+    # The job keeps its own state: a done job is not parked by a failed live check.
+    assert store.fetchone("SELECT state FROM jobs WHERE id='job_live'")["state"] == "done"
+
+
+def test_landing_genuine_approval_parks_the_job_but_mechanical_stop_recovers(store, api, tmp_path, monkeypatch):
+    """Only the genuine safety/merge approvals ask a person; ordinary landing stops fail recoverably."""
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    app = create_app(api, brief_dir=tmp_path / "briefs")
+    _seed_job(store, "job_genuine")
+    _seed_job(store, "job_mechanical")
+
+    app.state.lander.needs_person(
+        "job_genuine",
+        "Approved, but it cannot land by itself: it shares no history with the base: please look at it and merge it",
+        True,
+    )
+    app.state.lander.needs_person(
+        "job_mechanical",
+        "Approved, but it cannot land by itself: its checks do not finish",
+        False,
+    )
+
+    genuine = store.fetchone("SELECT state FROM jobs WHERE id='job_genuine'")
+    assert genuine["state"] == "needs_human"
+    ask = next(event for event in store.events("job_genuine") if event["type"] == "JOB_NEEDS_HUMAN")
+    assert ask["payload"]["needs_human"] is True
+    mechanical = store.fetchone("SELECT state FROM jobs WHERE id='job_mechanical'")
+    assert mechanical["state"] == "failed"
+    stop = next(event for event in store.events("job_mechanical") if event["type"] == "FAILED")
+    assert stop["payload"]["needs_human"] is False
