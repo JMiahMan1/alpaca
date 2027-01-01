@@ -720,8 +720,10 @@ class Landing:
 
     def _stop(self, row: dict[str, Any], why: str) -> None:
         """An ordinary mechanical landing stop: the job fails recoverably and self-recovery retries it."""
-        # Update landing status but do NOT ask a person - let self_recovery handle it
         self._set(row, "failed", why)
+        # Move the job itself to recoverable failed and emit FAILED so self_recovery
+        # can pick it up again; a landing row alone leaves the job stuck as done.
+        self.needs_person(row["job_id"], f"Approved, but it cannot land by itself: {why}", False)
 
     def _genuine_stop(self, row: dict[str, Any], why: str) -> None:
         """A safety or merge approval only a person can give: the job waits for them, not for a retry."""

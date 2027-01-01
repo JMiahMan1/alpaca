@@ -255,6 +255,7 @@ def test_no_checks_never_counts_as_green(world):
     assert world.store.fetchone("SELECT merged_sha FROM landings")["merged_sha"] != first
     world.later(NO_CHECKS_S + 1)
     assert world.state == "failed"
+    assert world.stopped and world.stopped[-1][2] is False, "a mechanical landing stop stays recoverable"
 
 
 def test_an_overlooked_push_lands_by_itself_the_second_time(world):
