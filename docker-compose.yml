@@ -263,8 +263,9 @@ services:
 
   alpaca-proxy:
     # routing state plus the completed-request buffer, which is capped
-    # at 200 records and observed carrying ~1.9 MB of base64 image each.
-    mem_limit: 4g
+    # at 200 records and observed carrying ~1.9 MB of base64 image each,
+    # plus the CPU portrait-restoration sessions and one BGR frame buffer.
+    mem_limit: 6g
     build:
       context: .
       dockerfile: Dockerfile.proxy
@@ -295,6 +296,7 @@ services:
       - ./online_providers.py:/app/online_providers.py:ro
       - ./face_swap.py:/app/face_swap.py:ro
       - ./image_loras.py:/app/image_loras.py:ro
+      - ./identity_restore.py:/app/identity_restore.py:ro
       - ./data:/app/data
     environment:
       TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC

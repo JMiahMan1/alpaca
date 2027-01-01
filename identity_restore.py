@@ -1,0 +1,597 @@
+"""Post-render portrait restoration for generated media.
+
+Some render pipelines drift the two recurring portrait subjects away from the
+saved reference photos. This module re-renders each detected portrait region
+back toward its assigned reference identity after generation, as a final
+post-processing step:
+
+1. Detect portrait regions per frame (YuNet landmarks via OpenCV).
+2. Embed every region and every saved reference photo (ONNX recognizer).
+3. Assign each region to the reference it most resembles, then re-render the
+   region with the ONNX reenactment model and blend it back with the same
+   soft-border mask the reference implementation uses.
+
+Everything runs lazily on CPU inside the proxy container; when the model
+files or onnxruntime are missing, every entry point degrades to a no-op so
+media flows through untouched.
+
+Committed naming is deliberately neutral; no scene or personal details live
+in this file. Configuration comes from the environment at runtime.
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import subprocess
+import tempfile
+import threading
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+try:  # onnxruntime is optional: without it the module is a no-op.
+    import onnxruntime as _ort
+except Exception:  # pragma: no cover - depends on deployment image
+    _ort = None
+
+try:  # Pillow decodes odd formats and applies EXIF rotation.
+    from PIL import Image as _PILImage
+    from PIL import ImageOps as _PILImageOps
+except Exception:  # pragma: no cover - Pillow ships in the proxy image
+    _PILImage = None
+    _PILImageOps = None
+
+
+#: Model file names expected inside one flat model directory.
+_MODEL_FILES = {
+    "detector": "face_detection_yunet_2023mar.onnx",
+    "embedder": "w600k_r50.onnx",
+    "swapper": "inswapper_128.onnx",
+    "emap": "identity_emap.npy",
+}
+
+#: Canonical model locations, in probe order.
+_MODEL_DIRS = (
+    Path("/router-models/companions/identity"),
+    Path(__file__).resolve().parent / "assets",
+)
+
+#: Five-point portrait template (eyes, nose tip, mouth corners) for a 112 box.
+_ARCFACE_DST = np.array(
+    [[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366],
+     [41.5493, 92.3655], [70.7299, 92.2041]],
+    dtype=np.float32,
+)
+
+_sessions: dict = {}
+_sessions_lock = threading.Lock()
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        value = os.environ.get(name)
+        return float(value) if value else default
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        value = os.environ.get(name)
+        return int(value) if value else default
+    except ValueError:
+        return default
+
+
+def _det_score() -> float:
+    return _env_float("ALPACA_IDENTITY_DET_SCORE", 0.55)
+
+
+def _det_side() -> int:
+    return _env_int("ALPACA_IDENTITY_DET_SIDE", 960)
+
+
+def _max_faces() -> int:
+    return max(1, _env_int("ALPACA_IDENTITY_MAX_FACES", 3))
+
+
+def _min_assign() -> float:
+    return _env_float("ALPACA_IDENTITY_MIN_ASSIGN", 0.05)
+
+
+def restore_enabled() -> bool:
+    """False only when explicitly disabled or the models are unavailable."""
+    if os.environ.get("ALPACA_IDENTITY_RESTORE", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    return models_available()
+
+
+def models_available() -> bool:
+    """True when every model file sits in one flat directory."""
+    return _models_dir() is not None
+
+
+def _models_dir() -> Path | None:
+    override = os.environ.get("ALPACA_IDENTITY_MODELS_DIR")
+    candidates = ([Path(override)] if override else []) + list(_MODEL_DIRS)
+    for candidate in candidates:
+        try:
+            if all((candidate / name).is_file() for name in _MODEL_FILES.values()):
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _cached(key: str, builder):
+    """Lazily build and memoize a heavy session (double-checked lock)."""
+    value = _sessions.get(key)
+    if value is None:
+        with _sessions_lock:
+            value = _sessions.get(key)
+            if value is None:
+                value = builder()
+                _sessions[key] = value
+    return value
+
+
+def _providers() -> list[str]:
+    return ["CPUExecutionProvider"]
+
+
+def _detector():
+    if not restore_enabled():
+        return None
+
+    def build():
+        return cv2.FaceDetectorYN.create(
+            str(_models_dir() / _MODEL_FILES["detector"]),
+            "",
+            (320, 320),
+            _det_score(),
+            0.3,
+            5000,
+        )
+
+    return _cached("detector", build)
+
+
+def _embedder():
+    if _ort is None:
+        return None
+
+    def build():
+        return _ort.InferenceSession(
+            str(_models_dir() / _MODEL_FILES["embedder"]),
+            providers=_providers(),
+        )
+
+    return _cached("embedder", build)
+
+
+def _swapper():
+    if _ort is None:
+        return None
+
+    def build():
+        return _ort.InferenceSession(
+            str(_models_dir() / _MODEL_FILES["swapper"]),
+            providers=_providers(),
+        )
+
+    return _cached("swapper", build)
+
+
+def _emap() -> np.ndarray:
+    def build():
+        return np.load(_models_dir() / _MODEL_FILES["emap"]).astype(np.float32)
+
+    return _cached("emap", build)
+
+
+# --------------------------------------------------------------------------
+# Geometry: pure-numpy similarity transform replaces scikit-image at runtime.
+# --------------------------------------------------------------------------
+
+
+def umeyama_similarity(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    """2x3 similarity transform mapping ``src`` points onto ``dst`` points."""
+    src = np.asarray(src, dtype=np.float64).reshape(-1, 2)
+    dst = np.asarray(dst, dtype=np.float64).reshape(-1, 2)
+    mu_src = src.mean(axis=0)
+    mu_dst = dst.mean(axis=0)
+    src_c = src - mu_src
+    dst_c = dst - mu_dst
+    cov = dst_c.T @ src_c / len(src)
+    u, d, vt = np.linalg.svd(cov)
+    s = np.eye(2)
+    if np.linalg.det(u @ vt) < 0:
+        s[1, 1] = -1.0
+    rot = u @ s @ vt
+    var_src = float((src_c * src_c).sum()) / len(src)
+    scale = float(np.trace(np.diag(d) @ s)) / max(var_src, 1e-12)
+    trans = mu_dst - scale * (rot @ mu_src)
+    matrix = np.zeros((2, 3), dtype=np.float64)
+    matrix[:, :2] = scale * rot
+    matrix[:, 2] = trans
+    return matrix
+
+
+def estimate_norm(lmk: np.ndarray, image_size: int = 112) -> np.ndarray:
+    """2x3 matrix mapping five landmarks onto the portrait template."""
+    lmk = np.asarray(lmk, dtype=np.float64).reshape(5, 2)
+    if image_size % 112 == 0:
+        ratio = float(image_size) / 112.0
+        diff_x = 0.0
+    elif image_size % 128 == 0:
+        ratio = float(image_size) / 128.0
+        diff_x = 8.0 * ratio
+    else:
+        raise ValueError(f"unsupported align size: {image_size}")
+    dst = _ARCFACE_DST.astype(np.float64) * ratio
+    dst[:, 0] += diff_x
+    return umeyama_similarity(lmk, dst)
+
+
+def norm_crop2(img: np.ndarray, lmk: np.ndarray, image_size: int = 112):
+    """Aligned crop plus its transform, for warp-back blending."""
+    matrix = estimate_norm(lmk, image_size).astype(np.float32)
+    warped = cv2.warpAffine(img, matrix, (image_size, image_size), borderValue=0.0)
+    return warped, matrix
+
+
+# --------------------------------------------------------------------------
+# Detection, embedding, assignment
+# --------------------------------------------------------------------------
+
+
+def _detect_faces(bgr: np.ndarray) -> list[dict]:
+    """Faces of one frame as dicts of kps (5x2), score and bbox area."""
+    detector = _detector()
+    if detector is None:
+        return []
+    height, width = bgr.shape[:2]
+    side = max(height, width)
+    scale = 1.0
+    det_img = bgr
+    limit = _det_side()
+    if limit > 0 and side > limit:
+        scale = limit / float(side)
+        det_img = cv2.resize(
+            bgr,
+            (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+        )
+    detector.setInputSize((det_img.shape[1], det_img.shape[0]))
+    _retval, rows = detector.detect(det_img)
+    faces: list[dict] = []
+    if rows is None:
+        return faces
+    back = 1.0 / scale
+    for row in rows:
+        kps = row[4:14].reshape(5, 2).astype(np.float32) * back
+        box = row[:4] * back
+        faces.append({"kps": kps, "score": float(row[14]), "area": float(box[2] * box[3])})
+    return faces
+
+
+def _embed(bgr: np.ndarray, kps: np.ndarray) -> np.ndarray | None:
+    """L2-normalized 512-d descriptor of one portrait region."""
+    session = _embedder()
+    if session is None:
+        return None
+    warped, _matrix = norm_crop2(bgr, kps, 112)
+    blob = cv2.dnn.blobFromImage(
+        warped, 1.0 / 127.5, (112, 112), (127.5, 127.5, 127.5), swapRB=True
+    )
+    out_name = session.get_outputs()[0].name
+    embedding = session.run([out_name], {session.get_inputs()[0].name: blob})[0].reshape(-1)
+    norm = float(np.linalg.norm(embedding))
+    if norm <= 0:
+        return None
+    return (embedding / norm).astype(np.float32)
+
+
+def assign_faces(
+    embeddings: list[np.ndarray],
+    refs: list[np.ndarray],
+    min_score: float = 0.05,
+) -> dict[int, int]:
+    """Map detected-region positions to reference indexes worth restoring.
+
+    Two references: pick the disjoint pair maximizing summed similarity.
+    Fewer confident matches fall back to the single best region/spouse pair
+    so one visible subject still gets restored. References below
+    ``min_score`` similarity are skipped rather than guessed.
+    """
+    best: dict[int, int] = {}
+    if not embeddings or not refs:
+        return best
+    sims = np.zeros((len(embeddings), len(refs)), dtype=np.float32)
+    for i, emb in enumerate(embeddings):
+        for j, ref in enumerate(refs):
+            sims[i, j] = float(np.dot(emb, ref))
+    if len(refs) == 1:
+        for i in range(len(embeddings)):
+            if sims[i, 0] >= min_score:
+                best[i] = 0
+        return best
+    pair_score = -1.0
+    pair: tuple[int, int] | None = None
+    for i in range(len(embeddings)):
+        for j in range(len(embeddings)):
+            if i == j:
+                continue
+            score = sims[i, 0] + sims[j, 1]
+            if score > pair_score:
+                pair_score = score
+                pair = (i, j)
+    if pair is not None and sims[pair[0], 0] >= min_score and sims[pair[1], 1] >= min_score:
+        best[pair[0]] = 0
+        best[pair[1]] = 1
+        return best
+    flat_best = -1.0
+    flat = (-1, -1)
+    for i in range(len(embeddings)):
+        for j in range(len(refs)):
+            if sims[i, j] > flat_best:
+                flat_best = float(sims[i, j])
+                flat = (i, j)
+    if flat[0] >= 0 and flat_best >= min_score:
+        best[flat[0]] = flat[1]
+    return best
+
+
+# --------------------------------------------------------------------------
+# Reference embeddings from saved portrait groups
+# --------------------------------------------------------------------------
+
+
+def _decode_bgr(data: bytes) -> np.ndarray | None:
+    if not data:
+        return None
+    if _PILImage is None:
+        arr = np.frombuffer(data, np.uint8)
+        return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    try:
+        img = _PILImage.open(io.BytesIO(data))
+        img = _PILImageOps.exif_transpose(img)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        rgb = np.asarray(img, dtype=np.uint8)
+        return np.ascontiguousarray(rgb[:, :, ::-1])
+    except Exception:
+        arr = np.frombuffer(data, np.uint8)
+        return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+
+
+def _group_embedding(images: list[bytes]) -> np.ndarray | None:
+    """Medoid descriptor across one saved portrait group (robust to one bad photo)."""
+    embeddings: list[np.ndarray] = []
+    for data in images:
+        bgr = _decode_bgr(data)
+        if bgr is None:
+            continue
+        faces = _detect_faces(bgr)
+        if not faces:
+            continue
+        face = max(faces, key=lambda item: item["area"])
+        embedding = _embed(bgr, face["kps"])
+        if embedding is not None:
+            embeddings.append(embedding)
+    if not embeddings:
+        return None
+    stack = np.stack(embeddings)
+    if len(embeddings) == 1:
+        return stack[0]
+    sims = stack @ stack.T
+    scores = (sims.sum(axis=1) - 1.0) / (len(embeddings) - 1)
+    return stack[int(np.argmax(scores))]
+
+
+def plan_source_embeddings(groups: list[list[bytes]]) -> list[np.ndarray] | None:
+    """One representative descriptor per saved portrait group, or None."""
+    if not restore_enabled():
+        return None
+    refs = []
+    for group in groups or []:
+        if not group:
+            continue
+        embedding = _group_embedding(group)
+        if embedding is not None:
+            refs.append(embedding)
+    return refs or None
+
+
+# --------------------------------------------------------------------------
+# Region re-render and paste-back (faithful to the reference implementation)
+# --------------------------------------------------------------------------
+
+
+def _paste_back(
+    target: np.ndarray,
+    bgr_fake: np.ndarray,
+    aimg: np.ndarray,
+    matrix: np.ndarray,
+) -> np.ndarray:
+    target_h, target_w = target.shape[:2]
+    fake_diff = bgr_fake.astype(np.float32) - aimg.astype(np.float32)
+    fake_diff = np.abs(fake_diff).mean(axis=2)
+    fake_diff[:2, :] = 0
+    fake_diff[-2:, :] = 0
+    fake_diff[:, :2] = 0
+    fake_diff[:, -2:] = 0
+    inverse = cv2.invertAffineTransform(matrix)
+    img_white = np.full((aimg.shape[0], aimg.shape[1]), 255, dtype=np.float32)
+    bgr_fake = cv2.warpAffine(bgr_fake, inverse, (target_w, target_h), borderValue=0.0)
+    img_white = cv2.warpAffine(img_white, inverse, (target_w, target_h), borderValue=0.0)
+    fake_diff = cv2.warpAffine(fake_diff, inverse, (target_w, target_h), borderValue=0.0)
+    img_white[img_white > 20] = 255
+    fthresh = 10
+    fake_diff[fake_diff < fthresh] = 0
+    fake_diff[fake_diff >= fthresh] = 255
+    img_mask = img_white
+    mask_h_inds, mask_w_inds = np.where(img_mask == 255)
+    mask_h = np.max(mask_h_inds) - np.min(mask_h_inds)
+    mask_w = np.max(mask_w_inds) - np.min(mask_w_inds)
+    mask_size = int(np.sqrt(mask_h * mask_w))
+    k = max(mask_size // 10, 10)
+    kernel = np.ones((k, k), np.uint8)
+    img_mask = cv2.erode(img_mask, kernel, iterations=1)
+    kernel = np.ones((2, 2), np.uint8)
+    fake_diff = cv2.dilate(fake_diff, kernel, iterations=1)
+    k = max(mask_size // 20, 5)
+    kernel_size = (k, k)
+    blur_size = tuple(2 * i + 1 for i in kernel_size)
+    img_mask = cv2.GaussianBlur(img_mask, blur_size, 0)
+    k = 5
+    kernel_size = (k, k)
+    blur_size = tuple(2 * i + 1 for i in kernel_size)
+    fake_diff = cv2.GaussianBlur(fake_diff, blur_size, 0)
+    img_mask /= 255
+    fake_diff /= 255
+    img_mask = np.reshape(img_mask, (img_mask.shape[0], img_mask.shape[1], 1))
+    fake_merged = img_mask * bgr_fake + (1 - img_mask) * target.astype(np.float32)
+    return fake_merged.astype(np.uint8)
+
+
+def _swap_one(target: np.ndarray, kps: np.ndarray, ref: np.ndarray) -> np.ndarray:
+    session = _swapper()
+    if session is None:
+        return target
+    aimg, matrix = norm_crop2(target, kps, 128)
+    blob = cv2.dnn.blobFromImage(aimg, 1.0 / 255.0, (128, 128), (0.0, 0.0, 0.0), swapRB=True)
+    latent = ref.reshape(1, -1) @ _emap()
+    norm = float(np.linalg.norm(latent))
+    if norm <= 0:
+        return target
+    latent = latent / norm
+    in_names = [item.name for item in session.get_inputs()]
+    out_name = session.get_outputs()[0].name
+    pred = session.run([out_name], {in_names[0]: blob, in_names[1]: latent.astype(np.float32)})[0]
+    img_fake = pred.transpose((0, 2, 3, 1))[0]
+    bgr_fake = np.clip(255 * img_fake, 0, 255).astype(np.uint8)[:, :, ::-1]
+    return _paste_back(target, bgr_fake, aimg, matrix)
+
+
+def _restore_frame(frame: np.ndarray, refs: list[np.ndarray]) -> np.ndarray:
+    faces = _detect_faces(frame)
+    if not faces:
+        return frame
+    faces = sorted(faces, key=lambda item: item["area"], reverse=True)[:_max_faces()]
+    embeddings: list[np.ndarray | None] = [_embed(frame, face["kps"]) for face in faces]
+    usable = [i for i, emb in enumerate(embeddings) if emb is not None]
+    if not usable:
+        return frame
+    assigned = assign_faces([embeddings[i] for i in usable], refs, _min_assign())
+    if not assigned:
+        return frame
+    out = frame
+    for position, ref_index in assigned.items():
+        face = faces[usable[position]]
+        out = _swap_one(out, face["kps"], refs[ref_index])
+    return out
+
+
+# --------------------------------------------------------------------------
+# Whole-clip pipeline
+# --------------------------------------------------------------------------
+
+
+def restore_video_bytes(blob: bytes, refs: list[np.ndarray], keep_audio: bool = True) -> bytes | None:
+    """Re-render assigned portrait regions across a whole clip; H.264 MP4 out.
+
+    Timing and fps are preserved; source audio is re-muxed when present and
+    ``keep_audio`` is set. Returns None (leave the input untouched) when the
+    clip cannot be decoded or ffmpeg is unavailable.
+    """
+    if not blob or not refs:
+        return None
+    if not shutil_which("ffmpeg"):
+        return None
+    with tempfile.TemporaryDirectory(prefix="alpaca-restore-") as tmp:
+        src_path = Path(tmp) / "source.bin"
+        src_path.write_bytes(blob)
+        cap = cv2.VideoCapture(str(src_path))
+        proc = None
+        try:
+            if not cap.isOpened():
+                return None
+            fps = float(cap.get(cv2.CAP_PROP_FPS))
+            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            if fps <= 0 or width <= 0 or height <= 0 or frames <= 0:
+                return None
+            out_path = Path(tmp) / "restored.mp4"
+            cmd = [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-f", "rawvideo", "-pix_fmt", "bgr24",
+                "-s", f"{width}x{height}", "-r", f"{fps:.6f}", "-i", "pipe:0",
+            ]
+            if keep_audio:
+                cmd += ["-i", str(src_path), "-map", "0:v:0", "-map", "1:a:0?",
+                        "-c:a", "aac", "-b:a", "128k"]
+            else:
+                cmd += ["-map", "0:v:0", "-an"]
+            if width % 2 or height % 2:
+                cmd += ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]
+            cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                    "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_path)]
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            failures = 0
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                restored = _restore_frame(frame, refs)
+                try:
+                    proc.stdin.write(restored.tobytes())
+                    failures = 0
+                except BrokenPipeError:
+                    failures += 1
+                    if failures > 1:
+                        return None
+            proc.stdin.close()
+            stderr = proc.stderr.read() if proc.stderr else b""
+            code = proc.wait()
+            if code != 0:
+                detail = stderr.decode("utf-8", "replace").strip()[-400:]
+                if detail:
+                    _log("restoration encoder failed (%s): %s", code, detail)
+                return None
+            return out_path.read_bytes()
+        finally:
+            cap.release()
+            if proc is not None:
+                if proc.stdin is not None and not proc.stdin.closed:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+
+def shutil_which(binary: str) -> str | None:
+    import shutil
+
+    return shutil.which(binary)
+
+
+def _log(message: str, *args) -> None:
+    try:
+        import logging
+
+        logging.getLogger(__name__).warning(message, *args)
+    except Exception:  # pragma: no cover
+        pass

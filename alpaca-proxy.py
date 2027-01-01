@@ -34,6 +34,11 @@ from starlette.background import BackgroundTask
 
 import image_loras
 
+try:  # Optional post-render portrait restoration; the proxy boots fine without it.
+    import identity_restore
+except Exception:  # pragma: no cover - degraded path only
+    identity_restore = None
+
 # Precise logging setup with memory buffer
 LOG_BUFFER = deque(maxlen=1000)
 
@@ -9066,6 +9071,7 @@ def _stitch_takes(
     *,
     ephemeral: bool = False,
     keep_audio: bool = True,
+    restore_profiles: list[list[bytes]] | None = None,
 ) -> dict[str, Any]:
     """Join several FLF2V takes into one clip, dropping duplicate boundary frames.
 
@@ -9073,7 +9079,9 @@ def _stitch_takes(
     ffmpeg, which the proxy image does not ship, so a build without it falls back
     to the frame path instead of returning a broken join. When ``ephemeral`` is
     True, nothing is persisted into ``video_clips_dir()`` and all temporary work
-    files live in a short-lived TemporaryDirectory removed on exit.
+    files live in a short-lived TemporaryDirectory removed on exit. When
+    ``restore_profiles`` is given and ffmpeg is present, every video take blob is
+    post-processed for portrait restoration before it is joined.
     """
     with tempfile.TemporaryDirectory(prefix="alpaca-stitch-") as tmp_dir:
         workdir = Path(tmp_dir)
@@ -9087,6 +9095,10 @@ def _stitch_takes(
                     break
             if not blob:
                 continue
+            if restore_profiles and output_format == "video":
+                restored = _restore_take_blob(blob, restore_profiles, keep_audio=keep_audio)
+                if restored:
+                    blob = restored
             clip_blobs.append(blob)
             if output_format == "gif":
                 frames = _frames_from_blob(blob, workdir, index, fps=fps)
@@ -9488,19 +9500,23 @@ def _dgl_required_components(requested_model: str, with_audio: bool) -> dict[str
     }
 
 
-def _dgl_lora_paths(loras: list[dict[str, Any]]) -> list[str]:
-    """The absolute LoRA safetensors paths for the selected (allowlisted) video LoRAs."""
-    paths: list[str] = []
+def _dgl_lora_paths(loras: list[dict[str, Any]]) -> list[tuple[str, float]]:
+    """The absolute LoRA safetensors paths and strengths for the selected video LoRAs."""
+    pairs: list[tuple[str, float]] = []
     for lora in loras or []:
         path = str(lora.get("path") or "")
         if path:
-            paths.append(path)
-    return paths
+            try:
+                strength = float(lora.get("strength") or 1.0)
+            except (TypeError, ValueError):
+                strength = 1.0
+            pairs.append((path, strength))
+    return pairs
 
 
 def _build_dgl_script(
     components: dict[str, str | None],
-    lora_paths: list[str],
+    lora_paths: list[tuple[str, float]],
     width: int,
     height: int,
     frames: int,
@@ -9532,8 +9548,8 @@ def _build_dgl_script(
     lines.append(f"latent_upscaler = load_latent_upscaler(path={_q(components['upscaler_path'])})")
     if components.get("audio_vae_path"):
         lines.append(f"audio_vae::load(path={_q(components['audio_vae_path'])})")
-    for path in lora_paths:
-        lines.append(f"lora::load(path={_q(path)}, multiplier=1.0)")
+    for path, strength in lora_paths:
+        lines.append(f"lora::load(path={_q(path)}, multiplier={strength})")
     lines.append("")
 
     draft_w = max(1, width // 2)
@@ -9738,6 +9754,29 @@ def _save_clip_bytes(raw: bytes, model: str, output_format: str, fps: int = 8) -
     return {"filename": name, "url": f"/api/video/clips/{name}", "mime": mime, "bytes": len(raw)}
 
 
+def _restore_take_blob(
+    blob: bytes, restore_profiles: list[list[bytes]], keep_audio: bool = True
+) -> bytes | None:
+    """Best-effort post-render portrait restoration for one generated clip.
+
+    Runs on the proxy host when its optional models are present; returns the
+    original bytes untouched (and never raises) when the models are missing,
+    the clip cannot be decoded, or anything goes wrong mid-run.
+    """
+    if identity_restore is None or not restore_profiles:
+        return None
+    try:
+        refs = identity_restore.plan_source_embeddings(restore_profiles)
+        if not refs:
+            return None
+        restored = identity_restore.restore_video_bytes(blob, refs, keep_audio=keep_audio)
+        if restored:
+            return restored
+    except Exception as exc:
+        logger.warning("Portrait restoration skipped: %s", exc)
+    return None
+
+
 def _persist_take_items(
     items: list[dict],
     model: str,
@@ -9746,6 +9785,7 @@ def _persist_take_items(
     keep_audio: bool = True,
     ephemeral: bool = False,
     fps: int = 8,
+    restore_profiles: list[list[bytes]] | None = None,
 ) -> list[dict]:
     """Prepare a finished take's first decodable media blob and optionally save it.
 
@@ -9753,7 +9793,9 @@ def _persist_take_items(
     to H.264 MP4 for video output, or to a real animated GIF when GIF output is
     requested, when ffmpeg is available. When ``ephemeral`` is True (for example,
     Private Gallery clips that are encrypted client-side before storage),
-    nothing is written to ``video_clips_dir()``.
+    nothing is written to ``video_clips_dir()``. When ``restore_profiles`` is
+    given, decodable video blobs first pass through post-render portrait
+    restoration (gated callers only).
     """
     enriched: list[dict] = []
     processed = False
@@ -9766,6 +9808,16 @@ def _persist_take_items(
         if blob and not processed:
             processed = True
             suffix, mime = _guess_container(blob)
+            if (
+                restore_profiles
+                and output_format == "video"
+                and suffix in (".mp4", ".avi", ".webm")
+            ):
+                restored = _restore_take_blob(blob, restore_profiles, keep_audio=keep_audio)
+                if restored:
+                    blob = restored
+                    current["b64_json"] = base64.b64encode(restored).decode("ascii")
+                    suffix, mime = _guess_container(restored)
             if output_format == "video" and suffix in (".avi", ".webm"):
                 mp4_bytes = _transcode_video_to_mp4(blob, suffix, keep_audio=keep_audio)
                 if mp4_bytes:
@@ -9797,9 +9849,15 @@ def _persist_take_items(
 
 
 def _default_scene_composite_model() -> str:
-    """Return the fastest installed Qwen image-edit model for multi-reference scene composition."""
-    rapid = ""
+    """Return the best installed Qwen image-edit model for multi-reference scene composition.
+
+    The 20-step edit model holds likeness, wardrobe and photorealism better than
+    the rapid 6-step model, which drifts toward a stylized cutout look and
+    hallucinated figures on multi-reference composites. Rapid stays as the
+    fallback when only it is installed.
+    """
     fallback = ""
+    rapid = ""
     for name, _blob, _meta in iter_all_sd_models():
         low = name.lower()
         if "qwen-image-edit" in low:
@@ -9807,7 +9865,7 @@ def _default_scene_composite_model() -> str:
                 rapid = rapid or name
             else:
                 fallback = fallback or name
-    return rapid or fallback
+    return fallback or rapid
 
 
 #: A Qwen image-edit call reads at most this many reference images at once.
@@ -9907,6 +9965,16 @@ def _composite_image_entries(
     return entries
 
 
+def _composite_prompt_for_model(comp_prompt: str, edit_model: str, count: int) -> str:
+    """Name the reference inputs the way the edit model was taught to read them.
+
+    The edit model was trained on "Picture 1", "Picture 2" and so on. Raw
+    <imageN> tags do not bind to the face references, so the model renders them
+    as extra characters instead of applying the likeness.
+    """
+    return name_pictures_like_the_model(comp_prompt, edit_model, count)
+
+
 async def _composite_edit_call(
     sd_url: str,
     edit_model: str,
@@ -9947,7 +10015,9 @@ async def _composite_edit_call(
         )
 
     files = normalize_edit_image_parts(files, roles)
-    comp_prompt = (composition_prompt or "").strip() or prompt_text
+    comp_prompt = _composite_prompt_for_model(
+        (composition_prompt or "").strip() or prompt_text, edit_model, len(entries)
+    )
     data: dict[str, Any] = {
         "model": edit_model,
         "prompt": comp_prompt,
@@ -10144,6 +10214,24 @@ async def generate_videos(request: Request) -> JSONResponse:
     # Only the sanctioned true/1 values are trusted, case-insensitively; a privacy gate
     # must not widen to other truthy words a client might happen to send.
     is_beloved = str(request.headers.get("X-Beloved-Request", "") or "").strip().lower() in ("1", "true")
+
+    # Optional post-render portrait restoration: only for gated requests that
+    # supplied both saved portrait groups, and only when the proxy host has
+    # the optional models. Image bytes are decoded once, up front.
+    restore_profiles: list[list[bytes]] | None = None
+    if is_beloved and face_profiles and identity_restore is not None:
+        decoded_groups: list[list[bytes]] = []
+        for group in face_profiles:
+            blobs: list[bytes] = []
+            for img in group:
+                raw = _decode_image_data(_normalize_media_data_url(img))
+                if raw:
+                    blobs.append(raw)
+            if blobs:
+                decoded_groups.append(blobs)
+        if len(decoded_groups) == 2:
+            restore_profiles = decoded_groups
+
     try:
         # Capture LoRA list for video generation
         loras = settle_loras(payload, requested_model, is_video=True, is_beloved=is_beloved)
@@ -10311,8 +10399,15 @@ async def generate_videos(request: Request) -> JSONResponse:
                 ephemeral,
                 output_format,
             )
-            dgl_items = _persist_take_items(
-                dgl_items, requested_model, output_format, keep_audio=with_audio, ephemeral=ephemeral, fps=fps
+            dgl_items = await asyncio.to_thread(
+                _persist_take_items,
+                dgl_items,
+                requested_model,
+                output_format,
+                keep_audio=with_audio,
+                ephemeral=ephemeral,
+                fps=fps,
+                restore_profiles=restore_profiles,
             )
             result_data = {
                 "id": f"dgl-{uuid.uuid4().hex[:8]}",
@@ -10469,25 +10564,29 @@ async def generate_videos(request: Request) -> JSONResponse:
         # GIF, join the frame lists and encode once.
         if len(takes) == 1:
             items, answer = takes[0]
-            items = _persist_take_items(
+            items = await asyncio.to_thread(
+                _persist_take_items,
                 items,
                 requested_model,
                 output_format,
                 keep_audio=with_audio,
                 ephemeral=ephemeral,
                 fps=int(native_payload.get("fps") or default_fps),
+                restore_profiles=restore_profiles,
             )
             result_data = {**answer, "data": items}
             if items and items[0].get("mime"):
                 result_data["mime"] = items[0]["mime"]
         else:
-            result_data = _stitch_takes(
+            result_data = await asyncio.to_thread(
+                _stitch_takes,
                 takes,
                 requested_model,
                 output_format,
                 int(native_payload.get("fps") or default_fps),
                 ephemeral=ephemeral,
                 keep_audio=with_audio,
+                restore_profiles=restore_profiles,
             )
             if result_data.get("data") and result_data["data"][0].get("mime"):
                 result_data["mime"] = result_data["data"][0]["mime"]

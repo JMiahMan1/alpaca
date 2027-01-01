@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import importlib.util
 import json
 import os
@@ -5922,3 +5923,150 @@ def test_admin_clear_also_clears_resubmit_cache(history):
     assert alpaca_proxy.completed_requests == []
     assert alpaca_proxy.resubmittable_requests == {}
     assert not history.exists()
+
+
+def test_composite_prompt_names_pictures_for_edit_model():
+    """The composite prompt must use the Picture N names the edit model reads."""
+    raw = "<image1> people, <image2> place, <image3> wife face, <image4> husband face"
+    named = alpaca_proxy._composite_prompt_for_model(raw, "qwen-image-edit-2511:q3_k_s", 4)
+    assert "<image" not in named
+    assert "Picture 1" in named
+    assert "Picture 4" in named
+    assert alpaca_proxy._composite_prompt_for_model(raw, "flux3-image-klein:q8_0", 4) == raw
+
+
+# ---------------------------------------------------------------------
+# Optional post-render portrait restoration hook (identity_restore stubbed)
+# ---------------------------------------------------------------------
+
+
+class _StubIdentityRestore:
+    """Records calls; restore always yields a valid MP4-magic blob."""
+
+    def __init__(self):
+        self.planned = []
+        self.restored = []
+
+    def plan_source_embeddings(self, groups):
+        self.planned.append(list(groups))
+        return [object(), object()]
+
+    def restore_video_bytes(self, blob, refs, keep_audio=True):
+        self.restored.append((blob, keep_audio))
+        return b"\x00\x00\x00 ftypisomrestored"
+
+
+def _mp4_blob():
+    return b"\x00\x00\x00\x20ftypisom" + b"payload" * 8
+
+
+def _patched_save(monkeypatch):
+    monkeypatch.setattr(
+        alpaca_proxy,
+        "_save_clip_bytes",
+        lambda blob, model, output_format, fps=8: {
+            "filename": "f.mp4",
+            "url": "/api/video/clips/f.mp4",
+            "mime": "video/mp4",
+        },
+    )
+
+
+def test_restore_take_blob_stubbed(monkeypatch):
+    stub = _StubIdentityRestore()
+    monkeypatch.setattr(alpaca_proxy, "identity_restore", stub)
+    refs = stub.plan_source_embeddings([["a"], ["b"]])
+    out = alpaca_proxy._restore_take_blob(_mp4_blob(), [["a"], ["b"]], keep_audio=True)
+    assert out == b"\x00\x00\x00 ftypisomrestored"
+    assert refs is not None
+
+
+def test_restore_take_blob_absent_module(monkeypatch):
+    monkeypatch.setattr(alpaca_proxy, "identity_restore", None)
+    assert alpaca_proxy._restore_take_blob(_mp4_blob(), [["a"], ["b"]]) is None
+
+
+def test_restore_take_blob_no_profiles(monkeypatch):
+    stub = _StubIdentityRestore()
+    monkeypatch.setattr(alpaca_proxy, "identity_restore", stub)
+    assert alpaca_proxy._restore_take_blob(_mp4_blob(), None) is None
+
+
+def test_restore_take_blob_restoration_failure_is_swallowed(monkeypatch):
+    class _Broken:
+        def plan_source_embeddings(self, groups):
+            return [object()]
+
+        def restore_video_bytes(self, blob, refs, keep_audio=True):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(alpaca_proxy, "identity_restore", _Broken())
+    assert alpaca_proxy._restore_take_blob(_mp4_blob(), [["a"]]) is None
+
+
+def test_persist_take_items_applies_restoration(monkeypatch):
+    stub = _StubIdentityRestore()
+    monkeypatch.setattr(alpaca_proxy, "identity_restore", stub)
+    _patched_save(monkeypatch)
+    blob = _mp4_blob()
+    items = [{"b64_json": base64.b64encode(blob).decode("ascii")}]
+    out = alpaca_proxy._persist_take_items(
+        items, "video-model", "video", keep_audio=True, restore_profiles=[["a"], ["b"]]
+    )
+    assert stub.planned == [[["a"], ["b"]]]
+    assert stub.restored and stub.restored[0][0] == blob
+    restored_blob = b"\x00\x00\x00 ftypisomrestored"
+    assert out[0]["b64_json"] == base64.b64encode(restored_blob).decode("ascii")
+    assert out[0]["mime"] == "video/mp4"
+
+
+def test_persist_take_items_skips_gif_output(monkeypatch):
+    stub = _StubIdentityRestore()
+    monkeypatch.setattr(alpaca_proxy, "identity_restore", stub)
+    monkeypatch.setattr(
+        alpaca_proxy, "_save_clip_bytes", lambda *a, **k: None
+    )
+    blob = _mp4_blob()
+    items = [{"b64_json": base64.b64encode(blob).decode("ascii")}]
+    # GIF output never runs restoration. Provide a working GIF transcode so the
+    # only thing under test is that the restorer was not invoked.
+    gif = b"GIF89a" + b"\x00" * 16
+    monkeypatch.setattr(alpaca_proxy, "_transcode_video_to_gif", lambda *a, **k: gif)
+    out = alpaca_proxy._persist_take_items(
+        items, "video-model", "gif", keep_audio=False, restore_profiles=[["a"], ["b"]]
+    )
+    assert stub.restored == []
+    assert out[0]["b64_json"] == base64.b64encode(gif).decode("ascii")
+
+
+def test_persist_take_items_restoration_failure_keeps_original(monkeypatch):
+    class _Failing:
+        def plan_source_embeddings(self, groups):
+            return [object()]
+
+        def restore_video_bytes(self, blob, refs, keep_audio=True):
+            return None
+
+    monkeypatch.setattr(alpaca_proxy, "identity_restore", _Failing())
+    monkeypatch.setattr(
+        alpaca_proxy, "_save_clip_bytes", lambda *a, **k: None
+    )
+    blob = _mp4_blob()
+    items = [{"b64_json": base64.b64encode(blob).decode("ascii")}]
+    out = alpaca_proxy._persist_take_items(
+        items, "video-model", "video", keep_audio=True, restore_profiles=[["a"], ["b"]]
+    )
+    assert out[0]["b64_json"] == base64.b64encode(blob).decode("ascii")
+
+
+def test_persist_take_items_untouched_without_profiles(monkeypatch):
+    stub = _StubIdentityRestore()
+    monkeypatch.setattr(alpaca_proxy, "identity_restore", stub)
+    monkeypatch.setattr(
+        alpaca_proxy, "_save_clip_bytes", lambda *a, **k: None
+    )
+    blob = _mp4_blob()
+    items = [{"b64_json": base64.b64encode(blob).decode("ascii")}]
+    out = alpaca_proxy._persist_take_items(items, "video-model", "video", keep_audio=True)
+    assert stub.restored == []
+    assert out[0]["b64_json"] == base64.b64encode(blob).decode("ascii")
