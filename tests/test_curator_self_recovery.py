@@ -64,17 +64,17 @@ def test_a_job_stopped_by_the_watchdog_goes_on(world):
     assert decide(store, row, alive=True).action == "wait"
 
 
-def test_it_waits_longer_each_time_and_then_asks(world):
+def test_it_waits_a_moment_and_then_goes_on_and_then_asks(world):
     store, job, event, *_ = world
     row = job()
     event("JOB_RECOVERED", NOW - 4000)
-    event("FAILED", NOW - 200, reason="every eligible route recorded a terminal outcome")
+    event("FAILED", NOW - 0.5, reason="every eligible route recorded a terminal outcome")
     assert decide(store, row).action == "wait"
-    event("FAILED", NOW - 700, reason="every eligible route recorded a terminal outcome")
+    event("FAILED", NOW - 3.0, reason="every eligible route recorded a terminal outcome")
     assert decide(store, row).action == "continue"
     for _ in range(sr.max_recoveries() - 1):
         event("JOB_RECOVERED", NOW - 3000)
-    event("FAILED", NOW - 7300, reason="again")
+    event("FAILED", NOW - 7.0, reason="again")
     found = decide(store, row)
     assert (found.action, found.tries) == ("ask", sr.max_recoveries())
 
@@ -289,7 +289,7 @@ def test_attempt_time_limit_is_not_final(world):
     assert decide(store, row).action == "continue"
     assert decide(store, row).tries == 0
     # Too soon after the stop: it waits instead of running at once.
-    event("FAILED", NOW - 30, reason="attempt time limit: worked for 4000s across attempts (limit 3600s)")
+    event("FAILED", NOW - 0.5, reason="attempt time limit: worked for 4000s across attempts (limit 3600s)")
     assert decide(store, row).action == "wait"
 
 

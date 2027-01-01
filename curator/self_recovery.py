@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .store import Store, iso_to_epoch
+from .store import Store, iso_to_epoch, utc_now_iso
 
 #: Events after which the watchdog's counters start again.
 RESTART_EVENTS = ("JOB_RECOVERED", "AI_FIXUP_QUEUED", "REVIEW_VERDICT", "LANDING_FIXUP_QUEUED")
@@ -44,11 +44,12 @@ GENUINE_BLOCKER_REASONS = ("please look at it and merge it",)
 #: Stop reasons that warrant an immediate rethink on automatic recovery instead
 #: of waiting for RETHINK_AFTER tries.
 IMMEDIATE_RETHINK_REASONS = ("total limit", "across commits/models")
-#: Wait before try 1, 2, 3...: a short outage should pass in between.
-#: After those it goes on slowly: other models become free, limits reset.
-#: Nothing is left alone for more than 15 minutes.
+#: Wait before try 1, 2, 3...: a failed job must never sit failed for minutes.
+#: Seconds of pacing only, so the failed state is transient; the watchdog
+#: loop itself runs at seconds cadence, and anti-stampede batch limits and
+#: the real retry limit stay in place.
 LONGEST_WAIT_S = 900.0
-RECOVERY_DELAYS_S = (60.0, 300.0, LONGEST_WAIT_S, LONGEST_WAIT_S)
+RECOVERY_DELAYS_S = (1.0, 2.0, 5.0, 5.0)
 #: From this try on the brief asks for a different way, in small pieces.
 RETHINK_AFTER = 3
 #: The next review after one that nobody could give: at once at first, then slower.
@@ -158,6 +159,8 @@ def decide(store: Store, job: dict[str, Any], now: float, *, alive: Callable[[di
     ):
         return Decision("leave", "a newer job took over this worktree")
     if not Path(worktree).is_dir() or not Path(str(job.get("brief_path") or "")).is_file():
+        # Leave it and let close_finished_by_another close it: decide never
+        # requeues it, and the reconciliation cancels it with a clear reason.
         return Decision("leave", "worktree or brief is gone")
     if not _git(worktree, "rev-parse", "--git-dir"):
         return Decision("leave", "the folder is no longer a git worktree")
@@ -177,18 +180,75 @@ def round_start(store: Store, job_id: str) -> int:
     return int(row["s"]) if row else 0
 
 
-def close_finished_by_another(store: Store) -> list[str]:
-    """A stopped job whose very task a later job in the same folder finished is over: it stops showing as failed."""
-    rows = store.fetchall(
-        "SELECT old.id AS id, new.id AS by_id FROM jobs old JOIN jobs new ON new.worktree=old.worktree"
-        " AND new.title=old.title AND new.id<>old.id AND new.created_at>old.created_at AND new.state='done'"
-        " WHERE old.state IN ('failed', 'needs_human') AND COALESCE(old.title,'')<>'' AND COALESCE(old.worktree,'')<>''"
-        " GROUP BY old.id"
+def _missing_work(job: dict[str, Any]) -> str | None:
+    """Why this stopped job's work is unreachable, or None when it is still there.
+
+    Same checks as decide: a missing worktree, a missing brief, or a folder that
+    is no longer a git worktree. (The branch itself is checked nowhere: the
+    worktree and brief are the job's own, the branch is cleaned up with the
+    worktree.)
+    """
+    worktree = str(job.get("worktree") or "")
+    if not worktree or not Path(worktree).is_dir():
+        return "worktree is gone"
+    if not Path(str(job.get("brief_path") or "")).is_file():
+        return "brief is gone"
+    if not _git(worktree, "rev-parse", "--git-dir"):
+        return "the folder is no longer a git worktree"
+    return None
+
+
+def _cancel_if_stopped(store: Store, job_id: str, event_type: str, payload: dict[str, Any]) -> bool:
+    """Cancel one stopped job and record why; the event only fires on a real transition."""
+    cursor = store.execute(
+        "UPDATE jobs SET state='cancelled', updated_at=? WHERE id=? AND state IN ('failed', 'needs_human')",
+        (utc_now_iso(), job_id),
     )
-    for row in rows:
-        store.execute("UPDATE jobs SET state='cancelled' WHERE id=? AND state IN ('failed', 'needs_human')", (row["id"],))
-        store.append_event(row["id"], "FINISHED_BY_ANOTHER", {"job_id": row["id"], "by": row["by_id"]})
-    return [str(row["id"]) for row in rows]
+    if getattr(cursor, "rowcount", 1) <= 0:
+        return False
+    store.append_event(job_id, event_type, {"job_id": job_id, **payload})
+    return True
+
+
+def close_finished_by_another(store: Store, *, alive: Callable[[dict[str, Any]], bool] | None = None) -> list[str]:
+    """Cancel stopped jobs whose work is being redone by newer jobs or whose work vanished.
+
+    A stopped job whose very task a later job in the same folder finished is over:
+    it stops showing as failed. So does a stopped job a newer job in the same
+    worktree and title superseded, and a stopped job whose worktree or brief is
+    gone. Nothing is deleted: user work stays in the folder, and a job with a
+    live worker is never cancelled. Genuine policy questions (a person must
+    look at it and merge it) are left alone. ``alive`` is the live-worker
+    check supplied by the server; when it is None the check is skipped.
+    """
+    closed: list[str] = []
+    for job in store.fetchall(
+        "SELECT * FROM jobs WHERE state IN ('failed', 'needs_human')"
+        " AND COALESCE(title,'')<>'' AND COALESCE(worktree,'')<>''"
+        " ORDER BY created_at"
+    ):
+        job_id = str(job["id"])
+        if alive is not None and alive(job):
+            continue  # a live worker still exists: it is not closed or cancelled
+        stop = _last_stop(store, job_id)
+        if stop and any(text in stop["reason"] for text in GENUINE_BLOCKER_REASONS):
+            continue  # a person's call, not an idle failed job
+        newer = store.fetchone(
+            "SELECT id, state FROM jobs WHERE worktree=? AND title=? AND id<>? AND created_at>?"
+            " ORDER BY created_at DESC LIMIT 1",
+            (job["worktree"], job["title"], job_id, job["created_at"]),
+        )
+        if newer is not None:
+            event_type = "FINISHED_BY_ANOTHER" if str(newer["state"]) == "done" else "SUPERSEDED"
+            if _cancel_if_stopped(store, job_id, event_type, {"by": newer["id"], "by_state": newer["state"]}):
+                closed.append(job_id)
+            continue
+        missing = _missing_work(job)
+        if missing is not None and _cancel_if_stopped(
+            store, job_id, "WORKTREE_OR_BRIEF_GONE", {"reason": missing}
+        ):
+            closed.append(job_id)
+    return closed
 
 
 def recovery_try(store: Store, job_id: str) -> int:
