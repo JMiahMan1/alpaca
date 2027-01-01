@@ -3400,6 +3400,7 @@ def test_persist_take_items_gif_rejects_failed_conversion(proxy, monkeypatch):
 def test_transcode_video_to_gif_uses_ffmpeg_when_available(proxy, tmp_path):
     import shutil
     import subprocess
+
     from PIL import Image
 
     if not shutil.which("ffmpeg"):
@@ -3440,6 +3441,7 @@ def test_frames_from_blob_decodes_video_for_gif_stitch(proxy, tmp_path):
 def test_stitch_takes_gif_from_video_takes_with_ffmpeg(proxy, tmp_path, monkeypatch):
     import shutil
     import subprocess
+
     from PIL import Image
 
     if not shutil.which("ffmpeg"):
