@@ -7,7 +7,11 @@ geometry/assignment/blend math or asserts the disabled/degraded paths.
 import importlib.util
 import pathlib
 
-import cv2
+try:
+    import cv2
+except ImportError:
+    cv2 = None
+
 import numpy as np
 import pytest
 
