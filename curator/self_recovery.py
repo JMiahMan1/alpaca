@@ -35,9 +35,12 @@ CONTINUE_MARK = "<!-- curator:continue -->"
 #: try gets a fresh budget and can change the outcome. It is retried with the
 #: normal delay/try accounting and a person is asked only after tries exhaust.
 AUTO_FINAL_REASONS = ("age limit",)
-FINAL_REASONS = ("worktree or brief gone", "sent back too often", "cannot land by itself", *AUTO_FINAL_REASONS)
-#: Stop reasons that warrant an immediate rethink on automatic recovery instead
-#: of waiting for RETHINK_AFTER tries.
+FINAL_REASONS = ("worktree or brief gone", *AUTO_FINAL_REASONS)
+#: Genuine human blockers: safety or merge approvals only a person can give
+#: (work that shares no history with the base, or that changes the checks
+#: themselves). A stop whose reason holds one is a real question, never a
+#: mechanical loop, so decide leaves it and stop_status asks a person.
+GENUINE_BLOCKER_REASONS = ("please look at it and merge it",)
 IMMEDIATE_RETHINK_REASONS = ("total limit", "across commits/models")
 #: Wait before try 1, 2, 3...: a short outage should pass in between.
 #: After those it goes on slowly: other models become free, limits reset.
@@ -142,6 +145,8 @@ def decide(store: Store, job: dict[str, Any], now: float, *, alive: Callable[[di
         return Decision("continue", stop["reason"])
     if any(text in stop["reason"] for text in FINAL_REASONS):
         return Decision("leave", stop["reason"])
+    if any(text in stop["reason"] for text in GENUINE_BLOCKER_REASONS):
+        return Decision("leave", stop["reason"])
     review = store.fetchone(
         "SELECT decision, created_at FROM reviews WHERE job_id=? ORDER BY round DESC LIMIT 1", (job_id,)
     )
@@ -210,6 +215,7 @@ PERSON_NEEDED_REASONS = (
     "stopped too long ago",
     "worktree or brief is gone",
     "no longer a git worktree",
+    *GENUINE_BLOCKER_REASONS,
 )
 
 
