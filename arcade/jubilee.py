@@ -114,7 +114,7 @@ _STREETS: list[dict[str, Any]] = [
     {"i": 6,  "kind": "street", "name": "Sychar",             "group": "lightblue", "price": 100, "rents": [6, 30, 90, 270, 400, 550],    "house_cost": 50,  "mortgage": 50},
     {"i": 8,  "kind": "street", "name": "Capernaum",          "group": "lightblue", "price": 100, "rents": [6, 30, 90, 270, 400, 550],    "house_cost": 50,  "mortgage": 50},
     {"i": 9,  "kind": "street", "name": "Cana",               "group": "lightblue", "price": 120, "rents": [8, 40, 100, 300, 450, 600],   "house_cost": 50,  "mortgage": 60},
-    {"i": 11, "kind": "street", "name": "Bethany",            "group": "pink",      "price": 140, "rents": [10, 50, 150, 450, 625, 750],  "house_cost": 100, "mortgage": 70},
+    {"i": 7,  "kind": "street", "name": "Bethany",            "group": "pink",      "price": 140, "rents": [10, 50, 150, 450, 625, 750],  "house_cost": 100, "mortgage": 70},
     {"i": 13, "kind": "street", "name": "Emmaus",             "group": "pink",      "price": 140, "rents": [10, 50, 150, 450, 625, 750],  "house_cost": 100, "mortgage": 70},
     {"i": 14, "kind": "street", "name": "Jericho",            "group": "pink",      "price": 160, "rents": [12, 60, 180, 500, 700, 900],  "house_cost": 100, "mortgage": 80},
     {"i": 16, "kind": "street", "name": "Gibeon",             "group": "orange",    "price": 180, "rents": [14, 70, 200, 550, 750, 950],  "house_cost": 100, "mortgage": 90},
@@ -148,10 +148,12 @@ SPACES: list[dict[str, Any]] = [None] * 40  # index → space dict
 for _s in _STREETS + _RAILROADS + _UTILITIES:
     SPACES[_s["i"]] = dict(_s)
 SPACES[0] = {"i": 0, "kind": "go", "name": "Jubilee!", "sub": "The year of release"}
+# Parable sits at 11 (not 7, the most likely 2d6 sum) so opening rolls are
+# usually a chance to buy rather than a card or a penalty.
 _FIXED: list[tuple[int, str, str | None, Any]] = [
     (2,  "scripture", "SCRIPTURE", None),
     (4,  "tribute",   "The Tribute", {"flat": 200}),
-    (7,  "parable",   "PARABLE", None),
+    (11, "parable",   "PARABLE", None),
     (10, "dungeon",   "The Dungeon", {"sub": "Paul & Silas"}),
     (17, "scripture", "SCRIPTURE", None),
     (20, "sabbath",  "Sabbath Rest", {"sub": "Free parking, or the jackpot"}),

@@ -2503,7 +2503,8 @@ def api_party_room_state(code: str):
     try:
         room = party.get_room_state(code, viewer_id=viewer_id, stage=request.args.get("stage") == "1",
                                     video=request.args.get("video") == "1", ready=request.args.get("ready"),
-                                    rtt=request.args.get("rtt"), late=request.args.get("late"))
+                                    rtt=request.args.get("rtt"), late=request.args.get("late"),
+                                    sound=request.args.get("sound"))
     except LookupError as exc:
         return jsonify({"success": False, "error": str(exc)}), 404
     return jsonify({"success": True, "room": room})

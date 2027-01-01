@@ -153,11 +153,20 @@ def test_auction_resolves_lone_player(dice):
 
 
 def test_parable_space_draws_a_card(monkeypatch):
-    rolls = iter([0, 5])  # dice 1 + 6 = 7 (PARABLE) - a card is drawn
+    rolls = iter([4, 5])  # dice 5 + 6 = 11 (PARABLE) - a card is drawn
     monkeypatch.setattr(jubilee.secrets, "randbelow", lambda n: next(rolls, 0))
     code, pid = _started()
     jubilee.roll(code, pid)
     assert isinstance(jubilee.get_room(code, pid)["players"][0]["position"], int)
+
+
+def test_opening_roll_usually_lands_on_a_space_you_can_buy():
+    # 2d6 frequency for sums 2..12; the opening landing should be a buyable
+    # street, railroad or utility far more often than a card or a penalty.
+    counts = {2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6, 8: 5, 9: 4, 10: 3, 11: 2, 12: 1}
+    buyable = sum(n for total, n in counts.items() if jubilee.SPACES[total]["kind"] in ("street", "railroad", "utility"))
+    assert buyable == 27 and sum(counts.values()) == 36
+    assert jubilee.SPACES[7]["kind"] == "street" and jubilee.SPACES[11]["kind"] == "parable"
 
 
 def test_mortgage_and_lift(dice):

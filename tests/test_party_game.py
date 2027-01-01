@@ -462,6 +462,38 @@ def test_tv_stage_polling_marks_the_room_so_phones_stay_quiet(client):
     assert client.get("/api/party/rooms/LIVE?player_id=p1").get_json()["room"]["stage_connected"] is True
 
 
+def test_tv_sound_blocked_makes_the_host_phone_the_announcer(client):
+    client.post("/api/party/rooms", json={"code": "MUTE", "player_id": "p1", "name": "Ann"})
+
+    def room():
+        return client.get("/api/party/rooms/MUTE?player_id=p1").get_json()["room"]
+
+    assert room()["tv_sound_blocked"] is False
+    client.get("/api/party/rooms/MUTE?stage=1&sound=0")
+    assert room()["stage_connected"] is True and room()["tv_sound_blocked"] is True
+    # An older TV page that does not report its sound state leaves the fallback alone.
+    client.get("/api/party/rooms/MUTE?stage=1")
+    assert room()["tv_sound_blocked"] is True
+    client.get("/api/party/rooms/MUTE?stage=1&sound=1")
+    assert room()["tv_sound_blocked"] is False
+
+
+def test_a_streamed_stage_cannot_claim_its_sound_is_blocked(client):
+    client.post("/api/party/rooms", json={"code": "CAST", "player_id": "p1", "name": "Ann"})
+    client.get("/api/party/rooms/CAST?stage=1&video=1&sound=0")
+    assert client.get("/api/party/rooms/CAST?player_id=p1").get_json()["room"]["tv_sound_blocked"] is False
+
+
+def test_tv_stage_shows_big_sound_prompt_and_reports_it_to_the_room(client):
+    from pathlib import Path
+
+    html = client.get("/tv").get_data(as_text=True)
+    assert 'id="sound-overlay"' in html and "Sound is off" in html
+    assert '&sound=" + (soundBlocked ? "0" : "1")' in html
+    game = Path("arcade/family_games/good-word/game.html").read_text(encoding="utf-8")
+    assert "if (room.tv_sound_blocked) return true;" in game
+
+
 def test_tv_stage_page_is_hands_free_and_never_shows_draft_answers(client):
     html = client.get("/tv").get_data(as_text=True)
     assert 'var PINNED = ""' in html

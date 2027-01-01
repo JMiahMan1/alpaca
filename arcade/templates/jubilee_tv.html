@@ -1184,8 +1184,10 @@
     svgEl("ellipse", { cx: x - r * 0.25, cy: y - r * 0.45, rx: r * 0.55, ry: r * 0.25, fill: "rgba(255,255,255,.55)" }, g);
     icon(g, art, x, y, r * 1.45, color);
   }
-  /* One look for every space. */
-  var NAME_FS = 20, PRICE_FS = 24, BAND = 34;
+  /* Bigger, higher-contrast lettering: the board is read from the sofa, not
+     held in the hand. Side spaces are shorter, so they use a slightly smaller
+     pair of sizes tuned to fit above their prices without touching. */
+  var NAME_FS = 24, SIDE_NAME_FS = 22, PRICE_FS = 27, SIDE_PRICE_FS = 25, BAND = 28;
   var KIND_BAND = { railroad: "#1f2937", utility: "#374151", parable: "#7c3aed", scripture: "#1d4ed8", tribute: "#c2410c", offering: "#c2410c" };
   var SHORT = { "The King's Highway": "King's Highway", "The Via Maris": "Via Maris", "The Desert Caravan": "Caravan",
     "The New Jerusalem": "New Jerusalem", "The Tribute": "Tribute", "The Offering": "Offering", "The Lamp": "Lamp",
@@ -1201,9 +1203,9 @@
     return null;
   }
   /* A name of one line, or two when one would not fit, centred on (cx, cy). */
-  function tileLabel(g, label, cx, cy, maxW, fs) {
+  function tileLabel(g, label, cx, cy, maxW, fs, noSplit) {
     var words = String(label).split(/\s+/).filter(Boolean), lines = [words.join(" ")];
-    if (words.length > 1 && 0.62 * fs * lines[0].length > maxW) {
+    if (!noSplit && words.length > 1 && 0.62 * fs * lines[0].length > maxW) {
       var best = null;
       for (var k = 1; k < words.length; k++) {
         var cand = [words.slice(0, k).join(" "), words.slice(k).join(" ")];
@@ -1214,7 +1216,7 @@
     }
     if (lines.length > 1) fs *= 0.9;
     for (var li = 0; li < lines.length; li++) {
-      svgEl("text", { "class": "tl", "data-maxw": maxW, x: cx, y: (cy + (li - (lines.length - 1) / 2) * fs * 1.06 + fs * 0.36).toFixed(1), "text-anchor": "middle",
+      svgEl("text", { "class": "tl", "data-maxw": maxW, "data-fs": fs.toFixed(1), x: cx, y: (cy + (li - (lines.length - 1) / 2) * fs * 1.06 + fs * 0.36).toFixed(1), "text-anchor": "middle",
         "font-size": fs, "font-weight": 900, fill: "#1b0f3b" }, g).textContent = lines[li];
     }
   }
@@ -1315,7 +1317,7 @@
         // Top and bottom rows: the band or the picture inside (a piece stands there and may cover it), then the name, the price by the edge.
         var s = dir[1], ny = s * (street ? h / 2 - BAND - 28 : price ? 0 : -(h / 2 - 27));
         tileLabel(lg, nm, 0, ny, w - 14, NAME_FS);
-        px = 0; py = -s * (h / 2 - 26); pw = w - 8;
+        px = 0; py = -s * (h / 2 - 29); pw = w - 8;
         var ay = s * (price ? h / 2 - 27 : 18);
         if (sp.kind === "parable") pic = "";
         if (pic) medallion(g, 0, ay, price ? 19 : 32, pic, ink);
@@ -1328,12 +1330,15 @@
           if (sp.kind === "parable") quest(g, mx, 0, 62); else medallion(g, mx, 0, 25, pic, ink);
           cx = -a * 29; tw = w - 80;
         }
-        tileLabel(lg, nm, cx, price ? -14 : 0, tw, NAME_FS);
-        px = cx; py = 15; pw = tw;
+        tileLabel(lg, nm, cx, price ? -15 : 0, tw, SIDE_NAME_FS, true);
+        px = cx; py = 12; pw = tw;
       }
-      if (price) svgEl("text", { "class": "tl", "data-maxw": pw, x: px, y: py + PRICE_FS * 0.36, "text-anchor": "middle", "font-size": PRICE_FS, "font-weight": 900,
-        fill: (sp.kind === "tribute" || sp.kind === "offering") ? "#b91c1c" : INK }, g).textContent = price;
-      svgEl("rect", { x: x0, y: y0, width: w, height: h, fill: "none", stroke: INK, "stroke-width": 2 }, g);
+      if (price) {
+        var pfs = flat ? PRICE_FS : SIDE_PRICE_FS;
+        svgEl("text", { "class": "tl", "data-maxw": pw, "data-fs": pfs, x: px, y: py + pfs * 0.36, "text-anchor": "middle", "font-size": pfs, "font-weight": 900,
+          fill: (sp.kind === "tribute" || sp.kind === "offering") ? "#991b1b" : "#140a2e" }, g).textContent = price;
+      }
+      svgEl("rect", { x: x0, y: y0, width: w, height: h, fill: "none", stroke: INK, "stroke-width": 2.6 }, g);
       if (!ownable) continue;
       // Changing bits, kept for update(): the owner's strip on the outer edge,
       // houses on the band, the mortgage stamp.
@@ -1345,7 +1350,7 @@
       svgEl("rect", { x: x0, y: y0, width: w, height: h, fill: "rgba(120,110,130,.38)" }, b.mort[i]);
       var mw = Math.min(w - 8, pw, 150), mcx = flat ? 0 : px, mcy = flat ? py : py + 4;
       svgEl("rect", { x: mcx - mw / 2, y: mcy - 13, width: mw, height: 26, rx: 6, fill: "#c0392b", stroke: "#fff", "stroke-width": 1.5 }, b.mort[i]);
-      var mt = svgEl("text", { x: mcx, y: mcy + 6, "text-anchor": "middle", "font-size": 18, "font-weight": 900, fill: "#fff", "data-maxw": mw - 10 }, b.mort[i]);
+      var mt = svgEl("text", { x: mcx, y: mcy + 6, "text-anchor": "middle", "font-size": 18, "font-weight": 900, fill: "#fff", "data-maxw": mw - 10, "data-fs": 18 }, b.mort[i]);
       mt.textContent = "MORTGAGED";
     }
     b.feastLayer = svgEl("g", {}, svg);
@@ -1391,6 +1396,13 @@
     var list = root.querySelectorAll("text[data-maxw]");
     for (var i = 0; i < list.length; i++) {
       var t = list[i], max = +t.getAttribute("data-maxw");
+      var base = t.getAttribute("data-fs");
+      if (base) {
+        // Measure from the intended size again: the first pass can run before
+        // Baloo has loaded, and a fallback face's wider letters shrank it twice.
+        t.setAttribute("font-size", base);
+        t.removeAttribute("textLength"); t.removeAttribute("lengthAdjust");
+      }
       var w = 0;
       try { w = t.getComputedTextLength(); } catch (e) {}
       if (w > max) {
@@ -1398,6 +1410,15 @@
         t.setAttribute("font-size", (+t.getAttribute("font-size") * Math.max(0.74, max / w)).toFixed(1));
         if (max / w < 0.74) { t.setAttribute("textLength", max); t.setAttribute("lengthAdjust", "spacingAndGlyphs"); }
       }
+    }
+  }
+  function refitBoard() { if (board && board.svg) fitTexts(board.svg); }
+  if (document.fonts) {
+    if (document.fonts.ready && document.fonts.ready.then) {
+      document.fonts.ready.then(function () { refitBoard(); });
+    }
+    if (document.fonts.addEventListener) {
+      document.fonts.addEventListener("loadingdone", function () { refitBoard(); });
     }
   }
   /* Houses centred on the band: in a row on a horizontal band, a column on a

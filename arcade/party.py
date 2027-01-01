@@ -2864,6 +2864,9 @@ def serialize_room(room: dict[str, Any], viewer_id: str | None = None, *, stage:
         "announcer_voice": room.get("voice") or DEFAULT_ANNOUNCER_VOICE,
         # A TV stage polled recently: it speaks the announcer, so phones stay quiet.
         "stage_connected": now - float(room.get("stage_seen_at") or 0) < STAGE_PRESENCE_SECONDS,
+        # The connected TV reported that its browser blocked sound: the host phone speaks instead.
+        "tv_sound_blocked": (now - float(room.get("stage_seen_at") or 0) < STAGE_PRESENCE_SECONDS
+                             and now - float(room.get("tv_sound_blocked_at") or 0) < STAGE_PRESENCE_SECONDS),
         # The TV is a video of the stage, this many seconds behind. Phones hold
         # each phase until it catches up (``phase_age_s`` avoids clock skew),
         # and the host phone speaks since a stream carries no announcer.
@@ -3232,7 +3235,7 @@ def set_room_music(code: str, on: bool, *, player_id: str | None = None) -> dict
 
 def get_room_state(code: str, viewer_id: str | None = None, *, stage: bool = False,
                    video: bool = False, ready: str | None = None, rtt: str | None = None,
-                   late: str | None = None) -> dict[str, Any]:
+                   late: str | None = None, sound: str | None = None) -> dict[str, Any]:
     """A room snapshot. ``stage=True`` is the TV stage polling, which marks it live;
     ``video`` says that stage is being rendered into a video stream."""
     now = time.time()
@@ -3258,6 +3261,13 @@ def get_room_state(code: str, viewer_id: str | None = None, *, stage: bool = Fal
             room["stage_seen_at"] = now
             if rtt is not None and not video:
                 room["tv_reports"] = True  # a current TV page: it reports, so it is waited for
+            if sound is not None and not video:
+                # The TV says whether its browser let audio play; a blocked TV hands the voice to the host phone.
+                want = str(sound).strip().lower()
+                if want in ("0", "off", "blocked", "false", "no"):
+                    room["tv_sound_blocked_at"] = now
+                elif want in ("1", "on", "ok", "true", "yes"):
+                    room["tv_sound_blocked_at"] = 0.0
             if video:
                 room["video_stage_seen_at"] = now
         if viewer_id and (room["players"].get(viewer_id) or {}).get("is_bot"):

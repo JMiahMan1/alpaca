@@ -459,6 +459,8 @@
   /* ================= sound: the TV is the speaker ================= */
   function phoneMaySpeak() {
     if (!room || !room.you_are_host) return false;
+    // A connected TV whose browser blocked sound falls back to the host phone.
+    if (room.tv_sound_blocked) return true;
     // A streamed TV (Roku) has no announcer of its own: the host phone is the voice.
     if (room.stage_delay_s > 0) return true;
     return !(stageEverSeen || room.stage_connected);
@@ -474,8 +476,11 @@
   }
   function announce(text, key) {
     if (!text || spoken[key]) return;
+    // Leave it unspoken until a screen may actually voice it, so a TV muting
+    // itself can hand the line to the host phone instead of losing it.
+    if (!phoneMaySpeak()) return;
     spoken[key] = true;
-    if (!phoneMaySpeak() || isAutomatedCheck) return;
+    if (isAutomatedCheck) return;
     latestLine = key;
     lineInFlight = true;
     fetch("/api/party/tts", {
@@ -592,7 +597,9 @@
     if (r.waiting) return;  // nothing to say until the screen goes (its line is not even sent yet)
     const k = stepKey(r);
     // A page opened (or reloaded) well into a screen does not start its line again from the top.
-    if (k !== chatterKey && r.phase !== "lobby" && (r.phase_age_s || 0) > 3) spoken[k] = true;
+    // Keep the line available on the host phone while a connected TV might still report its sound blocked.
+    const tvFallback = r.you_are_host && r.stage_connected && !(r.stage_delay_s > 0);
+    if (k !== chatterKey && r.phase !== "lobby" && (r.phase_age_s || 0) > 3 && !r.tv_sound_blocked && !tvFallback) spoken[k] = true;
     if (k !== chatterKey) { chatterKey = k; phaseStartLocal = Date.now() - (r.phase_age_s || 0) * 1000; }
     else if (r.phase === "reveal" && Math.abs((Date.now() - phaseStartLocal) / 1000 - (r.phase_age_s || 0)) > 1.5) {
       phaseStartLocal = Date.now() - (r.phase_age_s || 0) * 1000;  // the host skipped ahead to the scoreboard
@@ -800,7 +807,7 @@
       || (r.phase === "racing" && r.race && !r.race.mine && !r.race.flash);
     const people = choosing ? [] : (r.players || []).map((p) => [p.id, p.score, p.submitted, p.voted, p.connected, p.avatar, p.is_host]);
     const lobbyPeople = r.phase === "lobby" ? (r.players || []).map((p) => [p.id, p.avatar, p.connected, p.is_host, p.name]) : [];
-    return JSON.stringify([r.step || "", !!r.waiting, stillListening(r), r.race && r.race.mine ? 1 : 0, raceClosed(), r.code, r.phase, r.round, r.match_id, r.you_are_host, r.stage_connected, r.stage_delay_s, r.music, r.joke && r.joke.setup, holding(), r.my_vote, !!r.my_submission, r.voice,
+    return JSON.stringify([r.step || "", !!r.waiting, stillListening(r), r.race && r.race.mine ? 1 : 0, raceClosed(), r.code, r.phase, r.round, r.match_id, r.you_are_host, r.stage_connected, !!r.tv_sound_blocked, r.stage_delay_s, r.music, r.joke && r.joke.setup, holding(), r.my_vote, !!r.my_submission, r.voice,
       people, lobbyPeople, choosing ? [] : (r.options || []).map((o) => [o.option_id, (o.voters || []).length]),
       (r.options || []).map((o) => o.option_id).join(","), tvSheet.active && tvSheet.active.id]);
   }
