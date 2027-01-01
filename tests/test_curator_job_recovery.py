@@ -16,7 +16,7 @@ from curator.provider_status import parse_reset
 from curator.reviewer import parse_review_verdict
 from curator.router import MAX_COOLDOWN_S, PlanEntry, Router, cooldown_seconds, rotate_after_throttle
 from curator.scheduler import LeaseManager
-from curator.store import Store, epoch_to_iso, iso_to_epoch
+from curator.store import Store, epoch_to_iso, iso_to_epoch, utc_now_iso
 from curator.supervisor import Supervisor, SupervisorConfig
 from curator.task_files import register_task_file, set_task_file_item, tick_task_file
 from tests.curator_fakes import Clock, FakeHandle, FakeHarness, init_worktree, scripted_launcher
@@ -183,19 +183,63 @@ class Feed:
 
 
 @pytest.mark.parametrize("state", ["needs_human", "failed"])
-def test_a_stopped_item_is_retried_then_failed_with_its_reason(store, tmp_path, monkeypatch, state):
-    monkeypatch.setenv("CURATOR_TASK_FILE_MAX_RETRIES", "1")
+def test_a_stopped_item_keeps_retrying_with_a_cooldown(store, tmp_path, state):
+    """A retryable stop never ends the item: it goes back to pending, waits out a cooldown, runs again."""
     feed = Feed(store, tmp_path)
     feed.tick()
     feed.end(state, "ran an hour without a commit")
     feed.tick()
+    # Back to pending with retry guidance, but the cooldown holds the dispatch.
+    assert len(feed.payloads) == 1
+    item = feed.item()
+    assert (item["status"], item["retries"], item["last_reason"]) == ("pending", 1, "ran an hour without a commit")
+    assert item["next_retry_at"] is not None
+    cooldown_s = iso_to_epoch(item["next_retry_at"]) - iso_to_epoch(utc_now_iso())
+    assert 20 < cooldown_s <= 60, "first retry waits about half a minute"
+    feed.tick()  # still cooling down
+    assert len(feed.payloads) == 1
+    # Once the cooldown passes, the retry goes out carrying the reason.
+    store.execute("UPDATE task_file_items SET next_retry_at=NULL")
+    feed.tick()
     assert len(feed.payloads) == 2
+    assert "This is retry 1" in feed.payloads[1]["brief"]
     assert "ran an hour without a commit" in feed.payloads[1]["brief"]
+    # And it keeps going: another stop retries again, never terminally failed.
     feed.end(state, "again")
+    feed.tick()
+    assert feed.item()["status"] == "pending" and feed.item()["retries"] == 2
+    store.execute("UPDATE task_file_items SET next_retry_at=NULL")
+    feed.tick()
+    assert len(feed.payloads) == 3
+    assert (feed.item()["status"], feed.item()["last_reason"]) == ("dispatched", "again")
+
+
+def test_a_genuine_question_is_surfaced_and_not_replaced(store, tmp_path):
+    """needs_human with a concrete question (self-recovery exhausted) stays for a person."""
+    feed = Feed(store, tmp_path)
+    feed.tick()
+    feed.end("needs_human", "which storage backend should the cache use?")
+    store.append_event("job_1", "RECOVERY_EXHAUSTED", {"job_id": "job_1", "question": "which storage backend?"})
+    feed.tick()
     for _ in range(3):
         feed.tick()
-    assert len(feed.payloads) == 2, "never loops past the limit"
-    assert (feed.item()["status"], feed.item()["last_reason"]) == ("failed", "again")
+    assert len(feed.payloads) == 1, "no replacement run races the question"
+    assert feed.item()["status"] == "dispatched", "the item stays linked to the job asking"
+
+
+def test_retry_backoff_grows_and_caps(store, tmp_path):
+    feed = Feed(store, tmp_path)
+    feed.tick()
+    for expected in (1, 2, 3, 4, 5):
+        feed.end("failed", "boom")
+        feed.tick()
+        item = feed.item()
+        assert item["status"] == "pending" and item["retries"] == expected
+        cooldown_s = iso_to_epoch(item["next_retry_at"]) - iso_to_epoch(utc_now_iso())
+        assert cooldown_s <= 30 * (expected + 1) + 5
+        assert cooldown_s <= 305
+        store.execute("UPDATE task_file_items SET next_retry_at=NULL")
+        feed.tick()
 
 
 def test_a_cancelled_item_is_not_retried(store, tmp_path):
@@ -262,6 +306,9 @@ def test_rejected_work_is_never_done_and_its_note_reaches_the_retry(store, tmp_p
     result = api.reconcile_pushed_jobs(fetch=False, search_roots=[])
     assert result["jobs"] == [{"job_id": "job_1", "decision": "rejected"}]
     assert api.job("job_1")["state"] == "rejected"
+    feed.tick()
+    assert feed.item()["status"] == "pending", "the rejected item is queued for a retry"
+    store.execute("UPDATE task_file_items SET next_retry_at=NULL")
     feed.tick()
     assert len(feed.payloads) == 2 and "the value is never used" in feed.payloads[1]["brief"]
 
@@ -333,3 +380,55 @@ def test_models_that_refuse_never_stop_a_job(store, tmp_path, monkeypatch, why, 
         store.execute("UPDATE jobs SET state=? WHERE id=?", (state, job_id))
         job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
         assert (supervisor._watchdog_check_job(job, iso_to_epoch(job["updated_at"]), cfg) is not None) == stopped
+
+
+
+
+# --------------------------------------------------- task file migration tests (point 4)
+def test_migrate_retry_exhausted_items_converts_failed_to_pending(store, tmp_path):
+    """migrate_retry_exhausted_items converts retry-exhausted failed items to pending."""
+    from curator.task_files import migrate_retry_exhausted_items
+
+    feed = Feed(store, tmp_path)
+    feed.tick()
+    # Simulate retry exhaustion - keep failing
+    for _i in range(3):
+        feed.end("failed", "all retries exhausted")
+        store.execute("UPDATE task_file_items SET next_retry_at=NULL")
+        feed.tick()
+    # Now manually set job to failed to simulate old behavior (retry exhaustion)
+    store.execute("UPDATE task_file_items SET status='failed', job_id=NULL, retries=10, last_reason='all retries exhausted'")
+    item = feed.item()
+    assert item["status"] == "failed"
+
+    # Run migration
+    results = migrate_retry_exhausted_items(store)
+    assert results["converted"] == 1
+    assert results["skipped_cancelled"] == 0
+
+    # Item should now be pending
+    item = feed.item()
+    assert item["status"] == "pending"
+    assert item["retries"] == 1
+    assert item["next_retry_at"] is not None
+
+
+def test_migrate_skips_cancelled_items(store, tmp_path):
+    """Items explicitly cancelled stay failed after migration."""
+    from curator.task_files import migrate_retry_exhausted_items
+
+    feed = Feed(store, tmp_path)
+    feed.tick()
+    # Manually set to cancelled
+    store.execute("UPDATE task_file_items SET status='failed', job_id=NULL, retries=10, last_reason='cancelled by operator'")
+    item = feed.item()
+    assert item["status"] == "failed"
+
+    # Run migration
+    results = migrate_retry_exhausted_items(store)
+    assert results["converted"] == 0
+    assert results["skipped_cancelled"] == 1
+
+    # Item should still be failed
+    item = feed.item()
+    assert item["status"] == "failed"
