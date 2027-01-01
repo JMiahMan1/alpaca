@@ -639,7 +639,12 @@ def _match_color(bgr_fake: np.ndarray, aimg: np.ndarray, strength: float) -> np.
 
 
 def _enhance_crop(bgr_fake: np.ndarray, strength: float) -> np.ndarray:
-    """Re-render portrait detail on a swapped crop with a restorer network.
+    """Run the configured restorer over a swapped crop and blend it back.
+
+    The blend keeps the swap's identity: full replacement re-imagines the
+    face toward the restorer's training distribution, so ``strength`` stays
+    a blend weight rather than a replacement flag.
+    """    """Re-render portrait detail on a swapped crop with a restorer network.
 
     Follows the published face-restoration inference recipe: the crop is
     bicubic-upscaled to 512, normalized to the signed unit range, run through
@@ -689,10 +694,29 @@ def _swap_one(
     pred = session.run([out_name], {in_names[0]: blob, in_names[1]: latent.astype(np.float32)})[0]
     img_fake = pred.transpose((0, 2, 3, 1))[0]
     bgr_fake = np.clip(255 * img_fake, 0, 255).astype(np.uint8)[:, :, ::-1]
-    bgr_fake = _enhance_crop(bgr_fake, _enhance_strength())
+    bgr_fake = _enhance_crop(bgr_fake, _native_enhance_strength(kps))
     if color_strength > 0.0:
         bgr_fake = _match_color(bgr_fake, aimg, color_strength)
     return _paste_back(target, bgr_fake, aimg, matrix)
+
+
+def _native_enhance_strength(kps: np.ndarray) -> float:
+    """Scale enhancement by how much the aligned crop was upsampled.
+
+    The aligned 128 crop holds eyes about 35px apart, so a face whose real
+    eye span is far smaller was upsampled hard and gained softness a
+    restorer can rebuild; a close-up crop already carries native detail,
+    where a restorer only re-imagines the face toward its training look.
+    Full strength below a 22px eye span, zero at 44px and above, linear in
+    between.
+    """
+    base = _enhance_strength()
+    if base <= 0.0 or kps is None or len(kps) < 2:
+        return 0.0
+    span = float(np.linalg.norm(np.asarray(kps[0], dtype=np.float32) - np.asarray(kps[1], dtype=np.float32)))
+    if span <= 0:
+        return 0.0
+    return base * min(1.0, max(0.0, (44.0 - span) / 22.0))
 
 
 def _should_swap(confidence: float, ref_index: int, state: dict | None) -> bool:

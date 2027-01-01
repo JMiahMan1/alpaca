@@ -592,5 +592,38 @@ def test_swap_one_applies_enhancement(monkeypatch):
     monkeypatch.setattr(identity_restore, "_enhance_crop", fake_enhance)
     target = np.zeros((64, 64, 3), np.uint8)
     kps = np.full((5, 2), 20.0, np.float32)
+    kps[1, 0] = 38.0  # eye span 18px: a hard-upsampled small face gets full strength
     identity_restore._swap_one(target, kps, np.eye(512, dtype=np.float32)[0], 0.0)
     assert calls == {"swap": True, "strength": 0.75}
+
+
+def test_swap_one_skips_enhancement_on_close_up(monkeypatch):
+    """A face whose eye span fills the crop already carries native detail."""
+    calls = {}
+
+    class _FakeSwapSession:
+        def get_inputs(self):
+            return [type("I", (), {"name": "target"})(), type("I", (), {"name": "source"})()]
+
+        def get_outputs(self):
+            return [type("O", (), {"name": "out"})()]
+
+        def run(self, names, feeds):
+            calls["swap"] = True
+            return [np.zeros((1, 3, 128, 128), np.float32)]
+
+    def fake_enhance(crop, strength):
+        calls["strength"] = strength
+        return crop
+
+    emap = np.eye(512, dtype=np.float32)
+    monkeypatch.setattr(identity_restore, "_swapper", lambda: _FakeSwapSession())
+    monkeypatch.setattr(identity_restore, "_emap", lambda: emap)
+    monkeypatch.setattr(identity_restore, "_enhance_strength", lambda: 0.75)
+    monkeypatch.setattr(identity_restore, "_enhance_crop", fake_enhance)
+    target = np.zeros((64, 64, 3), np.uint8)
+    kps = np.full((5, 2), 20.0, np.float32)
+    kps[0, 0] = 20.0
+    kps[1, 0] = 70.0  # eye span 50px: past the cutoff, restorer would only re-imagine
+    identity_restore._swap_one(target, kps, np.eye(512, dtype=np.float32)[0], 0.0)
+    assert calls == {"swap": True, "strength": 0.0}

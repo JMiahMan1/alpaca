@@ -119,6 +119,7 @@ LISTEN_PORT="8081"
 EXTRA_ARGS=""
 THREADS_CONF=""
 TE_DEVICE=""
+OFFLOAD_WEIGHTS=""
 CONFIG_EXISTS=false
 INTENTIONAL_IDLE=false
 
@@ -174,7 +175,7 @@ if candidates:
     _, path, target, profile = candidates[0]
     print(path)
     # Emit profile fields on subsequent lines for the shell to consume.
-    for key in ("model_family", "vae", "vae_path", "llm", "llm_path", "gpu_layers", "threads", "extra_args", "llm_vision", "te_device"):
+    for key in ("model_family", "vae", "vae_path", "llm", "llm_path", "gpu_layers", "threads", "extra_args", "llm_vision", "te_device", "offload_to_cpu"):
         val = profile.get(key) or ""
         if isinstance(val, bool):
             val = "true" if val else ""
@@ -201,6 +202,7 @@ if [ -f "$CONFIG_FILE" ]; then
     AUDIO_ENCODER=$(python3 -c "import json; print(json.load(open('$CONFIG_FILE')).get('audio_encoder') or '')")
     EMBEDDINGS_CONNECTORS=$(python3 -c "import json; print(json.load(open('$CONFIG_FILE')).get('embeddings_connectors') or '')")
     TE_DEVICE=$(python3 -c "import json; print((json.load(open('$CONFIG_FILE')).get('te_device') or '').lower())")
+    OFFLOAD_WEIGHTS=$(python3 -c "import json; print((json.load(open('$CONFIG_FILE')).get('offload_to_cpu') or '').lower())")
 
     if [ -z "$MODEL_PATH" ]; then
         # Empty model_path is written by the proxy on intentional unload (VRAM
@@ -475,6 +477,15 @@ if [ -n "$ALL_CARDS" ]; then
     [ "$(echo $KEPT_ARGS)" = "$(echo $EXTRA_ARGS)" ] || echo "[sd-entrypoint] Left out this model's own card settings: every picture uses every card."
     EXTRA_ARGS=$KEPT_ARGS
 fi
+
+# The upstream LTX-2.5 guidance runs the 22B model with weights resident in RAM
+# and streamed to the cards; a model profile asks for the same by name.
+case "$OFFLOAD_WEIGHTS" in
+    1|true|yes)
+        CMD+=(--offload-to-cpu)
+        echo "[sd-entrypoint] Model weights live in RAM and stream to the cards: --offload-to-cpu"
+        ;;
+esac
 
 if [ -n "$EXTRA_ARGS" ]; then
     echo "[sd-entrypoint] Appending extra arguments: $EXTRA_ARGS"

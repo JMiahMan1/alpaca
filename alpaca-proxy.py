@@ -7576,6 +7576,7 @@ def write_active_model_config(
     cache_mode: str | None = None,
     cache_option: str | None = None,
     te_device: str | None = None,
+    offload_to_cpu: str | None = None,
 ) -> None:
     """Writes the active model and companion configuration to the router models directory."""
     config_path = os.path.join(ROUTER_MODELS_DIR, "sd_active_model.json")
@@ -7595,6 +7596,7 @@ def write_active_model_config(
         "cache_mode": cache_mode,
         "cache_option": cache_option,
         "te_device": te_device,
+        "offload_to_cpu": offload_to_cpu,
     }
     try:
         temp_path = config_path + ".tmp"
@@ -7770,6 +7772,7 @@ async def _unload_sd_now() -> bool:
             "gpu_layers": "",
             "threads": "",
             "te_device": "",
+            "offload_to_cpu": "",
         }
         temp_path = config_path + ".tmp"
         with open(temp_path, "w") as f:
@@ -7880,6 +7883,12 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
     gpu_layers = profile.get("n-gpu-layers") or profile.get("n_gpu_layers") or profile.get("gpu_layers")
     threads = profile.get("n-cpu-moe") or profile.get("n_cpu_moe") or profile.get("threads")
     te_device = (profile.get("te-device") or profile.get("te_device") or "").lower()
+    offload_to_cpu = (
+        "1"
+        if str(profile.get("offload-to-cpu") or profile.get("offload_to_cpu") or "").strip().lower()
+        in ("1", "true", "yes")
+        else ""
+    )
 
     # A language model that is loading right now is not listed as loaded yet, so nobody would ask it to
     # leave. Let it finish; the next one sees this picture's claim and steps aside.
@@ -7906,6 +7915,7 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
             active_llm = str(active_config.get("llm_path") or "")
             active_llm_vision = str(active_config.get("llm_vision_path") or "")
             active_te = str(active_config.get("te_device") or "")
+            active_offload = str(active_config.get("offload_to_cpu") or "")
 
             profile_gpu = str(gpu_layers or "")
             profile_threads = str(threads or "")
@@ -7925,6 +7935,7 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
                 and active_llm == profile_llm
                 and active_llm_vision == profile_llm_vision
                 and active_te == profile_te
+                and active_offload == str(offload_to_cpu or "")
             ):
                 is_sd_loaded = True
 
@@ -7947,6 +7958,7 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
                 cache_mode=profile.get("cache-mode") or profile.get("cache_mode"),
                 cache_option=profile.get("cache-option") or profile.get("cache_option"),
                 te_device=te_device,
+                offload_to_cpu=offload_to_cpu,
             )
 
             try:
