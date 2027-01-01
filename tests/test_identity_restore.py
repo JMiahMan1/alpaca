@@ -459,9 +459,10 @@ def test_build_reference_embeddings_fewer_start_faces(monkeypatch):
 
 
 def test_should_swap_hysteresis(monkeypatch):
+    monkeypatch.setenv("ALPACA_IDENTITY_MODE", "selective")
     monkeypatch.setenv("ALPACA_IDENTITY_SELECTIVE_ENTER", "0.55")
     monkeypatch.setenv("ALPACA_IDENTITY_SELECTIVE_EXIT", "0.68")
-    state: dict = {}
+    state: dict = {"swap": {}}
     # Below the enter bar: start swapping.
     assert identity_restore._should_swap(0.40, 0, state) is True
     # Between the bars: sticky swapping continues.
@@ -475,7 +476,7 @@ def test_should_swap_hysteresis(monkeypatch):
     # A second subject tracks independently.
     assert identity_restore._should_swap(0.40, 1, state) is True
     assert identity_restore._should_swap(0.70, 1, state) is False
-    assert state == {0: True, 1: False}
+    assert state == {"swap": {0: True, 1: False}}
 
 
 def test_should_swap_full_mode_always_swaps():
@@ -484,6 +485,7 @@ def test_should_swap_full_mode_always_swaps():
 
 
 def test_restore_frame_selective_leaves_confident_face(monkeypatch):
+    monkeypatch.setenv("ALPACA_IDENTITY_MODE", "selective")
     frame = np.zeros((8, 8, 3), np.uint8)
     kps = np.zeros((5, 2), np.float32)
     det = [_fake_det(kps, 10)]
@@ -491,7 +493,7 @@ def test_restore_frame_selective_leaves_confident_face(monkeypatch):
     ref[0] = 1.0
     swaps = []
 
-    def _fake_swap(target, k, ref_arg, color_strength=0.0):
+    def _fake_swap(target, k, ref_arg, color_strength=0.0, color_state=None):
         swaps.append(color_strength)
         return target
 
@@ -591,13 +593,12 @@ def test_swap_one_applies_enhancement(monkeypatch):
     monkeypatch.setattr(identity_restore, "_enhance_crop", fake_enhance)
     target = np.zeros((64, 64, 3), np.uint8)
     kps = np.full((5, 2), 20.0, np.float32)
-    kps[1, 0] = 38.0  # eye span 18px: a hard-upsampled small face gets full strength
     identity_restore._swap_one(target, kps, np.eye(512, dtype=np.float32)[0], 0.0)
     assert calls == {"swap": True, "strength": 0.75}
 
 
-def test_swap_one_skips_enhancement_on_close_up(monkeypatch):
-    """A face whose eye span fills the crop already carries native detail."""
+def test_swap_one_enhance_strength_override(monkeypatch):
+    """An explicit per-call strength wins over the environment setting."""
     calls = {}
 
     class _FakeSwapSession:
@@ -622,7 +623,87 @@ def test_swap_one_skips_enhancement_on_close_up(monkeypatch):
     monkeypatch.setattr(identity_restore, "_enhance_crop", fake_enhance)
     target = np.zeros((64, 64, 3), np.uint8)
     kps = np.full((5, 2), 20.0, np.float32)
-    kps[0, 0] = 20.0
-    kps[1, 0] = 70.0  # eye span 50px: past the cutoff, restorer would only re-imagine
-    identity_restore._swap_one(target, kps, np.eye(512, dtype=np.float32)[0], 0.0)
-    assert calls == {"swap": True, "strength": 0.0}
+    identity_restore._swap_one(target, kps, np.eye(512, dtype=np.float32)[0], 0.0, None, 0.5)
+    assert calls == {"swap": True, "strength": 0.5}
+
+
+def test_smooth_kps_averages_frames():
+    current = np.full((5, 2), 20.0, np.float32)
+    previous = np.full((5, 2), 10.0, np.float32)
+    smoothed = identity_restore._smooth_kps(current, previous, 0.8)
+    assert np.allclose(smoothed, 18.0)
+    # No previous position: passthrough.
+    assert identity_restore._smooth_kps(current, None, 0.8) is current
+    # Mismatched shapes: passthrough.
+    assert identity_restore._smooth_kps(current, np.zeros((3, 2), np.float32), 0.8) is current
+
+
+def test_restore_frame_smooths_landmarks_per_slot(monkeypatch):
+    monkeypatch.setenv("ALPACA_IDENTITY_MODE", "full")
+    monkeypatch.setenv("ALPACA_IDENTITY_KPS_ALPHA", "0.5")
+    frame = np.zeros((8, 8, 3), np.uint8)
+    wife_ref = np.zeros(512, np.float32)
+    wife_ref[0] = 1.0
+    husband_ref = np.zeros(512, np.float32)
+    husband_ref[1] = 1.0
+    refs = [wife_ref, husband_ref]
+    wife_kps = np.full((5, 2), 10.0, np.float32)
+    husband_kps = np.full((5, 2), 30.0, np.float32)
+    seen = []
+
+    def _fake_swap(target, k, ref_arg, color_strength=0.0, color_state=None):
+        seen.append((k[0, 0], float(np.argmax(ref_arg))))
+        return target
+
+    def fake_embed(bgr, k):
+        # The wife face sits left of the husband face in the frame.
+        return wife_ref if k[0, 0] < 20.0 else husband_ref
+
+    monkeypatch.setattr(identity_restore, "_detect_faces", lambda bgr: [
+        _fake_det(wife_kps, 100), _fake_det(husband_kps, 100)])
+    monkeypatch.setattr(identity_restore, "_embed", fake_embed)
+    monkeypatch.setattr(identity_restore, "_swap_one", _fake_swap)
+    state: dict = {"swap": {}, "kps": {}, "color": {}}
+    identity_restore._restore_frame(frame, refs, state, 0.0)
+    # Alpha 0.5 with no prior position: first frame passes landmarks through.
+    assert [entry[0] for entry in seen] == [10.0, 30.0]
+    wife_kps[0, 0] = 14.0  # The wife face drifts 4px between frames.
+    identity_restore._restore_frame(frame, refs, state, 0.0)
+    wife_slot = [entry for entry in seen if entry[1] == 0.0][-1][0]
+    husband_slot = [entry for entry in seen if entry[1] == 1.0][-1][0]
+    assert wife_slot == 12.0  # (14 + 10) / 2: the wife slot eased halfway.
+    assert husband_slot == 30.0  # The husband slot kept his position.
+
+
+def test_restore_frame_anchors_color_per_slot(monkeypatch):
+    monkeypatch.setenv("ALPACA_IDENTITY_MODE", "full")
+    frame = np.zeros((8, 8, 3), np.uint8)
+    wife_ref = np.zeros(512, np.float32)
+    wife_ref[0] = 1.0
+    husband_ref = np.zeros(512, np.float32)
+    husband_ref[1] = 1.0
+    refs = [wife_ref, husband_ref]
+    wife_kps = np.full((5, 2), 10.0, np.float32)
+    husband_kps = np.full((5, 2), 30.0, np.float32)
+    states = []
+
+    def _fake_swap(target, k, ref_arg, color_strength=0.0, color_state=None):
+        states.append(color_state)
+        return target
+
+    def fake_embed(bgr, k):
+        return wife_ref if k[0, 0] < 20.0 else husband_ref
+
+    monkeypatch.setattr(identity_restore, "_detect_faces", lambda bgr: [
+        _fake_det(wife_kps, 100), _fake_det(husband_kps, 100)])
+    monkeypatch.setattr(identity_restore, "_embed", fake_embed)
+    monkeypatch.setattr(identity_restore, "_swap_one", _fake_swap)
+    state: dict = {"swap": {}, "kps": {}, "color": {}}
+    for _ in range(2):
+        identity_restore._restore_frame(frame, refs, state, 0.7)
+    wife_states = states[0::2]
+    husband_states = states[1::2]
+    assert len(wife_states) == 2 and len(husband_states) == 2
+    assert wife_states[0] is wife_states[1]  # One anchor object per subject across frames.
+    assert husband_states[0] is husband_states[1]
+    assert wife_states[0] is not husband_states[0]

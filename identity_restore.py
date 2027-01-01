@@ -141,6 +141,21 @@ def _enhance_strength() -> float:
     return _env_float("ALPACA_IDENTITY_ENHANCE_STRENGTH", 0.0)
 
 
+def _kps_alpha() -> float:
+    """EMA factor for landmark smoothing across frames.
+
+    The swapper is a deterministic function of the aligned crop, so a
+    landmark that jitters one pixel re-synthesizes the whole 128px face
+    texture; smoothing the landmarks smooths the texture with it.
+    """
+    return _env_float("ALPACA_IDENTITY_KPS_ALPHA", 0.8)
+
+
+def _color_anchor() -> float:
+    """EMA factor for the per-subject colour anchor across frames."""
+    return _env_float("ALPACA_IDENTITY_COLOR_ANCHOR", 0.1)
+
+
 def restore_enabled() -> bool:
     """False only when explicitly disabled or the models are unavailable."""
     if os.environ.get("ALPACA_IDENTITY_RESTORE", "1").strip().lower() in ("0", "false", "no", "off"):
@@ -610,8 +625,21 @@ def _paste_back(
     return fake_merged.astype(np.uint8)
 
 
-def _match_color(bgr_fake: np.ndarray, aimg: np.ndarray, strength: float) -> np.ndarray:
-    """Statistical LAB tone transfer of the generated crop toward its target crop.
+def _lab_stats(bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-channel LAB mean and standard deviation of an image."""
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    return lab.mean(axis=(0, 1)), lab.std(axis=(0, 1))
+
+
+def _match_color_stats(
+    bgr_fake: np.ndarray,
+    fake_mean: np.ndarray,
+    fake_std: np.ndarray,
+    target_mean: np.ndarray,
+    target_std: np.ndarray,
+    strength: float,
+) -> np.ndarray:
+    """Statistical LAB tone transfer toward pre-computed target statistics.
 
     Contrast moves fully toward the target's per-channel spread; the mean
     shift blends by ``strength`` so the crop keeps its own identity while
@@ -620,23 +648,60 @@ def _match_color(bgr_fake: np.ndarray, aimg: np.ndarray, strength: float) -> np.
     if strength <= 0.0:
         return bgr_fake
     fake_lab = cv2.cvtColor(bgr_fake, cv2.COLOR_BGR2LAB).astype(np.float32)
-    real_lab = cv2.cvtColor(aimg, cv2.COLOR_BGR2LAB).astype(np.float32)
     out = np.empty_like(fake_lab)
     for channel in range(3):
         fake_ch = fake_lab[..., channel]
-        real_ch = real_lab[..., channel]
-        fake_std = float(fake_ch.std())
-        if fake_std < 1e-3:
+        fake_std_ch = float(fake_std[channel])
+        if fake_std_ch < 1e-3:
             out[..., channel] = fake_ch
             continue
-        gain = min(max(float(real_ch.std()) / fake_std, 0.5), 2.0)
-        fake_mean = float(fake_ch.mean())
-        real_mean = float(real_ch.mean())
-        out[..., channel] = (fake_ch - fake_mean) * gain + (
-            fake_mean + strength * (real_mean - fake_mean)
+        gain = min(max(float(target_std[channel]) / fake_std_ch, 0.5), 2.0)
+        fake_mean_ch = float(fake_mean[channel])
+        out[..., channel] = (fake_ch - fake_mean_ch) * gain + (
+            fake_mean_ch + strength * (float(target_mean[channel]) - fake_mean_ch)
         )
     out = np.clip(out, 0, 255).astype(np.uint8)
     return cv2.cvtColor(out, cv2.COLOR_LAB2BGR)
+
+
+def _match_color(bgr_fake: np.ndarray, aimg: np.ndarray, strength: float) -> np.ndarray:
+    """Tone transfer whose target statistics come from one crop."""
+    if strength <= 0.0:
+        return bgr_fake
+    fake_mean, fake_std = _lab_stats(bgr_fake)
+    target_mean, target_std = _lab_stats(aimg)
+    return _match_color_stats(bgr_fake, fake_mean, fake_std, target_mean, target_std, strength)
+
+
+def _match_color_anchored(
+    bgr_fake: np.ndarray,
+    aimg: np.ndarray,
+    strength: float,
+    state: dict | None = None,
+) -> np.ndarray:
+    """Tone transfer toward a slowly-updated per-subject anchor.
+
+    Matching against each frame's own statistics lets the tone drift with
+    the scene; matching against an anchor that only eases toward the scene
+    keeps a subject's colour steady across the clip. The anchor starts at
+    the first matched frame and eases by ``_color_anchor()`` afterwards.
+    """
+    if strength <= 0.0:
+        return bgr_fake
+    fake_mean, fake_std = _lab_stats(bgr_fake)
+    target_mean, target_std = _lab_stats(aimg)
+    if state is not None:
+        alpha = _color_anchor()
+        if "mean" not in state:
+            state["mean"] = target_mean.copy()
+            state["std"] = target_std.copy()
+        else:
+            state["mean"] = (1.0 - alpha) * state["mean"] + alpha * target_mean
+            state["std"] = (1.0 - alpha) * state["std"] + alpha * target_std
+        target_mean = state["mean"]
+        target_std = state["std"]
+    return _match_color_stats(bgr_fake, fake_mean, fake_std, target_mean, target_std, strength)
+
 
 
 def _enhance_crop(bgr_fake: np.ndarray, strength: float) -> np.ndarray:
@@ -679,6 +744,8 @@ def _swap_one(
     kps: np.ndarray,
     ref: np.ndarray,
     color_strength: float = 0.0,
+    color_state: dict | None = None,
+    enhance_strength: float | None = None,
 ) -> np.ndarray:
     session = _swapper()
     if session is None:
@@ -695,29 +762,25 @@ def _swap_one(
     pred = session.run([out_name], {in_names[0]: blob, in_names[1]: latent.astype(np.float32)})[0]
     img_fake = pred.transpose((0, 2, 3, 1))[0]
     bgr_fake = np.clip(255 * img_fake, 0, 255).astype(np.uint8)[:, :, ::-1]
-    bgr_fake = _enhance_crop(bgr_fake, _native_enhance_strength(kps))
+    strength = _enhance_strength() if enhance_strength is None else enhance_strength
+    bgr_fake = _enhance_crop(bgr_fake, strength)
     if color_strength > 0.0:
-        bgr_fake = _match_color(bgr_fake, aimg, color_strength)
+        bgr_fake = _match_color_anchored(bgr_fake, aimg, color_strength, color_state)
     return _paste_back(target, bgr_fake, aimg, matrix)
 
 
-def _native_enhance_strength(kps: np.ndarray) -> float:
-    """Scale enhancement by how much the aligned crop was upsampled.
+def _smooth_kps(current: np.ndarray, previous: np.ndarray | None, alpha: float) -> np.ndarray:
+    """Ease landmarks toward their previous position across frames.
 
-    The aligned 128 crop holds eyes about 35px apart, so a face whose real
-    eye span is far smaller was upsampled hard and gained softness a
-    restorer can rebuild; a close-up crop already carries native detail,
-    where a restorer only re-imagines the face toward its training look.
-    Full strength below a 22px eye span, zero at 44px and above, linear in
-    between.
+    A deterministic swapper re-synthesizes its whole 128px crop whenever
+    the alignment moves, so landmarks that jitter a pixel make the face
+    texture pulse. Blending this frame's landmarks with the slot's last
+    smoothed landmarks keeps the crop steady. Returns ``current`` when
+    there is no previous position or the shapes disagree.
     """
-    base = _enhance_strength()
-    if base <= 0.0 or kps is None or len(kps) < 2:
-        return 0.0
-    span = float(np.linalg.norm(np.asarray(kps[0], dtype=np.float32) - np.asarray(kps[1], dtype=np.float32)))
-    if span <= 0:
-        return 0.0
-    return base * min(1.0, max(0.0, (44.0 - span) / 22.0))
+    if previous is None or previous.shape != current.shape:
+        return current
+    return (alpha * current + (1.0 - alpha) * previous).astype(np.float32)
 
 
 def _should_swap(confidence: float, ref_index: int, state: dict | None) -> bool:
@@ -726,19 +789,20 @@ def _should_swap(confidence: float, ref_index: int, state: dict | None) -> bool:
     A subject starts swapping when its native confidence sits below the enter
     bar and keeps swapping until confidence climbs above the exit bar, so a
     face the generator already renders well is left untouched instead of
-    being re-swapped frame by frame. ``state`` maps reference index to the
-    current swapping flag; None state means always swap (full mode).
+    being re-swapped frame by frame. ``state`` carries the per-reference
+    swapping flags under ``swap``; None state or full mode means always swap.
     """
-    if state is None:
+    if state is None or _mode() != "selective":
         return True
-    swapping = state.get(ref_index)
+    swaps = state.setdefault("swap", {})
+    swapping = swaps.get(ref_index)
     if swapping is None:
         swapping = confidence < _selective_enter()
     elif swapping:
         swapping = confidence < _selective_exit()
     else:
         swapping = confidence < _selective_enter()
-    state[ref_index] = swapping
+    swaps[ref_index] = swapping
     return swapping
 
 
@@ -765,7 +829,16 @@ def _restore_frame(
         if not _should_swap(confidence, ref_index, state):
             continue
         face = faces[usable[position]]
-        out = _swap_one(out, face["kps"], refs[ref_index], color_strength)
+        kps = face["kps"]
+        if state is not None:
+            kps_slots = state.setdefault("kps", {})
+            kps = _smooth_kps(kps, kps_slots.get(ref_index), _kps_alpha())
+            kps_slots[ref_index] = kps.copy()
+            color_slots = state.setdefault("color", {})
+            color_state = color_slots.setdefault(ref_index, {})
+        else:
+            color_state = None
+        out = _swap_one(out, kps, refs[ref_index], color_strength, color_state)
     return out
 
 
@@ -821,7 +894,7 @@ def restore_video_bytes(blob: bytes, refs: list[np.ndarray], keep_audio: bool = 
                 stderr=subprocess.PIPE,
             )
             failures = 0
-            state: dict[int, bool] = {}
+            state: dict = {"swap": {}, "kps": {}, "color": {}}
             color_strength = _color_strength()
             while True:
                 ok, frame = cap.read()
