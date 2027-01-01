@@ -2107,6 +2107,16 @@ def create_app(
         if env_disabled("CURATOR_SELF_RECOVERY"):
             return done
         now = curator.clock()
+        #: Bounded recovery: only this many jobs are continued per pass, so a
+        #: server restart does not launch every historical time-limit failure
+        #: at once. Deferred jobs stay stopped and are retried on the next
+        #: pass, freeing a slot as earlier recoveries leave the stopped state.
+        raw_batch = os.environ.get("CURATOR_RECOVERY_BATCH_SIZE", "3").strip()
+        try:
+            recovery_batch = max(1, int(raw_batch))
+        except ValueError:
+            recovery_batch = 3
+        continued_count = 0
         for job_id in self_recovery.close_finished_by_another(curator.store):
             log.info("job %s is closed: a later job finished the same task", job_id)
         for job in curator.store.fetchall(
@@ -2128,6 +2138,11 @@ def create_app(
                 )
                 done["asked"].append(job_id)
             elif decision.action == "continue":
+                if continued_count >= recovery_batch:
+                    # Deferred to the next pass: the batch is full, so this
+                    # stopped job waits rather than joining a restart stampede.
+                    continue
+                continued_count += 1
                 path = job_artifact_dir(job_id).resolve() / f"continue-{decision.tries + 1}.md"
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(self_recovery.continue_brief(job, decision.reason, decision.tries), encoding="utf-8")

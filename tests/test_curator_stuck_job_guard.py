@@ -607,3 +607,56 @@ def test_watchdog_landing_fixup_does_not_count_idle_time_as_wall_age(
     action = supervisor._watchdog_check_job(job, start + 10, watchdog_config_from_env())
 
     assert action is None or "age limit" not in action.get("reason", "")
+
+
+def test_watchdog_attempt_work_counts_only_current_phase(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CURATOR_JOB_MAX_AGE_S", "300")
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    store.execute("UPDATE jobs SET state='running' WHERE id=?", (job_id,))
+    T = 1_700_000_000.0
+    store.append_event(job_id, "JOB_STARTED", {}, now=epoch_to_iso(T))
+    # Old phase: a lot of work before any restart -- it must not count now.
+    store.execute(
+        "INSERT INTO attempts (id, job_id, attempt_number, started_at, ended_at) VALUES (?, ?, ?, ?, ?)",
+        ("att_old", job_id, 1, epoch_to_iso(T - 1000), epoch_to_iso(T - 500)),  # 500 s
+    )
+    store.execute(
+        "INSERT INTO attempts (id, job_id, attempt_number, started_at, ended_at) VALUES (?, ?, ?, ?, ?)",
+        ("att_old2", job_id, 2, epoch_to_iso(T - 400), epoch_to_iso(T - 100)),  # 300 s
+    )
+    # New phase begins here.
+    store.append_event(job_id, "JOB_RECOVERED", {}, now=epoch_to_iso(T))
+    store.append_event(job_id, "ATTEMPT_STARTED", {"attempt_id": "att_new"}, now=epoch_to_iso(T + 10))
+    store.execute(
+        "INSERT INTO attempts (id, job_id, attempt_number, started_at, ended_at) VALUES (?, ?, ?, ?, NULL)",
+        ("att_new", job_id, 3, epoch_to_iso(T + 10),),
+    )
+    job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+    # Open attempt worked 90 s in the new phase (now = T + 100); old 800 s ignored.
+    action = supervisor._watchdog_check_job(job, T + 100, watchdog_config_from_env())
+    assert action is None
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "running"
+
+
+def test_watchdog_stops_on_current_phase_attempt_time_limit(store, worktree, harness, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CURATOR_JOB_MAX_AGE_S", "300")
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    store.execute("UPDATE jobs SET state='running' WHERE id=?", (job_id,))
+    T = 1_700_000_000.0
+    store.append_event(job_id, "JOB_STARTED", {}, now=epoch_to_iso(T))
+    store.append_event(job_id, "JOB_RECOVERED", {}, now=epoch_to_iso(T))
+    store.append_event(job_id, "ATTEMPT_STARTED", {"attempt_id": "att_new"}, now=epoch_to_iso(T + 10))
+    store.execute(
+        "INSERT INTO attempts (id, job_id, attempt_number, started_at, ended_at) VALUES (?, ?, ?, ?, NULL)",
+        ("att_new", job_id, 1, epoch_to_iso(T + 10),),
+    )
+    job = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
+    # Current-phase work (400 s) exceeds the 300 s budget.
+    action = supervisor._watchdog_check_job(job, T + 410, watchdog_config_from_env())
+    assert action is not None
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "failed"
+    assert "attempt time limit" in action["reason"]

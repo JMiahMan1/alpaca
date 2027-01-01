@@ -28,8 +28,13 @@ RESTART_EVENTS = ("JOB_RECOVERED", "AI_FIXUP_QUEUED", "REVIEW_VERDICT", "LANDING
 STOPPED_STATES = ("needs_human", "failed")
 #: Marks where the original brief ends, so briefs never nest.
 CONTINUE_MARK = "<!-- curator:continue -->"
-#: Reasons that a second run cannot change.
-AUTO_FINAL_REASONS = ("age limit", "attempt time limit")
+#: Reasons that a second run cannot change. "age limit" stays here: wall-clock
+#: age cannot be reset by a restart, so a job alive too long is genuinely done.
+#: "attempt time limit" is intentionally NOT here: the watchdog only measures
+#: work done in the current restart phase (see _watchdog_check_job), so a fresh
+#: try gets a fresh budget and can change the outcome. It is retried with the
+#: normal delay/try accounting and a person is asked only after tries exhaust.
+AUTO_FINAL_REASONS = ("age limit",)
 FINAL_REASONS = ("worktree or brief gone", "sent back too often", "cannot land by itself", *AUTO_FINAL_REASONS)
 #: Stop reasons that warrant an immediate rethink on automatic recovery instead
 #: of waiting for RETHINK_AFTER tries.
@@ -79,6 +84,26 @@ def restart_sequence(store: Store, job_id: str) -> int:
         (job_id, *RESTART_EVENTS),
     )
     return int(row["s"]) if row else 0
+
+
+def restart_phase_start(store: Store, job_id: str) -> float | None:
+    """Epoch of the latest restart event, or None when the job never restarted.
+
+    The watchdog's active-work budget is measured only over the current restart
+    phase: only attempts started at or after this moment count. Using the
+    restart event's own timestamp (not an id) keeps this correct when a restart
+    event and the first new attempt share the same second -- ``began >=
+    phase_started_at`` counts that attempt in the new phase, never in the old
+    one. Mirrors :func:`restart_sequence` so both refer to the same marker.
+    """
+    marks = ",".join("?" for _ in RESTART_EVENTS)
+    row = store.fetchone(
+        f"SELECT created_at FROM job_events WHERE job_id=? AND type IN ({marks})"
+        f" ORDER BY sequence DESC LIMIT 1",
+        (job_id, *RESTART_EVENTS),
+    )
+    at = (row or {}).get("created_at") if row else None
+    return iso_to_epoch(at) if at else None
 
 
 @dataclass

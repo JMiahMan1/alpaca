@@ -1908,6 +1908,64 @@ def test_a_job_parked_by_the_watchdog_runs_again_by_itself(api, tmp_path, worktr
     assert app.state.self_recovery_once() == {"continued": [], "asked": [], "reviews": []}
 
 
+def _stopped_job(store, tmp_path, job_id, reason, index):
+    """Insert a failed job with a valid worktree and brief, stopped by the watchdog."""
+    worktree = tmp_path / f"wt{index}"
+    from tests.curator_fakes import init_worktree
+    init_worktree(worktree)
+    brief = tmp_path / f"brief{index}.md"
+    brief.write_text(f"# Job {job_id}\n\nDo thing {index}.\n", encoding="utf-8")
+    now_iso = utc_now_iso()
+    store.execute(
+        "INSERT INTO jobs (id, worktree, kind, lane, priority, privacy, state, brief_path, created_at, updated_at)"
+        " VALUES (?, ?, 'backend_agentic', 3, 2, 'dev', 'failed', ?, ?, ?)",
+        (job_id, str(worktree), str(brief), now_iso, now_iso),
+    )
+    store.append_event(job_id, "FAILED", {"job_id": job_id, "reason": reason})
+
+
+def test_self_recovery_batches_continued_jobs(api, tmp_path, monkeypatch):
+    """A restart does not launch every historical time-limit failure at once."""
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    app = create_app(api, brief_dir=tmp_path / "briefs")
+    real = api.clock
+    monkeypatch.setattr(api, "clock", lambda: real() + 120)
+    for i in range(5):
+        _stopped_job(api.store, tmp_path, f"batch_job_{i}", "no progress for 1800s", i)
+    # Default batch size is 3: only 3 of 5 eligible jobs are continued on the first pass.
+    result = app.state.self_recovery_once()
+    assert len(result["continued"]) == 3, result
+    assert len(result["asked"]) == 0
+    # The other 2 stay stopped; on the next pass they are continued.
+    result2 = app.state.self_recovery_once()
+    assert len(result2["continued"]) == 2, result2
+
+
+def test_self_recovery_batch_size_env(api, tmp_path, monkeypatch):
+    """CURATOR_RECOVERY_BATCH_SIZE bounds the continued jobs per pass."""
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    monkeypatch.setenv("CURATOR_RECOVERY_BATCH_SIZE", "2")
+    app = create_app(api, brief_dir=tmp_path / "briefs")
+    real = api.clock
+    monkeypatch.setattr(api, "clock", lambda: real() + 120)
+    for i in range(4):
+        _stopped_job(api.store, tmp_path, f"env_batch_job_{i}", "no progress for 1800s", i)
+    result = app.state.self_recovery_once()
+    assert len(result["continued"]) == 2, result
+
+
+def test_self_recovery_batch_size_minimum_one(api, tmp_path, monkeypatch):
+    """A bogus batch size falls back to 1: never zero, never unbounded."""
+    monkeypatch.delenv("CURATOR_TOKEN", raising=False)
+    monkeypatch.setenv("CURATOR_RECOVERY_BATCH_SIZE", "not-a-number")
+    app = create_app(api, brief_dir=tmp_path / "briefs")
+    real = api.clock
+    monkeypatch.setattr(api, "clock", lambda: real() + 120)
+    _stopped_job(api.store, tmp_path, "one_job", "no progress for 1800s", 0)
+    result = app.state.self_recovery_once()
+    assert len(result["continued"]) == 1, result
+
+
 @pytest.mark.parametrize("retry_after_s", [30.0, 0.0])
 def test_a_requeued_job_waits_out_its_retry_time(api, tmp_path, worktree, monkeypatch, retry_after_s):
     """Every route cooling down: running the job again at once would spin forever."""

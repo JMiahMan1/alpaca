@@ -79,7 +79,7 @@ from .router import (
 )
 from .scheduler import JobView, LaneScheduler, LeaseManager, urgency
 from .scoring import job_track_record, local_is_faster, loop_record
-from .self_recovery import restart_sequence
+from .self_recovery import restart_phase_start, restart_sequence
 from .session_notes import NOTES_DIR, notes_reminder, write_session_notes
 from .sessions import interrupt_active_in_worktree, list_sessions, verify_no_writer
 from .store import (
@@ -2225,6 +2225,16 @@ class Supervisor:
         # A continued or sent-back job starts its counts again: with the old
         # ones it would be stopped at once for what the last run did.
         since = restart_sequence(self.store, job_id)
+        # Phase boundary: the moment of the latest restart event
+        # (JOB_RECOVERED, AI_FIXUP_QUEUED, REVIEW_VERDICT,
+        # LANDING_FIXUP_QUEUED). The active-work budget is measured only over
+        # the current restart phase, so effort spent before this marker was
+        # already budgeted in the phase that produced the stop and must not
+        # burn the new phase's budget. Using the restart event's own timestamp
+        # (not an id) keeps this right when a restart event and the first new
+        # attempt share the same second: ``began >= phase_started_at`` counts
+        # that attempt in the new phase, never in the old one.
+        phase_started_at = restart_phase_start(self.store, job_id)
 
         attempts = self.store.fetchall(
             "SELECT id, started_at, ended_at, error_class FROM attempts WHERE job_id=? ORDER BY started_at ASC",
@@ -2233,8 +2243,12 @@ class Supervisor:
         attempt_work_s = 0.0
         for attempt in attempts:
             began = iso_to_epoch(attempt.get("started_at"))
+            if began is None or (phase_started_at is not None and began < phase_started_at):
+                # Not started yet, or belongs to an earlier phase: its work was
+                # already measured before the restart and is not counted again.
+                continue
             ended = iso_to_epoch(attempt.get("ended_at")) if attempt.get("ended_at") else now
-            if began and ended and ended > began:
+            if ended and ended > began:
                 attempt_work_s += ended - began
         attempt_count = len(attempts) if not since else len(self.store.fetchall(
             "SELECT 1 FROM job_events WHERE job_id=? AND type='ATTEMPT_STARTED' AND sequence>?", (job_id, since)
