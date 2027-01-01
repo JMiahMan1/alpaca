@@ -231,9 +231,12 @@ def test_group_embedding_averages_images(monkeypatch):
     img_a, img_b = b"img-a", b"img-b"
     bgr_a, bgr_b = np.zeros((2, 2, 3), np.uint8), np.zeros((2, 2, 3), np.uint8)
     kps = np.zeros((5, 2), np.float32)
+    # Correlated portraits of one person: both survive the identity gate.
     e_a = np.zeros(512, np.float32)
     e_a[0] = 1.0
+    e_a[1] = 0.5
     e_b = np.zeros(512, np.float32)
+    e_b[0] = 0.5
     e_b[1] = 1.0
     _patch_vision(
         monkeypatch,
@@ -243,8 +246,72 @@ def test_group_embedding_averages_images(monkeypatch):
     )
     ref = identity_restore._group_embedding([img_a, img_b])
     assert ref is not None and abs(np.linalg.norm(ref) - 1.0) < 1e-5
-    # The mean of two orthogonal unit vectors points between them.
+    # The mean of two correlated unit vectors points between them.
     assert 0.6 < ref[0] < 0.75 and 0.6 < ref[1] < 0.75
+
+
+def test_group_embedding_gate_drops_outlier(monkeypatch):
+    """A portrait unlike the group centre is excluded from the average."""
+    imgs = [b"img-a", b"img-b", b"img-c"]
+    bgrs = {img: np.zeros((2, 2, 3), np.uint8) for img in imgs}
+    kps = np.zeros((5, 2), np.float32)
+    e_a = np.zeros(512, np.float32)
+    e_a[0] = 1.0
+    e_a[1] = 0.5
+    e_b = np.zeros(512, np.float32)
+    e_b[0] = 0.5
+    e_b[1] = 1.0
+    e_c = np.zeros(512, np.float32)  # orthogonal stranger
+    e_c[2] = 1.0
+    _patch_vision(
+        monkeypatch,
+        {imgs[0]: bgrs[imgs[0]], imgs[1]: bgrs[imgs[1]], imgs[2]: bgrs[imgs[2]]},
+        {id(bgrs[img]): [_fake_det(kps, 10)] for img in imgs},
+        {id(bgrs[imgs[0]]): e_a, id(bgrs[imgs[1]]): e_b, id(bgrs[imgs[2]]): e_c},
+    )
+    ref = identity_restore._group_embedding(imgs)
+    assert ref is not None
+    # The stranger's axis must not appear in the gated average.
+    assert abs(ref[2]) < 1e-6 and ref[0] > 0.5 and ref[1] > 0.5
+
+
+def test_plan_source_embeddings_cross_group_rejection(monkeypatch):
+    """A portrait closer to the other spouse's centre never anchors this group."""
+    g1, g2 = [b"g1-a", b"g1-b", b"g1-x"], [b"g2-a", b"g2-b"]
+    bgrs = {img: np.zeros((2, 2, 3), np.uint8) for img in g1 + g2}
+    kps = np.zeros((5, 2), np.float32)
+    e_a = np.zeros(512, np.float32)
+    e_a[0] = 1.0
+    e_b = np.zeros(512, np.float32)
+    e_b[0] = 1.0
+    e_b[1] = 0.3
+    # Ambiguous portrait: passes the gate against group 1's centre but is
+    # even closer to group 2's centre -> cross-group rejection must drop it.
+    e_x = np.zeros(512, np.float32)
+    e_x[0] = 0.6
+    e_x[1] = 0.8
+    e_h1 = np.zeros(512, np.float32)
+    e_h1[1] = 1.0
+    e_h2 = np.zeros(512, np.float32)
+    e_h2[0] = 0.3
+    e_h2[1] = 1.0
+    _patch_vision(
+        monkeypatch,
+        {img: bgrs[img] for img in g1 + g2},
+        {id(bgrs[img]): [_fake_det(kps, 10)] for img in g1 + g2},
+        {
+            id(bgrs[g1[0]]): e_a,
+            id(bgrs[g1[1]]): e_b,
+            id(bgrs[g1[2]]): e_x,
+            id(bgrs[g2[0]]): e_h1,
+            id(bgrs[g2[1]]): e_h2,
+        },
+    )
+    refs = identity_restore.plan_source_embeddings([g1, g2])
+    assert refs is not None and len(refs) == 2
+    # Group 1's descriptor stays wife-dominant: e_x must not pull axis 1 up.
+    assert refs[0][0] > 0.85 and refs[0][1] < 0.4
+    assert refs[1][1] > 0.85
 
 
 def test_build_reference_embeddings_blends_start_faces(monkeypatch):
@@ -274,6 +341,55 @@ def test_build_reference_embeddings_blends_start_faces(monkeypatch):
     assert abs(np.linalg.norm(refs[0]) - 1.0) < 1e-5
     # The second group keeps its saved anchor unchanged.
     assert abs(refs[1][0] - 1.0) < 1e-5 and abs(refs[1][1]) < 1e-5
+
+
+def test_build_reference_embeddings_pairs_by_max_sum(monkeypatch):
+    """Start faces pair by best total match, never greedily per group.
+
+    Regression guard: a greedy first-group-first pairing can hand group 0
+    the start face that really belongs to group 1, which cross-wires the
+    two anchors and renders one spouse with the other's identity.
+    """
+    g1_img, g2_img, start_img = b"g1", b"g2", b"start"
+    bgrs = {g1_img: np.zeros((2, 2, 3), np.uint8), g2_img: np.zeros((2, 2, 3), np.uint8),
+            start_img: np.zeros((2, 2, 3), np.uint8)}
+    kps = np.zeros((5, 2), np.float32)
+    kps_a = np.zeros((5, 2), np.float32)
+    kps_a[0, 0] = 1.0
+    kps_b = np.zeros((5, 2), np.float32)
+    kps_b[1, 0] = 1.0
+    e_g1 = np.zeros(512, np.float32)
+    e_g1[0] = 1.0
+    e_g2 = np.zeros(512, np.float32)
+    e_g2[1] = 1.0
+    f_a = np.zeros(512, np.float32)
+    f_a[0] = 0.97
+    f_a[1] = 0.24
+    f_b = np.zeros(512, np.float32)
+    f_b[0] = 0.2
+    f_b[1] = 0.98
+    _patch_vision(
+        monkeypatch,
+        {g1_img: bgrs[g1_img], g2_img: bgrs[g2_img], start_img: bgrs[start_img]},
+        {id(bgrs[g1_img]): [_fake_det(kps, 10)], id(bgrs[g2_img]): [_fake_det(kps, 10)],
+         id(bgrs[start_img]): [_fake_det(kps_a, 90), _fake_det(kps_b, 80)]},
+        {id(bgrs[g1_img]): e_g1, id(bgrs[g2_img]): e_g2},
+    )
+
+    def _embed_by_kps(bgr, kps_arr):
+        if bgr is bgrs[start_img]:
+            return f_a if np.allclose(kps_arr, kps_a) else f_b
+        return {id(bgrs[g1_img]): e_g1, id(bgrs[g2_img]): e_g2}.get(id(bgr))
+    monkeypatch.setattr(identity_restore, "_embed", _embed_by_kps)
+
+    refs = identity_restore.build_reference_embeddings(
+        [[g1_img], [g2_img]], start_image_bytes=start_img
+    )
+    assert refs is not None and len(refs) == 2
+    # Group 0 keeps its own axis dominant (paired with f_a, not f_b).
+    assert refs[0][0] > 0.7 and refs[0][1] < 0.5
+    # Group 1 keeps its own axis dominant (paired with f_b, not f_a).
+    assert refs[1][1] > 0.7 and refs[1][0] < 0.5
 
 
 def test_build_reference_embeddings_start_weight_zero(monkeypatch):

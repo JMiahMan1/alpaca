@@ -101,6 +101,10 @@ def _min_assign() -> float:
     return _env_float("ALPACA_IDENTITY_MIN_ASSIGN", 0.05)
 
 
+def _group_gate() -> float:
+    return _env_float("ALPACA_IDENTITY_GROUP_GATE", 0.5)
+
+
 def _start_weight() -> float:
     return _env_float("ALPACA_IDENTITY_START_WEIGHT", 0.75)
 
@@ -370,8 +374,8 @@ def _decode_bgr(data: bytes) -> np.ndarray | None:
         return cv2.imdecode(arr, cv2.IMREAD_COLOR)
 
 
-def _group_embedding(images: list[bytes]) -> np.ndarray | None:
-    """Averaged descriptor across one saved portrait group (robust to one bad photo)."""
+def _group_faces(images: list[bytes]) -> list[np.ndarray]:
+    """Per-image portrait descriptors (largest face each) for one saved group."""
     embeddings: list[np.ndarray] = []
     for data in images:
         bgr = _decode_bgr(data)
@@ -384,26 +388,80 @@ def _group_embedding(images: list[bytes]) -> np.ndarray | None:
         embedding = _embed(bgr, face["kps"])
         if embedding is not None:
             embeddings.append(embedding)
-    if not embeddings:
-        return None
+    return embeddings
+
+
+def _medoid(embeddings: list[np.ndarray]) -> np.ndarray:
+    """Most-central descriptor (robust seed against mislabelled portraits)."""
     stack = np.stack(embeddings)
     if len(embeddings) == 1:
         return stack[0]
-    mean = stack.mean(axis=0)
+    sims = stack @ stack.T
+    scores = (sims.sum(axis=1) - 1.0) / (len(embeddings) - 1)
+    return stack[int(np.argmax(scores))]
+
+
+def _group_embedding(images: list[bytes]) -> np.ndarray | None:
+    """Identity-gated average across one saved portrait group.
+
+    The group medoid seeds an identity gate: portraits too unlike the
+    group's own centre are excluded before averaging, so one mislabelled
+    photo cannot drag the descriptor toward a different person.
+    """
+    faces = _group_faces(images)
+    if not faces:
+        return None
+    if len(faces) == 1:
+        return faces[0]
+    centre = _medoid(faces)
+    gate = _group_gate()
+    keep = [e for e in faces if float(np.dot(e, centre)) >= gate]
+    if not keep:
+        return centre
+    mean = np.stack(keep).mean(axis=0)
     return mean / (np.linalg.norm(mean) + 1e-9)
 
 
 def plan_source_embeddings(groups: list[list[bytes]]) -> list[np.ndarray] | None:
-    """One representative descriptor per saved portrait group, or None."""
+    """One representative descriptor per saved portrait group, or None.
+
+    Groups are built independently (identity-gated average) and then
+    cross-checked: a portrait closer to another group's centre than to its
+    own is excluded, which keeps mixed-group photo sets from leaking one
+    spouse's identity into the other's descriptor.
+    """
     if not restore_enabled():
         return None
-    refs = []
+    group_faces: list[list[np.ndarray]] = []
     for group in groups or []:
         if not group:
             continue
-        embedding = _group_embedding(group)
-        if embedding is not None:
-            refs.append(embedding)
+        faces = _group_faces(group)
+        if faces:
+            group_faces.append(faces)
+    if not group_faces:
+        return None
+    medoids = [_medoid(faces) for faces in group_faces]
+    gate = _group_gate()
+    refs: list[np.ndarray] = []
+    for gi, faces in enumerate(group_faces):
+        keep: list[np.ndarray] = []
+        for emb in faces:
+            own = float(np.dot(emb, medoids[gi]))
+            if own < gate:
+                continue
+            if any(
+                float(np.dot(emb, medoids[gj])) > own
+                for gj in range(len(medoids))
+                if gj != gi
+            ):
+                continue
+            keep.append(emb)
+        if not keep:
+            refs.append(medoids[gi])
+            continue
+        mean = np.stack(keep).mean(axis=0)
+        refs.append(mean / (np.linalg.norm(mean) + 1e-9))
     return refs or None
 
 
@@ -442,22 +500,9 @@ def build_reference_embeddings(
     if not start_embs:
         return refs
 
-    used: set[int] = set()
-    pairing: list[tuple[int, int]] = []
-    for g_idx, ref in enumerate(refs):
-        best_f, best_score = None, 0.2
-        for f_idx, emb in enumerate(start_embs):
-            if f_idx in used:
-                continue
-            score = float(np.dot(ref, emb))
-            if score > best_score:
-                best_f, best_score = f_idx, score
-        if best_f is not None:
-            pairing.append((g_idx, best_f))
-            used.add(best_f)
-
+    assignment = assign_faces(start_embs, refs, min_score=0.2)
     out = list(refs)
-    for g_idx, f_idx in pairing:
+    for f_idx, g_idx in assignment.items():
         blended = weight * start_embs[f_idx] + (1.0 - weight) * refs[g_idx]
         out[g_idx] = blended / (np.linalg.norm(blended) + 1e-9)
     return out
