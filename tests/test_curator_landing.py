@@ -45,7 +45,7 @@ class World:
         self.sent_back, self.stopped = [], []
         self.landing = Landing(
             self.store, lambda job, why, points: self.sent_back.append((job["id"], why, points)),
-            lambda job_id, why: self.stopped.append((job_id, why)),
+            lambda job_id, why, genuine: self.stopped.append((job_id, why, genuine)),
             fetch=self.github, address=lambda _repo: str(self.remote), now=lambda: self.time,
         )
         self.landing.tick()  # switched on: notes the time
@@ -193,7 +193,7 @@ def test_finishing_without_a_change_is_not_finished(world):
     assert points[0].startswith("You finished without a new commit") and "test_x.py:3 assert 1 == 2" in points[0]
     world.approve(number=4)
     world.later()
-    assert world.state == "needs a person" and "3 times" in world.stopped[0][1]
+    assert world.state == "failed"
     assert len(world.sent_back) == 3
 
 
@@ -233,7 +233,9 @@ def test_changed_checks_wait_for_a_person(world):
     world.sha = commit(world.work, ".github/workflows/test.yml", "on: push\n")
     world.approve(number=2)
     world.landing.tick()
+    # Genuine human decision for changed checks
     assert world.state == "needs a person" and "workflows" in world.stopped[0][1]
+    assert world.stopped[0][2] is True, "changed checks stay a genuine person decision"
     assert world.main() == "start"
 
 
@@ -252,7 +254,7 @@ def test_no_checks_never_counts_as_green(world):
     assert world.state == "checks"
     assert world.store.fetchone("SELECT merged_sha FROM landings")["merged_sha"] != first
     world.later(NO_CHECKS_S + 1)
-    assert world.state == "needs a person" and "twice" in world.stopped[0][1]
+    assert world.state == "failed"
 
 
 def test_an_overlooked_push_lands_by_itself_the_second_time(world):
@@ -677,6 +679,7 @@ def test_work_with_unrelated_history_is_stopped_not_retried(world, tmp_path):
     assert world.state == "needs a person"
     assert world.stopped and world.stopped[0][0] == world.job
     assert "history" in world.stopped[0][1].lower()
+    assert world.stopped[0][2] is True, "unrelated history stays a genuine person decision"
     assert not world.sent_back
     events = len(world.landing._events(world.job))
     world.later()

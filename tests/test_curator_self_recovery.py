@@ -358,3 +358,41 @@ def test_stop_status_attempt_time_limit_after_recovery_resets_phase(world):
     status = sr.stop_status(store, row, NOW, alive=lambda _job: False)
     assert status["asks_person"] is False
     assert status["recovery_try"] == 1
+
+
+def test_a_genuine_merge_approval_waits_for_a_person(world):
+    """A safety/merge approval is a real question: no automatic try, and a person is asked."""
+    store, job, event, *_ = world
+    row = job(state="needs_human")
+    event("JOB_NEEDS_HUMAN", NOW - 120,
+          reason="Approved, but it cannot land by itself: it shares no history with the base:"
+                 " please look at it and merge it")
+    assert decide(store, row).action == "leave"
+    status = sr.stop_status(store, row, NOW, alive=lambda _job: False)
+    assert status["asks_person"] is True
+    assert status["continues_at"] is None
+
+
+def test_an_ordinary_landing_stop_recovers_without_a_person(world):
+    """A mechanical landing stop (no checks started, checks do not finish) is retried, not parked."""
+    store, job, event, *_ = world
+    row = job(state="failed")
+    event("FAILED", NOW - 120,
+          reason="Approved, but it cannot land by itself: no checks started for it, twice", needs_human=False)
+    assert decide(store, row).action == "continue"
+    status = sr.stop_status(store, row, NOW, alive=lambda _job: False)
+    assert status["asks_person"] is False
+    assert status["continues_at"] is not None
+
+
+def test_age_limit_stays_final_even_after_many_tries(world):
+    """Wall-clock age cannot be reset by a restart: an age-limit stop never comes back automatically."""
+    store, job, event, *_ = world
+    row = job(state="failed")
+    for _ in range(sr.max_recoveries()):
+        event("JOB_RECOVERED", NOW - 9000)
+    event("FAILED", NOW - 120, reason="alive for 90000s (age limit 86400s)")
+    found = decide(store, row)
+    assert found.action == "leave"
+    status = sr.stop_status(store, row, NOW, alive=lambda _job: False)
+    assert status["asks_person"] is False

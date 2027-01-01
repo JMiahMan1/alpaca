@@ -2466,7 +2466,7 @@ class Supervisor:
         )
 
         # If no live supervisor/worker remains, clean up now. A live worker
-        # will observe the needs_human state and exit its own watch loop.
+        # will observe the stopped state and exit its own watch loop.
         if state == "running" and (age_stop or not self._cancel_observer_alive({"id": job_id, "state": "running"})):
             try:
                 interrupt_active_in_worktree(
