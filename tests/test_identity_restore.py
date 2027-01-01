@@ -195,3 +195,144 @@ def test_restore_video_bytes_graceful_on_garbage(monkeypatch):
         pytest.skip("models present in this environment")
     assert identity_restore.plan_source_embeddings([[b"not-an-image"]]) is None
     assert identity_restore.restore_video_bytes(b"not-a-video", [np.zeros(512, dtype=np.float32)]) is None
+
+
+# ----------------------------------------------------------------------
+# Reference building: group averaging + start-portrait blend
+# ----------------------------------------------------------------------
+
+
+def _fake_det(kps, area):
+    """Detection dict shaped like identity_restore._detect_faces output."""
+    return {"kps": kps, "area": area, "score": 0.99}
+
+
+def _patch_vision(monkeypatch, decode_map, detect_map, embed_map):
+    """Stub decode/detect/embed with per-image lookup tables, bypassing the
+    model-availability gate so reference building is testable without models."""
+    monkeypatch.setattr(identity_restore, "_decode_bgr", lambda data: decode_map.get(data))
+    monkeypatch.setattr(identity_restore, "_detect_faces", lambda bgr: detect_map.get(id(bgr), []))
+    monkeypatch.setattr(
+        identity_restore, "_embed", lambda bgr, kps: embed_map.get(id(bgr))
+    )
+
+    def _fake_plan(groups):
+        refs = []
+        for group in groups or []:
+            embedding = identity_restore._group_embedding(group)
+            if embedding is not None:
+                refs.append(embedding)
+        return refs or None
+
+    monkeypatch.setattr(identity_restore, "plan_source_embeddings", _fake_plan)
+
+
+def test_group_embedding_averages_images(monkeypatch):
+    img_a, img_b = b"img-a", b"img-b"
+    bgr_a, bgr_b = np.zeros((2, 2, 3), np.uint8), np.zeros((2, 2, 3), np.uint8)
+    kps = np.zeros((5, 2), np.float32)
+    e_a = np.zeros(512, np.float32)
+    e_a[0] = 1.0
+    e_b = np.zeros(512, np.float32)
+    e_b[1] = 1.0
+    _patch_vision(
+        monkeypatch,
+        {img_a: bgr_a, img_b: bgr_b},
+        {id(bgr_a): [_fake_det(kps, 10)], id(bgr_b): [_fake_det(kps, 10)]},
+        {id(bgr_a): e_a, id(bgr_b): e_b},
+    )
+    ref = identity_restore._group_embedding([img_a, img_b])
+    assert ref is not None and abs(np.linalg.norm(ref) - 1.0) < 1e-5
+    # The mean of two orthogonal unit vectors points between them.
+    assert 0.6 < ref[0] < 0.75 and 0.6 < ref[1] < 0.75
+
+
+def test_build_reference_embeddings_blends_start_faces(monkeypatch):
+    monkeypatch.delenv("ALPACA_IDENTITY_START_WEIGHT", raising=False)
+    group_img = b"group-img"
+    start_img = b"start-img"
+    bgr_group, bgr_start = np.zeros((2, 2, 3), np.uint8), np.zeros((2, 2, 3), np.uint8)
+    kps = np.zeros((5, 2), np.float32)
+    e_group = np.zeros(512, np.float32)
+    e_group[0] = 1.0  # group anchor points along axis 0
+    e_start = np.zeros(512, np.float32)
+    e_start[1] = 1.0  # start portrait anchor along axis 1 (similar enough to pair)
+    e_start[0] = 0.3
+    _patch_vision(
+        monkeypatch,
+        {group_img: bgr_group, start_img: bgr_start},
+        {id(bgr_group): [_fake_det(kps, 10)], id(bgr_start): [_fake_det(kps, 99)]},
+        {id(bgr_group): e_group, id(bgr_start): e_start},
+    )
+    refs = identity_restore.build_reference_embeddings(
+        [[group_img], [group_img]], start_image_bytes=start_img
+    )
+    assert refs is not None and len(refs) == 2
+    # The single start face pairs to the first group only (weight 0.75 toward
+    # the start portrait: axis-1 dominates axis-0 in the blended descriptor).
+    assert refs[0][1] > refs[0][0] > 0.0
+    assert abs(np.linalg.norm(refs[0]) - 1.0) < 1e-5
+    # The second group keeps its saved anchor unchanged.
+    assert abs(refs[1][0] - 1.0) < 1e-5 and abs(refs[1][1]) < 1e-5
+
+
+def test_build_reference_embeddings_start_weight_zero(monkeypatch):
+    group_img = b"group-img"
+    bgr_group = np.zeros((2, 2, 3), np.uint8)
+    kps = np.zeros((5, 2), np.float32)
+    e_group = np.zeros(512, np.float32)
+    e_group[0] = 1.0
+    _patch_vision(
+        monkeypatch,
+        {group_img: bgr_group},
+        {id(bgr_group): [_fake_det(kps, 10)]},
+        {id(bgr_group): e_group},
+    )
+    refs = identity_restore.build_reference_embeddings(
+        [[group_img]], start_image_bytes=b"start", start_weight=0.0
+    )
+    assert refs is not None and abs(refs[0][0] - 1.0) < 1e-5
+
+
+def test_build_reference_embeddings_bad_start_image(monkeypatch):
+    group_img = b"group-img"
+    bgr_group = np.zeros((2, 2, 3), np.uint8)
+    kps = np.zeros((5, 2), np.float32)
+    e_group = np.zeros(512, np.float32)
+    e_group[0] = 1.0
+    _patch_vision(
+        monkeypatch,
+        {group_img: bgr_group, b"junk": None},
+        {id(bgr_group): [_fake_det(kps, 10)]},
+        {id(bgr_group): e_group},
+    )
+    refs = identity_restore.build_reference_embeddings(
+        [[group_img]], start_image_bytes=b"junk"
+    )
+    assert refs is not None and abs(refs[0][0] - 1.0) < 1e-5
+
+
+def test_build_reference_embeddings_fewer_start_faces(monkeypatch):
+    """One start face pairs to the closer group; the other group keeps its anchor."""
+    g1, g2, start = b"g1", b"g2", b"start"
+    b1, b2, bs = (np.zeros((2, 2, 3), np.uint8) for _ in range(3))
+    kps = np.zeros((5, 2), np.float32)
+    e1 = np.zeros(512, np.float32)
+    e1[0] = 1.0
+    e2 = np.zeros(512, np.float32)
+    e2[1] = 1.0
+    es = np.zeros(512, np.float32)
+    es[0] = 0.9  # much closer to group 1's anchor
+    es[1] = 0.1
+    _patch_vision(
+        monkeypatch,
+        {g1: b1, g2: b2, start: bs},
+        {id(b1): [_fake_det(kps, 10)], id(b2): [_fake_det(kps, 10)], id(bs): [_fake_det(kps, 50)]},
+        {id(b1): e1, id(b2): e2, id(bs): es},
+    )
+    refs = identity_restore.build_reference_embeddings([[g1], [g2]], start_image_bytes=start)
+    assert refs is not None
+    # Group 2 kept its own anchor exactly.
+    assert abs(refs[1][1] - 1.0) < 1e-5 and abs(refs[1][0]) < 1e-5
+    # Group 1 was blended toward the start face.
+    assert refs[0][0] > refs[0][1] > 0.0

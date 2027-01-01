@@ -101,6 +101,10 @@ def _min_assign() -> float:
     return _env_float("ALPACA_IDENTITY_MIN_ASSIGN", 0.05)
 
 
+def _start_weight() -> float:
+    return _env_float("ALPACA_IDENTITY_START_WEIGHT", 0.75)
+
+
 def restore_enabled() -> bool:
     """False only when explicitly disabled or the models are unavailable."""
     if os.environ.get("ALPACA_IDENTITY_RESTORE", "1").strip().lower() in ("0", "false", "no", "off"):
@@ -367,7 +371,7 @@ def _decode_bgr(data: bytes) -> np.ndarray | None:
 
 
 def _group_embedding(images: list[bytes]) -> np.ndarray | None:
-    """Medoid descriptor across one saved portrait group (robust to one bad photo)."""
+    """Averaged descriptor across one saved portrait group (robust to one bad photo)."""
     embeddings: list[np.ndarray] = []
     for data in images:
         bgr = _decode_bgr(data)
@@ -385,9 +389,8 @@ def _group_embedding(images: list[bytes]) -> np.ndarray | None:
     stack = np.stack(embeddings)
     if len(embeddings) == 1:
         return stack[0]
-    sims = stack @ stack.T
-    scores = (sims.sum(axis=1) - 1.0) / (len(embeddings) - 1)
-    return stack[int(np.argmax(scores))]
+    mean = stack.mean(axis=0)
+    return mean / (np.linalg.norm(mean) + 1e-9)
 
 
 def plan_source_embeddings(groups: list[list[bytes]]) -> list[np.ndarray] | None:
@@ -402,6 +405,62 @@ def plan_source_embeddings(groups: list[list[bytes]]) -> list[np.ndarray] | None
         if embedding is not None:
             refs.append(embedding)
     return refs or None
+
+
+def build_reference_embeddings(
+    groups: list[list[bytes]],
+    start_image_bytes: bytes | None = None,
+    start_weight: float | None = None,
+) -> list[np.ndarray] | None:
+    """Blend saved-group descriptors with the scene's own portrait faces.
+
+    The start portrait (the image the scene was composed from) is the
+    strongest anchor for the rendered look, so its faces lead the blend and
+    the saved groups contribute the remaining weight. Start faces are paired
+    to group descriptors by similarity, never by image position; when the
+    start portrait has fewer faces than groups, unmatched groups keep their
+    saved descriptor unchanged.
+    """
+    refs = plan_source_embeddings(groups)
+    if refs is None:
+        return None
+    weight = _start_weight() if start_weight is None else max(0.0, float(start_weight))
+    if not start_image_bytes or weight <= 0.0:
+        return refs
+    image = _decode_bgr(start_image_bytes)
+    if image is None:
+        return refs
+    faces = _detect_faces(image)
+    if not faces:
+        return refs
+    faces.sort(key=lambda item: item["area"], reverse=True)
+    start_embs: list[np.ndarray] = []
+    for face in faces:
+        emb = _embed(image, face["kps"])
+        if emb is not None:
+            start_embs.append(emb)
+    if not start_embs:
+        return refs
+
+    used: set[int] = set()
+    pairing: list[tuple[int, int]] = []
+    for g_idx, ref in enumerate(refs):
+        best_f, best_score = None, 0.2
+        for f_idx, emb in enumerate(start_embs):
+            if f_idx in used:
+                continue
+            score = float(np.dot(ref, emb))
+            if score > best_score:
+                best_f, best_score = f_idx, score
+        if best_f is not None:
+            pairing.append((g_idx, best_f))
+            used.add(best_f)
+
+    out = list(refs)
+    for g_idx, f_idx in pairing:
+        blended = weight * start_embs[f_idx] + (1.0 - weight) * refs[g_idx]
+        out[g_idx] = blended / (np.linalg.norm(blended) + 1e-9)
+    return out
 
 
 # --------------------------------------------------------------------------

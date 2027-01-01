@@ -5945,10 +5945,12 @@ class _StubIdentityRestore:
 
     def __init__(self):
         self.planned = []
+        self.starts = []
         self.restored = []
 
-    def plan_source_embeddings(self, groups):
+    def build_reference_embeddings(self, groups, start_image_bytes=None):
         self.planned.append(list(groups))
+        self.starts.append(start_image_bytes)
         return [object(), object()]
 
     def restore_video_bytes(self, blob, refs, keep_audio=True):
@@ -5975,10 +5977,20 @@ def _patched_save(monkeypatch):
 def test_restore_take_blob_stubbed(monkeypatch):
     stub = _StubIdentityRestore()
     monkeypatch.setattr(alpaca_proxy, "identity_restore", stub)
-    refs = stub.plan_source_embeddings([["a"], ["b"]])
+    refs = stub.build_reference_embeddings([["a"], ["b"]])
     out = alpaca_proxy._restore_take_blob(_mp4_blob(), [["a"], ["b"]], keep_audio=True)
     assert out == b"\x00\x00\x00 ftypisomrestored"
     assert refs is not None
+
+
+def test_restore_take_blob_passes_start_image(monkeypatch):
+    stub = _StubIdentityRestore()
+    monkeypatch.setattr(alpaca_proxy, "identity_restore", stub)
+    out = alpaca_proxy._restore_take_blob(
+        _mp4_blob(), [["a"], ["b"]], keep_audio=True, start_image_bytes=b"start"
+    )
+    assert out == b"\x00\x00\x00 ftypisomrestored"
+    assert stub.starts == [b"start"]
 
 
 def test_restore_take_blob_absent_module(monkeypatch):
@@ -5994,7 +6006,7 @@ def test_restore_take_blob_no_profiles(monkeypatch):
 
 def test_restore_take_blob_restoration_failure_is_swallowed(monkeypatch):
     class _Broken:
-        def plan_source_embeddings(self, groups):
+        def build_reference_embeddings(self, groups, start_image_bytes=None):
             return [object()]
 
         def restore_video_bytes(self, blob, refs, keep_audio=True):
@@ -6011,9 +6023,15 @@ def test_persist_take_items_applies_restoration(monkeypatch):
     blob = _mp4_blob()
     items = [{"b64_json": base64.b64encode(blob).decode("ascii")}]
     out = alpaca_proxy._persist_take_items(
-        items, "video-model", "video", keep_audio=True, restore_profiles=[["a"], ["b"]]
+        items,
+        "video-model",
+        "video",
+        keep_audio=True,
+        restore_profiles=[["a"], ["b"]],
+        start_image_bytes=b"start",
     )
     assert stub.planned == [[["a"], ["b"]]]
+    assert stub.starts == [b"start"]
     assert stub.restored and stub.restored[0][0] == blob
     restored_blob = b"\x00\x00\x00 ftypisomrestored"
     assert out[0]["b64_json"] == base64.b64encode(restored_blob).decode("ascii")
@@ -6041,7 +6059,7 @@ def test_persist_take_items_skips_gif_output(monkeypatch):
 
 def test_persist_take_items_restoration_failure_keeps_original(monkeypatch):
     class _Failing:
-        def plan_source_embeddings(self, groups):
+        def build_reference_embeddings(self, groups, start_image_bytes=None):
             return [object()]
 
         def restore_video_bytes(self, blob, refs, keep_audio=True):

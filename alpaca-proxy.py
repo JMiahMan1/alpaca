@@ -9072,6 +9072,7 @@ def _stitch_takes(
     ephemeral: bool = False,
     keep_audio: bool = True,
     restore_profiles: list[list[bytes]] | None = None,
+    start_image_bytes: bytes | None = None,
 ) -> dict[str, Any]:
     """Join several FLF2V takes into one clip, dropping duplicate boundary frames.
 
@@ -9096,7 +9097,9 @@ def _stitch_takes(
             if not blob:
                 continue
             if restore_profiles and output_format == "video":
-                restored = _restore_take_blob(blob, restore_profiles, keep_audio=keep_audio)
+                restored = _restore_take_blob(
+                    blob, restore_profiles, keep_audio=keep_audio, start_image_bytes=start_image_bytes
+                )
                 if restored:
                     blob = restored
             clip_blobs.append(blob)
@@ -9755,7 +9758,10 @@ def _save_clip_bytes(raw: bytes, model: str, output_format: str, fps: int = 8) -
 
 
 def _restore_take_blob(
-    blob: bytes, restore_profiles: list[list[bytes]], keep_audio: bool = True
+    blob: bytes,
+    restore_profiles: list[list[bytes]],
+    keep_audio: bool = True,
+    start_image_bytes: bytes | None = None,
 ) -> bytes | None:
     """Best-effort post-render portrait restoration for one generated clip.
 
@@ -9766,7 +9772,7 @@ def _restore_take_blob(
     if identity_restore is None or not restore_profiles:
         return None
     try:
-        refs = identity_restore.plan_source_embeddings(restore_profiles)
+        refs = identity_restore.build_reference_embeddings(restore_profiles, start_image_bytes)
         if not refs:
             return None
         restored = identity_restore.restore_video_bytes(blob, refs, keep_audio=keep_audio)
@@ -9786,6 +9792,7 @@ def _persist_take_items(
     ephemeral: bool = False,
     fps: int = 8,
     restore_profiles: list[list[bytes]] | None = None,
+    start_image_bytes: bytes | None = None,
 ) -> list[dict]:
     """Prepare a finished take's first decodable media blob and optionally save it.
 
@@ -9813,7 +9820,9 @@ def _persist_take_items(
                 and output_format == "video"
                 and suffix in (".mp4", ".avi", ".webm")
             ):
-                restored = _restore_take_blob(blob, restore_profiles, keep_audio=keep_audio)
+                restored = _restore_take_blob(
+                    blob, restore_profiles, keep_audio=keep_audio, start_image_bytes=start_image_bytes
+                )
                 if restored:
                     blob = restored
                     current["b64_json"] = base64.b64encode(restored).decode("ascii")
@@ -10199,8 +10208,8 @@ async def generate_videos(request: Request) -> JSONResponse:
         if not isinstance(face_profiles, list) or len(face_profiles) > 2:
             raise HTTPException(status_code=400, detail="face_profiles must be a list of up to 2 spouse groups")
         for group in face_profiles:
-            if not isinstance(group, list) or len(group) == 0 or len(group) > 4:
-                raise HTTPException(status_code=400, detail="each face_profile group must contain 1-4 images")
+            if not isinstance(group, list) or len(group) == 0 or len(group) > 16:
+                raise HTTPException(status_code=400, detail="each face_profile group must contain 1-16 images")
             for img in group:
                 if not _normalize_media_data_url(img):
                     raise HTTPException(status_code=400, detail="invalid image data in face_profiles")
@@ -10380,6 +10389,13 @@ async def generate_videos(request: Request) -> JSONResponse:
         # /sdcpp/v1/vid_gen path and renders through sd-server's DGL API instead,
         # returning MP4 media extracted into the existing result shape.
         quality = str(payload.get("quality") or "draft").strip().lower()
+        # The composed/selected start portrait is the strongest identity anchor
+        # for post-render restoration, so decode it once, after init_image is final.
+        restore_start_bytes = (
+            _decode_image_data(_normalize_media_data_url(init_image))
+            if restore_profiles and init_image
+            else None
+        )
         if quality == "high":
             dgl_items = await _generate_video_dgl_high(
                 sd_url,
@@ -10408,6 +10424,7 @@ async def generate_videos(request: Request) -> JSONResponse:
                 ephemeral=ephemeral,
                 fps=fps,
                 restore_profiles=restore_profiles,
+                start_image_bytes=restore_start_bytes,
             )
             result_data = {
                 "id": f"dgl-{uuid.uuid4().hex[:8]}",
@@ -10573,6 +10590,7 @@ async def generate_videos(request: Request) -> JSONResponse:
                 ephemeral=ephemeral,
                 fps=int(native_payload.get("fps") or default_fps),
                 restore_profiles=restore_profiles,
+                start_image_bytes=restore_start_bytes,
             )
             result_data = {**answer, "data": items}
             if items and items[0].get("mime"):
@@ -10587,6 +10605,7 @@ async def generate_videos(request: Request) -> JSONResponse:
                 ephemeral=ephemeral,
                 keep_audio=with_audio,
                 restore_profiles=restore_profiles,
+                start_image_bytes=restore_start_bytes,
             )
             if result_data.get("data") and result_data["data"][0].get("mime"):
                 result_data["mime"] = result_data["data"][0]["mime"]
