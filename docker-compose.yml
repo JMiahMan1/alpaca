@@ -356,6 +356,11 @@ services:
       # displaced it. Empty = off. See "home model" in alpaca-proxy.py.
       PROXY_HOME_MODEL: "${PROXY_HOME_MODEL:-}"
       PROXY_HOME_MODEL_RETURN_S: "${PROXY_HOME_MODEL_RETURN_S:-60}"
+      # Portrait restoration tuning: selective mode leaves faces the generator
+      # already renders confidently untouched (hysteresis enter/exit bars) and
+      # color strength blends the swapped crop toward the scene's LAB tone.
+      ALPACA_IDENTITY_MODE: "${ALPACA_IDENTITY_MODE:-selective}"
+      ALPACA_IDENTITY_COLOR_STRENGTH: "${ALPACA_IDENTITY_COLOR_STRENGTH:-0.7}"
       # Containers that may use the home model but not load another one instead.
       PROXY_HOME_MODEL_ONLY_CLIENTS: "${PROXY_HOME_MODEL_ONLY_CLIENTS:-alpaca-curator}"
     extra_hosts:

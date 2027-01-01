@@ -452,3 +452,74 @@ def test_build_reference_embeddings_fewer_start_faces(monkeypatch):
     assert abs(refs[1][1] - 1.0) < 1e-5 and abs(refs[1][0]) < 1e-5
     # Group 1 was blended toward the start face.
     assert refs[0][0] > refs[0][1] > 0.0
+
+
+# ----------------------------------------------------------------------
+# Selective swap decisions and crop color matching
+# ----------------------------------------------------------------------
+
+
+def test_should_swap_hysteresis(monkeypatch):
+    monkeypatch.setenv("ALPACA_IDENTITY_SELECTIVE_ENTER", "0.55")
+    monkeypatch.setenv("ALPACA_IDENTITY_SELECTIVE_EXIT", "0.68")
+    state: dict = {}
+    # Below the enter bar: start swapping.
+    assert identity_restore._should_swap(0.40, 0, state) is True
+    # Between the bars: sticky swapping continues.
+    assert identity_restore._should_swap(0.60, 0, state) is True
+    # Above the exit bar: stop swapping.
+    assert identity_restore._should_swap(0.75, 0, state) is False
+    # Between the bars while keeping: sticky keeping continues.
+    assert identity_restore._should_swap(0.60, 0, state) is False
+    # Back below the enter bar: swap again.
+    assert identity_restore._should_swap(0.50, 0, state) is True
+    # A second subject tracks independently.
+    assert identity_restore._should_swap(0.40, 1, state) is True
+    assert identity_restore._should_swap(0.70, 1, state) is False
+    assert state == {0: True, 1: False}
+
+
+def test_should_swap_full_mode_always_swaps():
+    assert identity_restore._should_swap(0.90, 0, None) is True
+    assert identity_restore._should_swap(0.10, 0, None) is True
+
+
+def test_restore_frame_selective_leaves_confident_face(monkeypatch):
+    frame = np.zeros((8, 8, 3), np.uint8)
+    kps = np.zeros((5, 2), np.float32)
+    det = [_fake_det(kps, 10)]
+    ref = np.zeros(512, np.float32)
+    ref[0] = 1.0
+    swaps = []
+
+    def _fake_swap(target, k, ref_arg, color_strength=0.0):
+        swaps.append(color_strength)
+        return target
+
+    monkeypatch.setattr(identity_restore, "_detect_faces", lambda bgr: det)
+    monkeypatch.setattr(identity_restore, "_swap_one", _fake_swap)
+    # Confidence above the exit bar: the confident native face is untouched.
+    strong = np.zeros(512, np.float32)
+    strong[0] = 1.0
+    monkeypatch.setattr(identity_restore, "_embed", lambda bgr, k: strong)
+    identity_restore._restore_frame(frame, [ref], {}, 0.0)
+    assert swaps == []
+    # Confidence below the enter bar: the drifted face is restored.
+    weak = np.zeros(512, np.float32)
+    weak[0] = 0.1  # cosine 0.1: above the assignment floor, below the enter bar
+    monkeypatch.setattr(identity_restore, "_embed", lambda bgr, k: weak)
+    identity_restore._restore_frame(frame, [ref], {}, 0.0)
+    assert len(swaps) == 1
+
+
+def test_match_color_shifts_tone_toward_target():
+    base = np.arange(16, dtype=np.uint8).reshape(4, 4)
+    fake = np.stack([base * 3, base * 2, base], axis=-1)
+    target = np.clip(fake.astype(np.int16) + 40, 0, 255).astype(np.uint8)
+    out = identity_restore._match_color(fake.copy(), target, 1.0)
+    assert np.allclose(
+        out.astype(np.float32).mean(axis=(0, 1)),
+        target.astype(np.float32).mean(axis=(0, 1)),
+        atol=2.0,
+    )
+    assert identity_restore._match_color(fake, target, 0.0) is fake

@@ -109,6 +109,22 @@ def _start_weight() -> float:
     return _env_float("ALPACA_IDENTITY_START_WEIGHT", 0.75)
 
 
+def _mode() -> str:
+    return os.environ.get("ALPACA_IDENTITY_MODE", "full").strip().lower()
+
+
+def _selective_enter() -> float:
+    return _env_float("ALPACA_IDENTITY_SELECTIVE_ENTER", 0.55)
+
+
+def _selective_exit() -> float:
+    return _env_float("ALPACA_IDENTITY_SELECTIVE_EXIT", 0.68)
+
+
+def _color_strength() -> float:
+    return _env_float("ALPACA_IDENTITY_COLOR_STRENGTH", 0.0)
+
+
 def restore_enabled() -> bool:
     """False only when explicitly disabled or the models are unavailable."""
     if os.environ.get("ALPACA_IDENTITY_RESTORE", "1").strip().lower() in ("0", "false", "no", "off"):
@@ -560,7 +576,41 @@ def _paste_back(
     return fake_merged.astype(np.uint8)
 
 
-def _swap_one(target: np.ndarray, kps: np.ndarray, ref: np.ndarray) -> np.ndarray:
+def _match_color(bgr_fake: np.ndarray, aimg: np.ndarray, strength: float) -> np.ndarray:
+    """Statistical LAB tone transfer of the generated crop toward its target crop.
+
+    Contrast moves fully toward the target's per-channel spread; the mean
+    shift blends by ``strength`` so the crop keeps its own identity while
+    adopting the scene's lighting.
+    """
+    if strength <= 0.0:
+        return bgr_fake
+    fake_lab = cv2.cvtColor(bgr_fake, cv2.COLOR_BGR2LAB).astype(np.float32)
+    real_lab = cv2.cvtColor(aimg, cv2.COLOR_BGR2LAB).astype(np.float32)
+    out = np.empty_like(fake_lab)
+    for channel in range(3):
+        fake_ch = fake_lab[..., channel]
+        real_ch = real_lab[..., channel]
+        fake_std = float(fake_ch.std())
+        if fake_std < 1e-3:
+            out[..., channel] = fake_ch
+            continue
+        gain = min(max(float(real_ch.std()) / fake_std, 0.5), 2.0)
+        fake_mean = float(fake_ch.mean())
+        real_mean = float(real_ch.mean())
+        out[..., channel] = (fake_ch - fake_mean) * gain + (
+            fake_mean + strength * (real_mean - fake_mean)
+        )
+    out = np.clip(out, 0, 255).astype(np.uint8)
+    return cv2.cvtColor(out, cv2.COLOR_LAB2BGR)
+
+
+def _swap_one(
+    target: np.ndarray,
+    kps: np.ndarray,
+    ref: np.ndarray,
+    color_strength: float = 0.0,
+) -> np.ndarray:
     session = _swapper()
     if session is None:
         return target
@@ -576,10 +626,39 @@ def _swap_one(target: np.ndarray, kps: np.ndarray, ref: np.ndarray) -> np.ndarra
     pred = session.run([out_name], {in_names[0]: blob, in_names[1]: latent.astype(np.float32)})[0]
     img_fake = pred.transpose((0, 2, 3, 1))[0]
     bgr_fake = np.clip(255 * img_fake, 0, 255).astype(np.uint8)[:, :, ::-1]
+    if color_strength > 0.0:
+        bgr_fake = _match_color(bgr_fake, aimg, color_strength)
     return _paste_back(target, bgr_fake, aimg, matrix)
 
 
-def _restore_frame(frame: np.ndarray, refs: list[np.ndarray]) -> np.ndarray:
+def _should_swap(confidence: float, ref_index: int, state: dict | None) -> bool:
+    """Sticky swap decision for selective mode.
+
+    A subject starts swapping when its native confidence sits below the enter
+    bar and keeps swapping until confidence climbs above the exit bar, so a
+    face the generator already renders well is left untouched instead of
+    being re-swapped frame by frame. ``state`` maps reference index to the
+    current swapping flag; None state means always swap (full mode).
+    """
+    if state is None:
+        return True
+    swapping = state.get(ref_index)
+    if swapping is None:
+        swapping = confidence < _selective_enter()
+    elif swapping:
+        swapping = confidence < _selective_exit()
+    else:
+        swapping = confidence < _selective_enter()
+    state[ref_index] = swapping
+    return swapping
+
+
+def _restore_frame(
+    frame: np.ndarray,
+    refs: list[np.ndarray],
+    state: dict | None = None,
+    color_strength: float = 0.0,
+) -> np.ndarray:
     faces = _detect_faces(frame)
     if not faces:
         return frame
@@ -593,8 +672,11 @@ def _restore_frame(frame: np.ndarray, refs: list[np.ndarray]) -> np.ndarray:
         return frame
     out = frame
     for position, ref_index in assigned.items():
+        confidence = float(np.dot(embeddings[usable[position]], refs[ref_index]))
+        if not _should_swap(confidence, ref_index, state):
+            continue
         face = faces[usable[position]]
-        out = _swap_one(out, face["kps"], refs[ref_index])
+        out = _swap_one(out, face["kps"], refs[ref_index], color_strength)
     return out
 
 
@@ -650,11 +732,13 @@ def restore_video_bytes(blob: bytes, refs: list[np.ndarray], keep_audio: bool = 
                 stderr=subprocess.PIPE,
             )
             failures = 0
+            state: dict[int, bool] = {}
+            color_strength = _color_strength()
             while True:
                 ok, frame = cap.read()
                 if not ok:
                     break
-                restored = _restore_frame(frame, refs)
+                restored = _restore_frame(frame, refs, state, color_strength)
                 try:
                     proc.stdin.write(restored.tobytes())
                     failures = 0
