@@ -404,6 +404,38 @@ def test_sd_entrypoint_keeps_weights_on_cards_by_default(tmp_path):
     assert "--offload-to-cpu" not in cmd_lines
 
 
+def test_sd_entrypoint_names_the_card_a_profile_asks_for(tmp_path):
+    """A profile cards override replaces the computed multi-card split."""
+    cmd_lines = _run_entrypoint_with_config(tmp_path, {"cards": "CUDA0"}, "entrypoint-one-card.sh")
+    backend = cmd_lines[cmd_lines.index("--backend") + 1]
+    assert backend == "diffusion=CUDA0,te=CUDA0,vae=CUDA0"
+
+
+def test_sd_entrypoint_names_the_card_and_moves_the_text_reader(tmp_path):
+    """cards override plus te_device=cpu keeps the named card for drawing."""
+    cmd_lines = _run_entrypoint_with_config(
+        tmp_path, {"cards": "CUDA0", "te_device": "cpu"}, "entrypoint-one-card-cpu.sh"
+    )
+    backend = cmd_lines[cmd_lines.index("--backend") + 1]
+    assert backend == "diffusion=CUDA0,te=cpu,vae=CUDA0"
+
+
+def test_sd_entrypoint_streams_when_a_profile_selects_auto(tmp_path):
+    """cards=AUTO emits no placement at all: the engine places and streams."""
+    cmd_lines = _run_entrypoint_with_config(
+        tmp_path, {"cards": "auto", "extra_args": "--offload-to-cpu"}, "entrypoint-auto.sh"
+    )
+    assert "--backend" not in cmd_lines
+    assert "--offload-to-cpu" in cmd_lines
+
+
+def test_sd_entrypoint_keeps_the_computed_split_without_cards(tmp_path):
+    """Without a cards override the launcher still splits across every card."""
+    cmd_lines = _run_entrypoint_with_config(tmp_path, {}, "entrypoint-split.sh")
+    backend = cmd_lines[cmd_lines.index("--backend") + 1]
+    assert backend == "diffusion=CUDA1&CUDA0,te=CUDA1&CUDA0,vae=CUDA0"
+
+
 # ---------------------------------------------------------------------------
 # 2. Native video parameter handling (pure functions in alpaca-proxy.py)
 # ---------------------------------------------------------------------------
