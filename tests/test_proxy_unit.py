@@ -1078,6 +1078,7 @@ async def test_ensure_model_recovers_from_crash_for_large_models():
 
 @pytest.mark.asyncio
 async def test_restore_models_on_recovery_only_preloads_last(monkeypatch):
+    monkeypatch.setattr(alpaca_proxy, "HOME_MODEL", "")
     monkeypatch.setattr(alpaca_proxy, "DEFAULT_KEEP_ALIVE", "-1")
     alpaca_proxy.load_loaded_models_state = AsyncMock(
         return_value=["model-A:latest", "model-B:latest", "model-C:latest"]
