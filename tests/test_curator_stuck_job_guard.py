@@ -146,7 +146,7 @@ def test_verification_circuit_breaker_stops_after_threshold(store, worktree, har
     assert "verification failed" in result["reason"].lower()
     assert result["verification_reasons"]
     job = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
-    assert job["state"] == "needs_human"
+    assert job["state"] == "failed"
     # Only one route was actually attempted (the breaker stopped rerouting).
     attempts = store.fetchall("SELECT * FROM attempts WHERE job_id=? ORDER BY started_at", (job_id,))
     assert len(attempts) == 1
@@ -348,7 +348,7 @@ def test_a_worker_that_is_active_is_not_stopped_for_being_quiet(
 
     assert bool(action) is stopped
     assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == (
-        "failed" if stopped else "running"
+        "needs_human" if stopped else "running"
     )
 
 
@@ -390,7 +390,7 @@ def test_watchdog_judges_a_model_by_its_own_failures(store, worktree, harness, t
     supervisor.watchdog_tick()
 
     state = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"]
-    assert state == ("failed" if stopped else "running")
+    assert state == ("needs_human" if stopped else "running")
 
 
 def test_a_refused_report_names_the_points_that_are_still_open():
@@ -446,7 +446,7 @@ def test_watchdog_stops_job_exceeding_total_runtime_even_with_commits(store, wor
     action = supervisor._watchdog_check_job(job, start + 700, watchdog_config_from_env())
 
     assert action is not None
-    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "failed"
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "needs_human"
     assert "total limit" in action["reason"]
     # Self-recovery stays autonomous (continues after cooldown) and immediately activates rethink mode.
     updated = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))

@@ -125,7 +125,7 @@ def _last_stop(store: Store, job_id: str) -> dict[str, Any] | None:
         payload = json.loads(row["payload_json"] or "{}")
     except ValueError:
         payload = {}
-    return {"reason": str(payload.get("reason") or "stopped"), "at": iso_to_epoch(row["created_at"]) or 0.0}
+    return {"reason": str(payload.get("reason") or "stopped"), "at": iso_to_epoch(row["created_at"]) or 0.0, "needs_human": bool(payload.get("needs_human", True))}
 
 
 def decide(store: Store, job: dict[str, Any], now: float, *, alive: Callable[[dict[str, Any]], bool]) -> Decision:
@@ -138,6 +138,8 @@ def decide(store: Store, job: dict[str, Any], now: float, *, alive: Callable[[di
         return Decision("leave", "no stop on record")
     if now - stop["at"] > window_s():
         return Decision("leave", "stopped too long ago")
+    if not stop.get("needs_human", True):
+        return Decision("continue", stop["reason"])
     if any(text in stop["reason"] for text in FINAL_REASONS):
         return Decision("leave", stop["reason"])
     review = store.fetchone(
