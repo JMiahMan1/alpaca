@@ -120,6 +120,7 @@ EXTRA_ARGS=""
 THREADS_CONF=""
 TE_DEVICE=""
 OFFLOAD_WEIGHTS=""
+CARDS_OVERRIDE=""
 CONFIG_EXISTS=false
 INTENTIONAL_IDLE=false
 
@@ -175,7 +176,7 @@ if candidates:
     _, path, target, profile = candidates[0]
     print(path)
     # Emit profile fields on subsequent lines for the shell to consume.
-    for key in ("model_family", "vae", "vae_path", "llm", "llm_path", "gpu_layers", "threads", "extra_args", "llm_vision", "te_device", "offload_to_cpu"):
+    for key in ("model_family", "vae", "vae_path", "llm", "llm_path", "gpu_layers", "threads", "extra_args", "llm_vision", "te_device", "offload_to_cpu", "cards"):
         val = profile.get(key) or ""
         if isinstance(val, bool):
             val = "true" if val else ""
@@ -203,6 +204,7 @@ if [ -f "$CONFIG_FILE" ]; then
     EMBEDDINGS_CONNECTORS=$(python3 -c "import json; print(json.load(open('$CONFIG_FILE')).get('embeddings_connectors') or '')")
     TE_DEVICE=$(python3 -c "import json; print((json.load(open('$CONFIG_FILE')).get('te_device') or '').lower())")
     OFFLOAD_WEIGHTS=$(python3 -c "import json; print((json.load(open('$CONFIG_FILE')).get('offload_to_cpu') or '').lower())")
+    CARDS_OVERRIDE=$(python3 -c "import json; print((json.load(open('$CONFIG_FILE')).get('cards') or '').upper())")
 
     if [ -z "$MODEL_PATH" ]; then
         # Empty model_path is written by the proxy on intentional unload (VRAM
@@ -424,6 +426,21 @@ esac
 # With one card nothing is added. Nothing here is a fixed card or a fixed size.
 all_cards_backend() {
     local cards all largest te_part
+    if [ "$CARDS_OVERRIDE" = "AUTO" ]; then
+        # The engine's own guidance for models far larger than every card:
+        # place nothing explicitly and stream the weights from system memory.
+        return 0
+    fi
+    if [ -n "$CARDS_OVERRIDE" ]; then
+        # A model may name the card that draws it instead of the split the
+        # launcher computes from the hardware.
+        all=$CARDS_OVERRIDE
+        largest=$CARDS_OVERRIDE
+        te_part=$all
+        if [ "$TE_DEVICE" = "cpu" ]; then te_part=cpu; fi
+        echo "--backend diffusion=$all,te=$te_part,vae=$largest --params-backend te=cpu"
+        return 0
+    fi
     # "<design> <memory in MiB> <name>" for every card, newest design first.
     cards=$("$1" --list-devices 2>&1 | awk -F'\t' '
         match($0, /Device [0-9]+:.*compute capability [0-9.]+/) {

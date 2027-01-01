@@ -7577,6 +7577,7 @@ def write_active_model_config(
     cache_option: str | None = None,
     te_device: str | None = None,
     offload_to_cpu: str | None = None,
+    cards: str | None = None,
 ) -> None:
     """Writes the active model and companion configuration to the router models directory."""
     config_path = os.path.join(ROUTER_MODELS_DIR, "sd_active_model.json")
@@ -7597,6 +7598,7 @@ def write_active_model_config(
         "cache_option": cache_option,
         "te_device": te_device,
         "offload_to_cpu": offload_to_cpu,
+        "cards": cards,
     }
     try:
         temp_path = config_path + ".tmp"
@@ -7773,6 +7775,7 @@ async def _unload_sd_now() -> bool:
             "threads": "",
             "te_device": "",
             "offload_to_cpu": "",
+            "cards": "",
         }
         temp_path = config_path + ".tmp"
         with open(temp_path, "w") as f:
@@ -7889,6 +7892,7 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
         in ("1", "true", "yes")
         else ""
     )
+    cards = str(profile.get("cards") or profile.get("cards") or "").strip().upper()
 
     # A language model that is loading right now is not listed as loaded yet, so nobody would ask it to
     # leave. Let it finish; the next one sees this picture's claim and steps aside.
@@ -7916,6 +7920,7 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
             active_llm_vision = str(active_config.get("llm_vision_path") or "")
             active_te = str(active_config.get("te_device") or "")
             active_offload = str(active_config.get("offload_to_cpu") or "")
+            active_cards = str(active_config.get("cards") or "").upper()
 
             profile_gpu = str(gpu_layers or "")
             profile_threads = str(threads or "")
