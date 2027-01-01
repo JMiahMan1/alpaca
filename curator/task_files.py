@@ -13,11 +13,12 @@ import logging
 import os
 import re
 import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .store import Store, new_id, utc_now_iso
+from .store import Store, new_id, utc_now_iso, iso_to_epoch, epoch_to_iso
 
 log = logging.getLogger(__name__)
 
@@ -336,10 +337,26 @@ def _sync_item(store: Store, item: dict[str, Any], job_id: str, jstate: str, now
         new = "dispatched"
     elif jstate in FAILED_JOB_STATES or not jstate:
         reason = _stop_reason(store, job_id) or f"job ended {jstate or 'missing'}"
-        # Always allow retries for retryable states if the item is still enabled in the task file.
-        # This replaces the hard limit check.
+        # Retryable states: failed, needs_human, rejected (but not cancelled).
+        # Add a cooldown/backoff so retries don't spin tightly.
         if jstate in RETRY_JOB_STATES:
-            new, retries, new_job = "pending", retries + 1, None
+            # Calculate backoff: 30s * retries, minimially 30s, capped at 300s.
+            backoff_s = min(300, 30 * retries)
+            retry_at_epoch = iso_to_epoch(str(item.get("next_retry_at"))) or 0
+            if retry_at_epoch > int(time.time()):
+                # Cooldown not yet elapsed; keep current status and return early.
+                return
+            new = "pending"
+            retries += 1
+            new_job = None
+            # Set next_retry_at for the next attempt.
+            new_retry_at = epoch_to_iso(int(time.time()) + backoff_s)
+            store.execute(
+                "UPDATE task_file_items SET status=?, job_id=?, retries=?, last_reason=?, auto_completed=?, updated_at=?, next_retry_at=?"
+                " WHERE id=? AND status=? AND job_id=?",
+                (new, new_job, retries, reason, auto, now, new_retry_at, item["id"], status, job_id),
+            )
+            return
         else:
             new = "failed"
     else:
@@ -365,14 +382,24 @@ def _worktree_busy(store: Store, worktree: str) -> bool:
 
 def _brief_for(item: dict[str, Any]) -> str:
     brief = str(item["brief"])
-    if not int(item["retries"] or 0):
+    retries = int(item["retries"] or 0)
+    if not retries:
         return brief
-    return (
-        f"{brief}\n"
-        f"This is retry {item['retries']}. The previous run stopped: {item['last_reason'] or 'no reason recorded'}\n"
-        "- Its commits and uncommitted files are still in this worktree. Review them first and build on what is correct.\n"
-        "- Commit working progress early.\n"
-    )
+    reason = item.get("last_reason") or "no reason recorded"
+    # Build guidance for the worker on this retry.
+    lines = [
+        f"{brief}",
+        f"This is retry {retries}. The previous run stopped: {reason}",
+        "- Its commits and uncommitted files are still in this worktree. Review them first and build on what is correct.",
+        "- Commit working progress early; do not repeat the same failing loop.",
+    ]
+    # If this is a high retry count, suggest splitting the task.
+    if retries >= 3:
+        lines.append("- Consider splitting this task into smaller pieces; the pattern suggests it may be too large for a single run.")
+    # If the reason mentions a provider/model error, suggest checking credentials/model availability.
+    if any(kw in reason.lower() for kw in ("provider", "model", "credential", "api key", "timeout")):
+        lines.append("- Check provider credentials and model availability; this error may be transient.")
+    return "\n".join(lines)
 
 
 def set_task_file_item(

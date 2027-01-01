@@ -894,6 +894,16 @@ def _migration_030(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_031(conn: sqlite3.Connection) -> None:
+    # Add next_retry_at column to task_file_items so items with cooldowns
+    # don't re-dispatch on the very next tick.
+    conn.executescript(
+        """
+        ALTER TABLE task_file_items ADD COLUMN next_retry_at REAL;
+        """
+    )
+
+
 _MIGRATIONS: Sequence = (
     _migration_001,
     _migration_002,
@@ -925,6 +935,7 @@ _MIGRATIONS: Sequence = (
     _migration_028,
     _migration_029,
     _migration_030,
+    _migration_031,
 )
 
 # Reminder bounds enforced by the store; the HTTP layer validates first so a
