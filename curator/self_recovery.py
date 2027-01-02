@@ -207,22 +207,40 @@ def _missing_work(job: dict[str, Any]) -> str | None:
 def _titles_are_continuation_related(title1: str, title2: str) -> bool:
     """Check if two titles are related via continuation or fix-it prefix.
 
-    Continuation jobs have titles like "Fix it, keep the work: {old_title}" or "Fix it, keep the work".
-    An older awaiting_review job may match a newer continuation job with this relationship.
+    Continuation jobs have titles like "Fix it, keep the work: {old_title}" or "Fix it, keep the work",
+    or "{old_title} continuation: {details}". An older awaiting_review job may match
+    a newer continuation job with this relationship.
     """
     if not title1 or not title2:
         return False
-    CONTINUATION_PREFIX = "Fix it, keep the work"
-    if title1.startswith(CONTINUATION_PREFIX) and title2.startswith(CONTINUATION_PREFIX):
-        suffix1 = title1[len(CONTINUATION_PREFIX):].lstrip(": ")
-        suffix2 = title2[len(CONTINUATION_PREFIX):].lstrip(": ")
+
+    # Check for "Fix it, keep the work" prefix pattern
+    FIXIT_PREFIX = "Fix it, keep the work"
+    if title1.startswith(FIXIT_PREFIX) and title2.startswith(FIXIT_PREFIX):
+        suffix1 = title1[len(FIXIT_PREFIX):].lstrip(": ")
+        suffix2 = title2[len(FIXIT_PREFIX):].lstrip(": ")
         return suffix1 == suffix2 or suffix1 in suffix2 or suffix2 in suffix1
-    if title1.startswith(CONTINUATION_PREFIX):
-        suffix = title1[len(CONTINUATION_PREFIX):].lstrip(": ")
+    if title1.startswith(FIXIT_PREFIX):
+        suffix = title1[len(FIXIT_PREFIX):].lstrip(": ")
         return suffix == title2 or title2.startswith(suffix)
-    if title2.startswith(CONTINUATION_PREFIX):
-        suffix = title2[len(CONTINUATION_PREFIX):].lstrip(": ")
+    if title2.startswith(FIXIT_PREFIX):
+        suffix = title2[len(FIXIT_PREFIX):].lstrip(": ")
         return suffix == title1 or title1.startswith(suffix)
+
+    # Check for "continuation:" pattern (e.g., "Original task continuation: finish UI and tests")
+    # This matches the pattern where a newer job continues the work of an older one
+    CONTINUATION_MARKER = " continuation: "
+    if CONTINUATION_MARKER in title1 and CONTINUATION_MARKER in title2:
+        prefix1 = title1.split(CONTINUATION_MARKER, 1)[0]
+        prefix2 = title2.split(CONTINUATION_MARKER, 1)[0]
+        return prefix1 == prefix2
+    if CONTINUATION_MARKER in title1:
+        prefix1 = title1.split(CONTINUATION_MARKER, 1)[0]
+        return prefix1 == title2
+    if CONTINUATION_MARKER in title2:
+        prefix2 = title2.split(CONTINUATION_MARKER, 1)[0]
+        return prefix2 == title1
+
     return False
 
 
