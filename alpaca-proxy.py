@@ -9993,7 +9993,9 @@ async def _generate_video_dgl_high(
     if seed_value < 0:
         seed_value = int(uuid.uuid4().int & 0x7FFFFFFF)
 
-    output_path = f"output/beloved-{uuid.uuid4().hex}.mp4"
+    # sd.cpp writes containers itself (no FFmpeg in the build), so the clip
+    # lands as AVI and persistence transcodes it to MP4 when needed.
+    output_path = f"output/beloved-{uuid.uuid4().hex}.avi"
     first_frame_path = last_frame_path = None
     for role, data_url in (("first", init_image), ("last", end_image)):
         blob = _b64_to_bytes(data_url) if data_url else None
