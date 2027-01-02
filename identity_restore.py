@@ -1334,8 +1334,8 @@ def _should_swap(confidence: float, ref_index: int, state: dict | None, force: b
         return wanted
     if swapping:
         # A face we chose to restore stays restored for the whole clip. The
-        # confidence measured now belongs to the swapped face — it sits close
-        # to the reference by construction — so re-evaluating it against the
+        # confidence measured now belongs to the swapped face - it sits close
+        # to the reference by construction - so re-evaluating it against the
         # exit bar would latch the swap off after a few frames, let the
         # generator's face seep back in, and start the swap again later. That
         # cycle is exactly the slow identity drift this mode exists to avoid.

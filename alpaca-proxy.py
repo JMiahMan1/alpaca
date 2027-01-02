@@ -9660,7 +9660,7 @@ def _dgl_lora_paths(loras: list[dict[str, Any]]) -> list[tuple[str, float]]:
 # is muxed with synchronized audio and saved by the server.
 _DGL_LTX_DISTILLED_2_STAGE_TEMPLATE = """\
 # version: 0.0.0
-# docs/models/ltx2.md — LTX-2.5 distilled two-stage video with optional first and last frames
+# docs/models/ltx2.md - LTX-2.5 distilled two-stage video with optional first and last frames
 
 var {
     # @input {"type":"model","label":"Distilled diffusion model","category":"diffusion_models"}
