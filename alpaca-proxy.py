@@ -9306,6 +9306,8 @@ def _guess_container(raw: bytes) -> tuple[str, str]:
     """(suffix, mime) of a generated blob, from its magic bytes."""
     if raw.startswith(b"\x89PNG"):
         return ".png", "image/png"
+    if raw[:3] == b"\xff\xd8\xff":
+        return ".jpg", "image/jpeg"
     if raw.startswith(b"GIF8"):
         return ".gif", "image/gif"
     if raw[4:8] == b"ftyp":
@@ -10002,7 +10004,10 @@ async def _generate_video_dgl_high(
         if not blob:
             continue
         suffix, _ = _guess_container(blob)
-        uploaded = await _dgl_upload_media(sd_url, headers, f"beloved-{role}{suffix}", blob)
+        # The media store checks the name's extension against the decoded
+        # header; its JPEG list entry spells jpeg, not jpg.
+        name_ext = ".jpeg" if suffix == ".jpg" else suffix
+        uploaded = await _dgl_upload_media(sd_url, headers, f"beloved-{role}{name_ext}", blob)
         if not uploaded:
             raise HTTPException(
                 status_code=502,

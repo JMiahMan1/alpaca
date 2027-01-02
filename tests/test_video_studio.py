@@ -3222,7 +3222,25 @@ def test_generate_video_quality_high_routes_to_dgl(proxy_client, proxy, monkeypa
         resp = MagicMock()
         resp.status_code = 200
         if url.endswith("/sdcpp/v1/media/upload"):
-            resp.json.return_value = {"root": "input", "path": "web-uploads/beloved-first-abc.png"}
+            # Encode the real server rule: the name must end in a supported
+            # media extension that matches the uploaded header.
+            name = kwargs["params"]["name"]
+            ok_extensions = (".png", ".jpeg", ".jpg", ".gif", ".webp", ".mp4", ".webm", ".avi")
+            if not name.endswith(ok_extensions):
+                resp.status_code = 400
+                resp.text = "Expected a PNG, JPEG, GIF, WebP, MP4, WebM, AVI, WAV, MP3, FLAC, or Ogg file name"
+                return resp
+            body = kwargs.get("content") or b""
+            if name.endswith(".png") and not body.startswith(b"\x89PNG"):
+                resp.status_code = 400
+                resp.text = "expected a PNG file name for the uploaded header"
+                return resp
+            if name.endswith(".jpeg") and not body.startswith(b"\xff\xd8\xff"):
+                resp.status_code = 400
+                resp.text = "expected a JPEG file name for the uploaded header"
+                return resp
+            ext = name.rsplit(".", 1)[1]
+            resp.json.return_value = {"root": "input", "path": f"web-uploads/beloved-first-abc.{ext}"}
         elif url.endswith("/sdcpp/v1/dgl/jobs"):
             resp.json.return_value = {"id": "dgl-job-1"}
         else:
@@ -3291,6 +3309,65 @@ def test_generate_video_quality_high_routes_to_dgl(proxy_client, proxy, monkeypa
     body = resp.json()
     assert body["data"][0]["b64_json"]
     assert "url" not in body["data"][0]
+
+
+def test_generate_video_quality_high_uploads_jpeg_frame_with_jpeg_extension(
+    proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path
+):
+    """A JPEG start frame uploads under the jpeg spelling the media store expects."""
+    _dgl_route_setup(proxy, monkeypatch, tmp_path)
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(buf, format="JPEG")
+    jpeg_url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    calls: list[tuple[str, dict]] = []
+
+    async def _fake_post(url, **kwargs):
+        calls.append((url, kwargs))
+        resp = MagicMock()
+        resp.status_code = 200
+        if url.endswith("/sdcpp/v1/media/upload"):
+            resp.json.return_value = {"root": "input", "path": "web-uploads/beloved-first-abc.jpeg"}
+        else:
+            resp.json.return_value = {"id": "dgl-job-3"}
+        return resp
+
+    async def _fake_get(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        if "/jobs/dgl-job-3" in url:
+            resp.json.return_value = {
+                "status": "completed",
+                "result": {"media": [{"b64_json": base64.b64encode(b"\x00\x00\x00\x18ftypmp42").decode("ascii")}]},
+            }
+        else:
+            resp.json.return_value = {"status": "queued"}
+        return resp
+
+    client = MagicMock()
+    client.post = AsyncMock(side_effect=_fake_post)
+    client.get = AsyncMock(side_effect=_fake_get)
+    monkeypatch.setattr(proxy, "client_sd_httpx", client)
+
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "reference",
+            "quality": "high",
+            "prompt": "the couple walks together",
+            "ref_images": [jpeg_url],
+            "output_format": "video",
+            "ephemeral": True,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    uploads = [c for c in calls if c[0].endswith("/sdcpp/v1/media/upload")]
+    assert len(uploads) == 1
+    assert uploads[0][1]["params"]["name"] == "beloved-first.jpeg"
 
 
 def test_generate_video_quality_high_fetches_saved_output_when_result_has_no_media(
