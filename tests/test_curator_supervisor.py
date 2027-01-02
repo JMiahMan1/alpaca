@@ -2040,7 +2040,32 @@ def test_cancel_leaves_a_finished_job_alone(store, worktree, harness, tmp_path):
     supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
     job_id = create_job(supervisor, worktree, write_brief(tmp_path))
     store.execute("UPDATE jobs SET state='awaiting_review' WHERE id=?", (job_id,))
+    # awaiting_review with no lock CAN be cancelled (new behavior)
+    assert supervisor.cancel(job_id) == "cancelled"
+    assert "CANCELLED" in event_types(store, job_id)
+
+
+def test_cancel_blocks_awaiting_review_with_lock(store, worktree, harness, tmp_path):
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    store.execute("UPDATE jobs SET state='awaiting_review' WHERE id=?", (job_id,))
+    # Add a review lock
+    now = datetime.now(UTC).isoformat()
+    store.execute(
+        "INSERT INTO review_locks (job_id, owner, acquired_at, expires_at) VALUES (?, ?, ?, ?)",
+        (job_id, "human_reviewer", now, "2099-01-01T00:00:00"),
+    )
+    # awaiting_review with active lock CANNOT be cancelled
     assert supervisor.cancel(job_id) == "awaiting_review"
+    assert "CANCELLED" not in event_types(store, job_id)
+
+
+def test_cancel_blocks_cancelling_state(store, worktree, harness, tmp_path):
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), Clock())
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path))
+    store.execute("UPDATE jobs SET state='cancelling' WHERE id=?", (job_id,))
+    # Cancelling jobs stay cancelling (cannot be double-cancelled)
+    assert supervisor.cancel(job_id) == "cancelling"
     assert "CANCELLED" not in event_types(store, job_id)
 
 
