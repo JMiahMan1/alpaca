@@ -364,6 +364,12 @@ services:
       ALPACA_IDENTITY_COLOR_STRENGTH: "${ALPACA_IDENTITY_COLOR_STRENGTH:-0.7}"
       ALPACA_IDENTITY_ENHANCE_STRENGTH: "${ALPACA_IDENTITY_ENHANCE_STRENGTH:-0.75}"
       ALPACA_IDENTITY_ENHANCE_MODEL: "${ALPACA_IDENTITY_ENHANCE_MODEL:-gfpgan}"
+      # Saved portrait groups in submission order; strangers score near zero
+      # and no longer receive a saved likeness.
+      ALPACA_IDENTITY_MIN_ASSIGN: "${ALPACA_IDENTITY_MIN_ASSIGN:-0.25}"
+      # Per-subject sex in the same order, used to keep each likeness on the
+      # matching face and refuse invented same-sex pairings.
+      ALPACA_IDENTITY_GROUP_SEX: "${ALPACA_IDENTITY_GROUP_SEX:-female,male}"
       # Containers that may use the home model but not load another one instead.
       PROXY_HOME_MODEL_ONLY_CLIENTS: "${PROXY_HOME_MODEL_ONLY_CLIENTS:-alpaca-curator}"
     extra_hosts:

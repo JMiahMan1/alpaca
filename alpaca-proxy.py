@@ -9100,6 +9100,7 @@ def _stitch_takes(
     keep_audio: bool = True,
     restore_profiles: list[list[bytes]] | None = None,
     start_image_bytes: bytes | None = None,
+    cast: str | None = None,
 ) -> dict[str, Any]:
     """Join several FLF2V takes into one clip, dropping duplicate boundary frames.
 
@@ -9125,7 +9126,8 @@ def _stitch_takes(
                 continue
             if restore_profiles and output_format == "video":
                 restored = _restore_take_blob(
-                    blob, restore_profiles, keep_audio=keep_audio, start_image_bytes=start_image_bytes
+                    blob, restore_profiles, keep_audio=keep_audio,
+                    start_image_bytes=start_image_bytes, cast=cast,
                 )
                 if restored:
                     blob = restored
@@ -9789,12 +9791,15 @@ def _restore_take_blob(
     restore_profiles: list[list[bytes]],
     keep_audio: bool = True,
     start_image_bytes: bytes | None = None,
+    cast: str | None = None,
 ) -> bytes | None:
     """Best-effort post-render portrait restoration for one generated clip.
 
     Runs on the proxy host when its optional models are present; returns the
     original bytes untouched (and never raises) when the models are missing,
-    the clip cannot be decoded, or anything goes wrong mid-run.
+    the clip cannot be decoded, or anything goes wrong mid-run. ``cast``
+    selects the assignment floor: solo scenes admit one invented companion
+    wearing the opposite spouse's likeness, couple scenes never do.
     """
     if identity_restore is None or not restore_profiles:
         return None
@@ -9802,7 +9807,9 @@ def _restore_take_blob(
         refs = identity_restore.build_reference_embeddings(restore_profiles, start_image_bytes)
         if not refs:
             return None
-        restored = identity_restore.restore_video_bytes(blob, refs, keep_audio=keep_audio)
+        restored = identity_restore.restore_video_bytes(
+            blob, refs, keep_audio=keep_audio, cast=cast
+        )
         if restored:
             return restored
     except Exception as exc:
@@ -9820,6 +9827,7 @@ def _persist_take_items(
     fps: int = 8,
     restore_profiles: list[list[bytes]] | None = None,
     start_image_bytes: bytes | None = None,
+    cast: str | None = None,
 ) -> list[dict]:
     """Prepare a finished take's first decodable media blob and optionally save it.
 
@@ -9848,7 +9856,8 @@ def _persist_take_items(
                 and suffix in (".mp4", ".avi", ".webm")
             ):
                 restored = _restore_take_blob(
-                    blob, restore_profiles, keep_audio=keep_audio, start_image_bytes=start_image_bytes
+                    blob, restore_profiles, keep_audio=keep_audio,
+                    start_image_bytes=start_image_bytes, cast=cast,
                 )
                 if restored:
                     blob = restored
@@ -10300,8 +10309,11 @@ async def video_restore(request: Request) -> Response:
         return JSONResponse(status_code=422, content={"error": {"message": "No usable portrait reference."}})
     keep_audio = payload.get("keep_audio")
     keep_audio = True if keep_audio is None else bool(keep_audio)
+    cast = str(payload.get("cast") or "").strip().lower()
+    if cast not in ("auto", "solo1", "solo2", "couple"):
+        cast = None
     restored = await asyncio.to_thread(
-        identity_restore.restore_video_bytes, video_bytes, refs, keep_audio
+        identity_restore.restore_video_bytes, video_bytes, refs, keep_audio, cast
     )
     if not restored:
         return JSONResponse(status_code=422, content={"error": {"message": "Restoration did not apply."}})
@@ -10522,6 +10534,9 @@ async def generate_videos(request: Request) -> JSONResponse:
             if restore_profiles and init_image
             else None
         )
+        restore_cast = str(payload.get("scene_cast") or "").strip().lower()
+        if restore_cast not in ("auto", "solo1", "solo2", "couple"):
+            restore_cast = None
         if quality == "high":
             dgl_items = await _generate_video_dgl_high(
                 sd_url,
@@ -10551,6 +10566,7 @@ async def generate_videos(request: Request) -> JSONResponse:
                 fps=fps,
                 restore_profiles=restore_profiles,
                 start_image_bytes=restore_start_bytes,
+                cast=restore_cast,
             )
             result_data = {
                 "id": f"dgl-{uuid.uuid4().hex[:8]}",
@@ -10717,6 +10733,7 @@ async def generate_videos(request: Request) -> JSONResponse:
                 fps=int(native_payload.get("fps") or default_fps),
                 restore_profiles=restore_profiles,
                 start_image_bytes=restore_start_bytes,
+                cast=restore_cast,
             )
             result_data = {**answer, "data": items}
             if items and items[0].get("mime"):
@@ -10732,6 +10749,7 @@ async def generate_videos(request: Request) -> JSONResponse:
                 keep_audio=with_audio,
                 restore_profiles=restore_profiles,
                 start_image_bytes=restore_start_bytes,
+                cast=restore_cast,
             )
             if result_data.get("data") and result_data["data"][0].get("mime"):
                 result_data["mime"] = result_data["data"][0]["mime"]

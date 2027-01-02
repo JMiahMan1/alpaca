@@ -5978,8 +5978,8 @@ class _StubIdentityRestore:
         self.starts.append(start_image_bytes)
         return [object(), object()]
 
-    def restore_video_bytes(self, blob, refs, keep_audio=True):
-        self.restored.append((blob, keep_audio))
+    def restore_video_bytes(self, blob, refs, keep_audio=True, cast=None):
+        self.restored.append((blob, keep_audio, cast))
         return b"\x00\x00\x00 ftypisomrestored"
 
     def identify_faces(self, image, references, min_score=0.4, max_faces=8):
@@ -6025,6 +6025,14 @@ def test_restore_take_blob_passes_start_image(monkeypatch):
     assert stub.starts == [b"start"]
 
 
+def test_restore_take_blob_passes_cast(monkeypatch):
+    stub = _StubIdentityRestore()
+    monkeypatch.setattr(alpaca_proxy, "identity_restore", stub)
+    out = alpaca_proxy._restore_take_blob(_mp4_blob(), [["a"], ["b"]], cast="solo1")
+    assert out == b"\x00\x00\x00 ftypisomrestored"
+    assert stub.restored[0][2] == "solo1"
+
+
 def test_restore_take_blob_absent_module(monkeypatch):
     monkeypatch.setattr(alpaca_proxy, "identity_restore", None)
     assert alpaca_proxy._restore_take_blob(_mp4_blob(), [["a"], ["b"]]) is None
@@ -6041,7 +6049,7 @@ def test_restore_take_blob_restoration_failure_is_swallowed(monkeypatch):
         def build_reference_embeddings(self, groups, start_image_bytes=None):
             return [object()]
 
-        def restore_video_bytes(self, blob, refs, keep_audio=True):
+        def restore_video_bytes(self, blob, refs, keep_audio=True, cast=None):
             raise RuntimeError("boom")
 
     monkeypatch.setattr(alpaca_proxy, "identity_restore", _Broken())
@@ -6122,6 +6130,27 @@ def test_persist_take_items_untouched_without_profiles(monkeypatch):
     assert out[0]["b64_json"] == base64.b64encode(blob).decode("ascii")
 
 
+def _data_url(raw: bytes) -> str:
+    return "data:video/mp4;base64," + base64.b64encode(raw).decode("ascii")
+
+
+def test_persist_take_items_forwards_cast(monkeypatch):
+    stub = _StubIdentityRestore()
+    monkeypatch.setattr(alpaca_proxy, "identity_restore", stub)
+    _patched_save(monkeypatch)
+    blob = _mp4_blob()
+    items = [{"b64_json": base64.b64encode(blob).decode("ascii")}]
+    alpaca_proxy._persist_take_items(
+        items,
+        "video-model",
+        "video",
+        keep_audio=True,
+        restore_profiles=[["a"], ["b"]],
+        cast="solo2",
+    )
+    assert stub.restored and stub.restored[0][2] == "solo2"
+
+
 def _vision_request(payload=None, *, fail_json=False):
     class _Request:
         async def json(self):
@@ -6192,6 +6221,7 @@ def test_video_restore_returns_restored_clip(monkeypatch):
         "video": _b64(b"clip-bytes"),
         "face_profiles": [[_b64(b"wife-a"), _b64(b"wife-b")], [_b64(b"husband-a")]],
         "start_image": _b64(b"start-bytes"),
+        "cast": "solo1",
     }
     out = asyncio.run(alpaca_proxy.video_restore(_vision_request(payload)))
     assert out.status_code == 200
@@ -6199,9 +6229,10 @@ def test_video_restore_returns_restored_clip(monkeypatch):
     assert out.body == b"\x00\x00\x00 ftypisomrestored"
     assert stub.planned == [[[b"wife-a", b"wife-b"], [b"husband-a"]]]
     assert stub.starts == [b"start-bytes"]
-    blob, keep_audio = stub.restored[0]
+    blob, keep_audio, cast = stub.restored[0]
     assert blob == b"clip-bytes"
     assert keep_audio is True
+    assert cast == "solo1"
 
 
 def test_video_restore_rejects_missing_video(monkeypatch):
@@ -6237,7 +6268,7 @@ def test_video_restore_reports_unusable_reference(monkeypatch):
 
 def test_video_restore_reports_no_restoration(monkeypatch):
     stub = _vision_stub(monkeypatch)
-    stub.restore_video_bytes = lambda blob, refs, keep_audio=True: None
+    stub.restore_video_bytes = lambda blob, refs, keep_audio=True, cast=None: None
     payload = {"video": _b64(b"clip-bytes"), "face_profiles": [[_b64(b"a")]]}
     out = asyncio.run(alpaca_proxy.video_restore(_vision_request(payload)))
     assert out.status_code == 422

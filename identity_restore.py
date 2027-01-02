@@ -57,6 +57,7 @@ _MODEL_FILES = {
 _EXTRA_FILES = {
     "scrfd": "det_10g.onnx",
     "refiner": "2d106det.onnx",
+    "gender": "genderage.onnx",
 }
 
 #: Optional swapper weights, keyed by swapper choice. The 256-px model keeps
@@ -160,7 +161,45 @@ def _max_faces() -> int:
 
 
 def _min_assign() -> float:
-    return _env_float("ALPACA_IDENTITY_MIN_ASSIGN", 0.05)
+    """Similarity a face must reach before it may receive a spousal likeness.
+
+    A real spouse in a reasonable pose scores well above this; a stranger
+    or an invented extra person scores near zero. The floor is what stops
+    an invented face from wearing a spousal likeness in couple scenes.
+    """
+    return _env_float("ALPACA_IDENTITY_MIN_ASSIGN", 0.25)
+
+
+def _min_assign_solo() -> float:
+    """Floor for solo scenes, where an invented partner is welcome.
+
+    A solo scene may admit one companion: the other spouse. Any plausible
+    face of the opposite sex may therefore wear that spouse's likeness, so
+    the couple-scene floor does not apply here.
+    """
+    return _env_float("ALPACA_IDENTITY_MIN_ASSIGN_SOLO", 0.05)
+
+
+def _group_sexes() -> list[int | None]:
+    """Expected sex per reference group: 1 male, 0 female, None unchecked.
+
+    Configured via ``ALPACA_IDENTITY_GROUP_SEX`` as a comma list like
+    ``female,male``. When set, a face whose apparent sex contradicts the
+    reference's expected sex is never assigned that reference, whatever
+    the similarity claims - the strongest guard against an invented or
+    mixed-up subject wearing a spousal face.
+    """
+    raw = os.environ.get("ALPACA_IDENTITY_GROUP_SEX", "")
+    sexes: list[int | None] = []
+    for part in raw.split(","):
+        token = part.strip().lower()
+        if token in ("male", "man", "m", "1"):
+            sexes.append(1)
+        elif token in ("female", "woman", "w", "f", "0"):
+            sexes.append(0)
+        else:
+            sexes.append(None)
+    return sexes
 
 
 def _group_gate() -> float:
@@ -586,6 +625,55 @@ def _refine_kps(bgr: np.ndarray, box: list[int], kps: np.ndarray) -> np.ndarray:
         return refined
     except Exception:
         return kps
+
+
+def _gender_session():
+    """Cached session for the apparent-sex classifier (1 male, 0 female)."""
+    if _ort is None:
+        return None
+
+    def build():
+        directory = _models_dir()
+        if directory is None or not (directory / _EXTRA_FILES["gender"]).is_file():
+            return None
+        return _ort.InferenceSession(
+            str(directory / _EXTRA_FILES["gender"]),
+            providers=_providers(),
+        )
+
+    return _cached("gender", build)
+
+
+def _face_sex(bgr: np.ndarray, box: list[int]) -> int | None:
+    """Apparent sex of one face: 1 male, 0 female, None when unreadable.
+
+    Mirrors the reference attribute pipeline exactly: a box-centered crop at
+    ``96 / (max(w, h) * 1.5)`` scale, blob mean 127.5 scaled by 1/128 with
+    channels swapped, decision from the first two output entries.
+    """
+    session = _gender_session()
+    if session is None:
+        return None
+    try:
+        x1, y1, x2, y2 = [float(value) for value in box]
+        width = max(1.0, x2 - x1)
+        height = max(1.0, y2 - y1)
+        scale = 96.0 / (max(width, height) * 1.5)
+        center_x = (x1 + x2) / 2.0
+        center_y = (y1 + y2) / 2.0
+        matrix = np.array(
+            [[scale, 0.0, 48.0 - scale * center_x],
+             [0.0, scale, 48.0 - scale * center_y]],
+            dtype=np.float32,
+        )
+        warp = cv2.warpAffine(bgr, matrix, (96, 96), borderValue=(0, 0, 0))
+        blob = cv2.dnn.blobFromImage(
+            warp, 1.0 / 128.0, (96, 96), (127.5, 127.5, 127.5), swapRB=True,
+        )
+        pred = session.run(None, {session.get_inputs()[0].name: blob})[0][0]
+        return int(np.argmax(pred[:2]))
+    except Exception:
+        return None
 
 
 def _detect_faces(bgr: np.ndarray) -> list[dict]:
@@ -1230,6 +1318,7 @@ def _restore_frame(
     color_strength: float = 0.0,
     frame_index: int | None = None,
     enhance_strength: float | None = None,
+    cast: str | None = None,
 ) -> np.ndarray:
     faces = _detect_faces(frame)
     if not faces:
@@ -1239,9 +1328,26 @@ def _restore_frame(
     usable = [i for i, emb in enumerate(embeddings) if emb is not None]
     if not usable:
         return frame
-    assigned = assign_faces([embeddings[i] for i in usable], refs, _min_assign())
+    floor = _min_assign_solo() if cast in ("solo1", "solo2") else _min_assign()
+    assigned = assign_faces([embeddings[i] for i in usable], refs, floor)
     if not assigned:
         return frame
+    # Sex-locked pairing: a face whose apparent sex contradicts a reference's
+    # expected sex can never wear that reference's likeness. This keeps every
+    # restored pair one female and one male, and any surplus or invented face
+    # stays a stranger instead of completing a spousal pair.
+    sexes = _group_sexes()
+    if any(expected is not None for expected in sexes):
+        for position in list(assigned):
+            face = faces[usable[position]]
+            box = face.get("box")
+            if not box:
+                continue
+            apparent = _face_sex(frame, box)
+            if apparent is None:
+                continue
+            if sexes[assigned[position]] is not None and apparent != sexes[assigned[position]]:
+                del assigned[position]
     locked = frame_index is not None and frame_index < _lock_frames()
     out = frame
     for position, ref_index in assigned.items():
@@ -1267,12 +1373,21 @@ def _restore_frame(
 # --------------------------------------------------------------------------
 
 
-def restore_video_bytes(blob: bytes, refs: list[np.ndarray], keep_audio: bool = True) -> bytes | None:
+def restore_video_bytes(
+    blob: bytes,
+    refs: list[np.ndarray],
+    keep_audio: bool = True,
+    cast: str | None = None,
+) -> bytes | None:
     """Re-render assigned portrait regions across a whole clip; H.264 MP4 out.
 
-    Timing and fps are preserved; source audio is re-muxed when present and
-    ``keep_audio`` is set. Returns None (leave the input untouched) when the
-    clip cannot be decoded or ffmpeg is unavailable.
+    ``cast`` selects the assignment floor: solo scenes (``solo1``/``solo2``)
+    admit one invented companion wearing the opposite spouse's likeness, so
+    they use the permissive floor; couple scenes keep the strict floor so
+    no invented face can complete a spousal pair. Timing and fps are
+    preserved; source audio is re-muxed when present and ``keep_audio`` is
+    set. Returns None (leave the input untouched) when the clip cannot be
+    decoded or ffmpeg is unavailable.
     """
     if not blob or not refs:
         return None
@@ -1321,7 +1436,8 @@ def restore_video_bytes(blob: bytes, refs: list[np.ndarray], keep_audio: bool = 
                 return None
             clip_enhance = _clip_enhance_strength(first_frame)
             restored = _restore_frame(
-                first_frame, refs, state, color_strength, 0, enhance_strength=clip_enhance
+                first_frame, refs, state, color_strength, 0,
+                enhance_strength=clip_enhance, cast=cast,
             )
             frame_no = 1
             while True:
@@ -1329,7 +1445,8 @@ def restore_video_bytes(blob: bytes, refs: list[np.ndarray], keep_audio: bool = 
                 if not ok:
                     break
                 restored = _restore_frame(
-                    frame, refs, state, color_strength, frame_no, enhance_strength=clip_enhance
+                    frame, refs, state, color_strength, frame_no,
+                    enhance_strength=clip_enhance, cast=cast,
                 )
                 frame_no += 1
                 try:

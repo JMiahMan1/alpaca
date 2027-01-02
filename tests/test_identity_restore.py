@@ -509,7 +509,7 @@ def test_restore_frame_selective_leaves_confident_face(monkeypatch):
     assert swaps == []
     # Confidence below the enter bar: the drifted face is restored.
     weak = np.zeros(512, np.float32)
-    weak[0] = 0.1  # cosine 0.1: above the assignment floor, below the enter bar
+    weak[0] = 0.3  # cosine 0.3: above the assignment floor, below the enter bar
     monkeypatch.setattr(identity_restore, "_embed", lambda bgr, k: weak)
     identity_restore._restore_frame(frame, [ref], {}, 0.0)
     assert len(swaps) == 1
