@@ -1092,17 +1092,31 @@ def _swap_one(
     session = _swapper()
     if session is None:
         return target
-    size = 256 if _swapper_name() == "hyperswap" else 128
+    name = _swapper_name()
+    size = _SWAP_FILES.get(name, _SWAP_FILES["inswapper"])[1]
     aimg, matrix = norm_crop2(target, kps, size)
     blob = cv2.dnn.blobFromImage(aimg, 1.0 / 255.0, (size, size), (0.0, 0.0, 0.0), swapRB=True)
-    latent = ref.reshape(1, -1) @ _emap()
+    # The 256-px swapper consumes the raw portrait embedding directly; only
+    # the original 128-px swapper needs the external projection.
+    latent = (
+        ref.reshape(1, -1).astype(np.float32)
+        if name == "hyperswap"
+        else ref.reshape(1, -1) @ _emap()
+    )
     norm = float(np.linalg.norm(latent))
     if norm <= 0:
         return target
-    latent = latent / norm
-    in_names = [item.name for item in session.get_inputs()]
-    out_name = session.get_outputs()[0].name
-    pred = session.run([out_name], {in_names[0]: blob, in_names[1]: latent.astype(np.float32)})[0]
+    latent = (latent / norm).astype(np.float32)
+    target_name = next(
+        item.name for item in session.get_inputs() if len(item.shape) == 4
+    )
+    latent_name = next(
+        item.name for item in session.get_inputs() if len(item.shape) == 2
+    )
+    out_name = next(
+        item.name for item in session.get_outputs() if len(item.shape) == 4
+    )
+    pred = session.run([out_name], {target_name: blob, latent_name: latent})[0]
     img_fake = pred.transpose((0, 2, 3, 1))[0]
     bgr_fake = np.clip(255 * img_fake, 0, 255).astype(np.uint8)[:, :, ::-1]
     strength = _enhance_strength() if enhance_strength is None else enhance_strength
