@@ -7881,6 +7881,11 @@ async def ensure_sd_model_loaded(requested_model: str) -> str:
     )
     model_family = profile.get("model_family", "")
     extra_args = profile.get("extra_args") or profile.get("extra-args") or ""
+    # Companion-carrying profiles load their pieces by absolute path. Widen
+    # the script-side model search root to the shared router repository so
+    # generated scripts may read those same paths without a second mount.
+    if (llm_path or vae_path) and "--model-dir" not in extra_args:
+        extra_args = f"{extra_args} --model-dir {ROUTER_MODELS_DIR}".strip()
 
     # Read gpu_layers and threads config overrides
     gpu_layers = profile.get("n-gpu-layers") or profile.get("n_gpu_layers") or profile.get("gpu_layers")
@@ -9560,7 +9565,231 @@ def _dgl_lora_paths(loras: list[dict[str, Any]]) -> list[tuple[str, float]]:
     return pairs
 
 
-def _build_dgl_script(
+# The official sd.cpp DGL template for the LTX-2.5 distilled two-stage
+# pipeline (dgl-templates/ltx2/ltx-2-5-distilled-2-stage.dgl), kept verbatim.
+# One low-resolution draft pass at the fixed distilled sigmas, a 2x latent
+# spatial upscale, then a refinement pass at the last four sigmas; the clip
+# is muxed with synchronized audio and saved by the server.
+_DGL_LTX_DISTILLED_2_STAGE_TEMPLATE = """\
+# version: 0.0.0
+# docs/models/ltx2.md — LTX-2.5 distilled two-stage video with optional first and last frames
+
+var {
+    # @input {"type":"model","label":"Distilled diffusion model","category":"diffusion_models"}
+    model_path = "models/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
+    text_path = "models/text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors"
+    # @input {"type":"model","label":"VAE","category":"vae"}
+    vae_path = "models/vae/ltx-2.5-video-vae-conv-bf16.safetensors"
+    # @input {"type":"model","label":"Audio VAE","category":"vae"}
+    audio_vae_path = "models/vae/ltx-2.5-audio-vae-bf16.safetensors"
+    # @input {"type":"text","label":"2x spatial latent upscaler"}
+    hires_model_path = "models/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
+    # @input {"type":"model","label":"LoRAs","category":"loras","list":true,"pair":"lora_strengths"}
+    lora_paths = []
+    # @input {"type":"number","label":"LoRA strength","list":true,"default":1}
+    lora_strengths = []
+
+    # @input {"type":"image","label":"First frame (optional)","list":true,"max":1}
+    first_frame_paths = []
+    # @input {"type":"integer","label":"First frame mode (0 Auto, 1 Replace, 2 Guide)","min":0,"max":2}
+    first_frame_mode = 0
+    # @input {"type":"number","label":"First frame strength","min":0,"max":1}
+    first_frame_strength = 1.0
+    # @input {"type":"image","label":"Last frame (optional)","list":true,"max":1}
+    last_frame_paths = []
+    # @input {"type":"number","label":"Last frame strength","min":0,"max":1}
+    last_frame_strength = 1.0
+
+    # @output {"label":"Output video"}
+    output_path = "output/ltx-2-5-distilled-2-stage_%05d.avi"
+    # @input {"type":"textarea","label":"Prompt"}
+    prompt = "A wide aerial shot of a red vintage convertible driving along a coastal cliff road at sunset. Waves crash against the rocks below as the engine hums."
+
+    # @input {"type":"integer","label":"Seed","min":0}
+    seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
+    rng_type = "cuda"
+    # @input {"type":"integer","label":"Output width","min":64,"step":64}
+    width = 1280
+    # @input {"type":"integer","label":"Output height","min":64,"step":64}
+    height = 704
+    # @input {"type":"integer","label":"Frames","min":1,"step":8}
+    frames = 121
+    # @input {"type":"integer","label":"FPS","min":1}
+    fps = 24
+}
+
+fn frame_spec(path, strength, index) {
+    return {path = path, strength = strength, index = index}
+}
+
+fn load_frame(spec) {
+    return {image = image::load(spec.path), strength = spec.strength, index = spec.index}
+}
+
+fn optional_frame(paths, strength, index) {
+    specs = map(paths, process = frame_spec, strength = strength, index = index)
+    return map(specs[:math::ceil(strength)], process = load_frame)
+}
+
+fn has_frame(previous, frame) {
+    return 1
+}
+
+fn encode_frame(input, video, vae, rng) {
+    size = tensor::shape(video)
+    width = size[0] * 32
+    height = size[1] * 32
+    shape = tensor::shape(input)
+    crop_width = math::min(shape[1], math::floor(shape[2] * width / height))
+    crop_height = math::min(shape[2], math::floor(shape[1] * height / width))
+    start = [math::floor((shape[1] - crop_width) / 2), math::floor((shape[2] - crop_height) / 2)]
+    cropped = tensor::crop(input, axes = [1, 2], start = start, size = [crop_width, crop_height])
+    min_growth = math::min(width - crop_width, height - crop_height)
+    downscale = math::min(1, -math::min(0, min_growth))
+    filters = [{mode = "nearest", antialias = false}, {mode = "lanczos", antialias = true}]
+    filter = filters[downscale]
+    fitted = tensor::interpolate(cropped, size = [width, height], axes = [1, 2], mode = filter.mode, antialias = filter.antialias)
+    pixels = tensor::unsqueeze(image::to_f32(fitted, channels = 3), axis = 2)
+    return vae_to_dit_latents(vae, vae_encode(vae, pixels, rng = rng))
+}
+
+fn replace_first(state, frame, vae, rng) {
+    key = encode_frame(frame.image, state.video, vae, rng)
+    video = tensor::replace_slice(state.video, key, axis = 2, start = 0)
+    mask = tensor::index_fill(state.mask, axis = 2, indices = [0], value = 1 - frame.strength)
+    return {video = video, mask = mask, predict = state.predict, has_frame = 1}
+}
+
+fn append_guide(state, frame, vae, rng) {
+    key = encode_frame(frame.image, state.video, vae, rng)
+    video = tensor::concat([state.video, key], axis = 2)
+    mask = tensor::pad(state.mask, [0, 0, 0, 0, 0, 1], value = 1 - frame.strength)
+    return {video = video, mask = mask}
+}
+
+fn guide_positions(video, frame, fps) {
+    return ltx::video_positions(video, keyframe_latent_frames = 1, keyframe_frame_index = frame.index, keyframe_pixel_frames = 1, fps = fps)
+}
+
+fn append_positions(positions, frame, video, fps) {
+    # Each call includes the clip positions. Keep that prefix only once.
+    extra = guide_positions(video, frame, fps)
+    shape = tensor::shape(video)
+    clip_tokens = shape[0] * shape[1] * shape[2]
+    return tensor::concat([positions, extra[:, :, clip_tokens:]], axis = 2)
+}
+
+fn condition_guides(state, first_guide, inputs, rng, audio_length) {
+    initial = guide_positions(state.video, first_guide, inputs.fps)
+    positions = fold(inputs.guides[1:], initial, process = append_positions, video = state.video, fps = inputs.fps)
+    predict = predictor(inputs.model, inputs.positive, audio_length = audio_length, fps = inputs.fps, video_positions = positions)
+    guided = fold(inputs.guides, {video = state.video, mask = state.mask}, process = append_guide, vae = inputs.vae, rng = rng)
+    return {video = guided.video, mask = guided.mask, predict = predict, has_frame = 1}
+}
+
+fn pack_av(video, audio) {
+    shape = tensor::shape(video)
+    count = tensor::numel(audio)
+    tail_channels = math::ceil_div(count, shape[0] * shape[1] * shape[2])
+    tail_shape = [shape[0], shape[1], shape[2], tail_channels, 1]
+    flat = tensor::reshape(audio, [count])
+    padded = tensor::pad(flat, [0, math::product(tail_shape) - count])
+    return tensor::concat([video, tensor::reshape(padded, tail_shape)], axis = 3)
+}
+
+fn unpack_audio(packed, channels, audio_shape) {
+    tail = packed[:, :, :, channels:]
+    flat = tensor::reshape(tail, [tensor::numel(tail)])
+    return tensor::reshape(flat[:math::product(audio_shape)], audio_shape)
+}
+
+fn sample_text(job) {
+    return sample(job.start, job.sigmas, predict = job.predict, method = "euler_a", rng = job.rng)
+}
+
+fn sample_frames(job, video, mask) {
+    video_mask = tensor::broadcast_to(mask, tensor::shape(video))
+    audio_channels = tensor::shape(job.base)[3] - tensor::shape(video)[3]
+    packed_mask = tensor::pad(video_mask, [0, 0, 0, 0, 0, 0, 0, audio_channels], value = 1)
+    return sample(job.start, job.sigmas, predict = job.predict, method = "euler_a", rng = job.rng,
+                  base = job.base, denoise_mask = packed_mask, mask_input = true)
+}
+
+fn sample_stage(video, audio, sigmas, rng, sampler_rng, inputs) {
+    shape = tensor::shape(video)
+    audio_shape = tensor::shape(audio)
+    predict = predictor(inputs.model, inputs.positive, audio_length = audio_shape[1], fps = inputs.fps)
+    mask = tensor::full([1, 1, shape[2], 1, 1], 1)
+    initial = {video = video, mask = mask, predict = predict, has_frame = 0}
+    first = fold(inputs.replace, initial, process = replace_first, vae = inputs.vae, rng = rng)
+    conditioned = fold(inputs.guides[:1], first, process = condition_guides, inputs = inputs, rng = rng, audio_length = audio_shape[1])
+    base = pack_av(conditioned.video, audio)
+    start = add_noise(conditioned.predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    # DGL cannot branch on a fold result. Split one job so T2V skips per-token masked sampling.
+    jobs = [{start = start, sigmas = sigmas, predict = conditioned.predict, rng = sampler_rng, base = base}]
+    plain = map(jobs[conditioned.has_frame:], process = sample_text)
+    guided = map(jobs[:conditioned.has_frame], process = sample_frames, video = conditioned.video, mask = conditioned.mask)
+    latent = list::concat(plain, guided)[0]
+    # Appended guides are outside the generated clip.
+    return {video = latent[:, :, :shape[2], :shape[3]], audio = unpack_audio(latent, shape[3], audio_shape)}
+}
+
+fn main() {
+    loras = load_loras(lora_paths)
+    base_model = load_dit(model_path, family = "ltxav", params_backend = "cpu")
+    model = apply_loras(base_model, loras, weights = lora_strengths)
+    text = load_text_encoder(text_path, family = "ltxav", params_backend = "cpu", projection_path = model_path)
+    vae = load_vae(vae_path, family = "ltxav", params_backend = "cpu")
+    audio_vae = load_audio_vae(audio_vae_path, family = "ltxav", params_backend = "cpu")
+
+    draft_width = math::floor(width / 2)
+    draft_height = math::floor(height / 2)
+    video_shape = latent_shape(vae, width = draft_width, height = draft_height, frames = frames)
+    aligned_frames = (video_shape[2] - 1) * 8 + 1
+    first = optional_frame(first_frame_paths, first_frame_strength, 0)
+    last = optional_frame(last_frame_paths, last_frame_strength, aligned_frames - 1)
+    has_last = fold(last, 0, process = has_frame)
+    guide_first = [has_last, 0, 1][first_frame_mode]
+    guides = list::concat(first[:guide_first], last)
+    audio_shape = audio_latent_shape(audio_vae, frames = aligned_frames, fps = fps)
+    positive = encode_prompt(text, prompt, width = draft_width, height = draft_height)
+    inputs = {model = model, positive = positive, vae = vae, fps = fps, replace = first[guide_first:], guides = guides}
+
+    # Lightricks DistilledPipeline uses fixed sigmas and separate ancestral noise seeds for each pass.
+    sigmas = tensor::vector([1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0])
+    rng = make_rng(rng_type, seed = seed)
+    draft = sample_stage(tensor::zeros(video_shape), tensor::zeros(audio_shape), sigmas, rng,
+                         sampler_rng = make_rng(rng_type, seed = seed + 10000), inputs = inputs)
+    upscaler = load_latent_upscaler(hires_model_path, family = "ltxav", params_backend = "cpu")
+    upscaled = upscale_latent(upscaler, dit_to_vae_latents(vae, draft.video))
+    refined = sample_stage(vae_to_dit_latents(vae, upscaled), draft.audio, sigmas[-4:], rng,
+                           sampler_rng = make_rng(rng_type, seed = seed + 20000), inputs = inputs)
+
+    output_frames = vae_decode(vae, dit_to_vae_latents(vae, refined.video))
+    output_audio = audio_vae_decode(audio_vae, refined.audio)
+    saved_path = video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1}, audio = output_audio)
+    return {output_path = saved_path}
+}
+"""
+
+_DGL_MEDIA_UPLOAD_ENDPOINT = "/sdcpp/v1/media/upload"
+_DGL_VIEW_ENDPOINT = "/sdcpp/v1/view"
+
+
+def _dgl_set_var(template: str, name: str, value: str) -> str:
+    """Replace one assignment inside the template var block, keeping the indent."""
+    start = template.index("var {")
+    end = template.index("\n}", start)
+    head, block, tail = template[:start], template[start:end], template[end:]
+    pattern = re.compile(r"^([ \t]+)" + re.escape(name) + r" = .*$", re.MULTILINE)
+    if not pattern.search(block):
+        raise KeyError(f"DGL template var '{name}' not found")
+    return head + pattern.sub(lambda match: f"{match.group(1)}{name} = {value}", block, count=1) + tail
+
+
+def _dgl_render_script(
     components: dict[str, str | None],
     lora_paths: list[tuple[str, float]],
     width: int,
@@ -9569,79 +9798,41 @@ def _build_dgl_script(
     fps: int,
     seed: int,
     prompt: str,
-    negative_prompt: str,
-    init_image_b64: str | None,
-    end_image_b64: str | None,
-    with_audio: bool,
+    first_frame_path: str | None,
+    last_frame_path: str | None,
+    output_path: str,
 ) -> str:
-    """Build the DGL script for the LTX-2.5 distilled two-stage pipeline.
+    """Fill the official LTX-2.5 distilled two-stage template for one request.
 
-    Stage 1 draws a low-resolution draft (floor(width/2) x floor(height/2)) at the
-    fixed distilled sigmas with make_rng(seed + 10000). Stage 2 loads the 2x latent spatial
-    upscaler, upscales the draft latent, then refines from that upscaled latent
-    (init_latent=upscaled) at sigmas[-4:] with make_rng(seed+20000).
-    LoRAs are applied to the model for both stages. The first-frame (init_image) and
-    optional last-frame (end_image) conditions are byte inputs via image::decode. The
-    result is encoded to MP4 (video::encode, format='mp4') with synchronized audio only
-    when with_audio is true. distilled CFG 1 ignores negative_prompt, so it is accepted
-    but not sent to DGL.
+    DGL strings are JSON-style double quoted, so every string value is
+    json.dumps-ed and the prompt survives newlines and quotes. The start
+    frame replaces the clip first latent frame; when an end frame is also
+    given, the template auto mode (0) conditions both ends. The distilled
+    pipeline fixes CFG at 1, so the negative prompt is never sent.
     """
-    lines: list[str] = []
-    lines.append("# LTX-2.5 distilled two-stage video (DGL), derived from the official sd.cpp DGL template")
-    lines.append(f"model::load(path={_q(components['model_path'])})")
-    lines.append(f"vae::load(path={_q(components['vae_path'])})")
-    lines.append(f"text_encoder::load(path={_q(components['text_encoder_path'])})")
-    lines.append(f"latent_upscaler = load_latent_upscaler(path={_q(components['upscaler_path'])})")
-    if components.get("audio_vae_path"):
-        lines.append(f"audio_vae::load(path={_q(components['audio_vae_path'])})")
-    for path, strength in lora_paths:
-        lines.append(f"lora::load(path={_q(path)}, multiplier={strength})")
-    lines.append("")
-
-    draft_w = max(1, width // 2)
-    draft_h = max(1, height // 2)
-    lines.append(f"seed = {seed}")
-    lines.append("draft_rng = make_rng(seed + 10000)")
-    lines.append("refine_rng = make_rng(seed + 20000)")
-    lines.append(f"draft_sigmas = [{', '.join(str(s) for s in _DGL_DRAFT_SIGMAS)}]")
-    lines.append("refine_sigmas = draft_sigmas[-4:]")
-    lines.append(f"draft_width = {draft_w}  # floor(width / 2)")
-    lines.append(f"draft_height = {draft_h}  # floor(height / 2)")
-    lines.append("")
-
-    if init_image_b64:
-        lines.append(f"init_image = image::decode(data={_q(init_image_b64)})  # first-frame conditioning")
-    if end_image_b64:
-        lines.append(f"end_image = image::decode(data={_q(end_image_b64)})  # last-frame conditioning")
-    lines.append("")
-
-    lines.append("# Stage 1: low-resolution draft at fixed distilled sigmas (distilled CFG 1 ignores negative_prompt)")
-    lines.append(
-        f"draft_latent = sample(model, prompt={_q(prompt)}, "
-        f"sigmas=draft_sigmas, rng=draft_rng, width={draft_w}, height={draft_h}, "
-        f"init_image=init_image, end_image=end_image)"
-    )
-    lines.append("")
-
-    lines.append("# Stage 2: 2x latent spatial upscale, then refine at sigmas[-4:]")
-    lines.append("upscaled = upscale_latent(draft_latent, latent_upscaler)")
-    lines.append(
-        f"refined = sample(model, sigmas=refine_sigmas, rng=refine_rng, width={width}, height={height}, "
-        f"init_image=init_image, end_image=end_image, init_latent=upscaled)"
-    )
-    lines.append("")
-
-    audio_arg = ", audio=true" if with_audio else ""
-    lines.append(
-        f"media = video::encode(refined, format='mp4', fps={fps}{audio_arg})  # MP4, audio only when with_audio"
-    )
-    lines.append("video::save(media)")
-    return "\n".join(lines)
-
-
-def _q(value: str) -> str:
-    """Quote a string for embedding in a DGL script (single quotes, escaping embedded quotes)."""
-    return "'" + str(value).replace("'", "\\'") + "'"
+    script = _DGL_LTX_DISTILLED_2_STAGE_TEMPLATE
+    values: list[tuple[str, str]] = [
+        ("model_path", json.dumps(components["model_path"])),
+        ("text_path", json.dumps(components["text_encoder_path"])),
+        ("vae_path", json.dumps(components["vae_path"])),
+        ("audio_vae_path", json.dumps(components["audio_vae_path"])),
+        ("hires_model_path", json.dumps(components["upscaler_path"])),
+        ("lora_paths", json.dumps([path for path, _ in lora_paths])),
+        ("lora_strengths", json.dumps([strength for _, strength in lora_paths])),
+        ("first_frame_paths", json.dumps([first_frame_path] if first_frame_path else [])),
+        ("first_frame_mode", "0" if (first_frame_path and last_frame_path) else "1"),
+        ("last_frame_paths", json.dumps([last_frame_path] if last_frame_path else [])),
+        ("output_path", json.dumps(output_path)),
+        ("prompt", json.dumps(prompt)),
+        ("seed", str(int(seed))),
+        ("width", str(int(width))),
+        ("height", str(int(height))),
+        ("frames", str(int(frames))),
+        ("fps", str(int(fps))),
+    ]
+    for name, value in values:
+        script = _dgl_set_var(script, name, value)
+    return script
 
 
 async def _dgl_submit_job(sd_url: str, headers: dict[str, str], script: str) -> str:
@@ -9651,7 +9842,9 @@ async def _dgl_submit_job(sd_url: str, headers: dict[str, str], script: str) -> 
     try:
         resp = await client_sd_httpx.post(
             f"{sd_url}{_DGL_ENDPOINT}",
-            json={"script": script},
+            # The DGL API takes the script text under "source"; inputs bind
+            # fn main() parameters only, and this template declares none.
+            json={"source": script},
             headers=headers,
             timeout=httpx.Timeout(30.0, connect=10.0),
         )
@@ -9684,8 +9877,60 @@ async def _dgl_submit_job(sd_url: str, headers: dict[str, str], script: str) -> 
     return str(job_id)
 
 
-async def _dgl_poll_job(sd_url: str, headers: dict[str, str], job_id: str) -> list[dict[str, Any]]:
-    """Poll one DGL job until it finishes; return the extracted media entries."""
+async def _dgl_upload_media(sd_url: str, headers: dict[str, str], name: str, blob: bytes) -> str | None:
+    """Upload one image as server-side media; return its DGL media path.
+
+    The server stores the bytes under input/web-uploads/ and answers with the
+    root/path pair that scripts may reference directly.
+    """
+    if not blob or not client_sd_httpx:
+        return None
+    try:
+        resp = await client_sd_httpx.post(
+            f"{sd_url}{_DGL_MEDIA_UPLOAD_ENDPOINT}",
+            params={"name": name},
+            content=blob,
+            headers={**headers, "Content-Type": "application/octet-stream"},
+            timeout=httpx.Timeout(60.0, connect=10.0),
+        )
+    except httpx.TransportError as exc:
+        logger.warning("DGL media upload transport error: %r", exc)
+        return None
+    if resp.status_code // 100 != 2:
+        logger.warning("DGL media upload rejected (HTTP %s): %s", resp.status_code, resp.text[:200])
+        return None
+    try:
+        answer = resp.json() or {}
+    except ValueError:
+        return None
+    root = str(answer.get("root") or "input").strip("/")
+    path = str(answer.get("path") or "").strip("/")
+    if not path:
+        return None
+    return f"{root}/{path}"
+
+
+async def _dgl_fetch_output(sd_url: str, headers: dict[str, str], output_path: str) -> bytes | None:
+    """Fetch one rendered file from the server's output directory."""
+    rel = output_path.strip("/")
+    candidates = [rel[len("output/"):] if rel.startswith("output/") else rel, rel]
+    for path in candidates:
+        try:
+            resp = await client_sd_httpx.get(
+                f"{sd_url}{_DGL_VIEW_ENDPOINT}",
+                params={"root": "output", "path": path},
+                headers=headers,
+                timeout=httpx.Timeout(60.0, connect=10.0),
+            )
+        except httpx.TransportError:
+            return None
+        if resp.status_code == 200 and resp.content:
+            return resp.content
+    return None
+
+
+async def _dgl_poll_job(sd_url: str, headers: dict[str, str], job_id: str) -> dict[str, Any]:
+    """Poll one DGL job until it finishes; return the final status payload."""
     deadline = time.monotonic() + _SD_VIDEO_POLL_MAX_S
     last_status = ""
     while time.monotonic() < deadline:
@@ -9705,7 +9950,7 @@ async def _dgl_poll_job(sd_url: str, headers: dict[str, str], job_id: str) -> li
         if isinstance(data, dict):
             last_status = str(data.get("status", "")).lower()
         if last_status in ("completed", "succeeded", "done"):
-            return _job_media(data)
+            return data
         if last_status in ("failed", "cancelled", "canceled"):
             reason = data.get("error") or data.get("message") or last_status
             raise HTTPException(status_code=502, detail=f"quality=high: sd-server DGL job {last_status}: {reason}")
@@ -9735,7 +9980,10 @@ async def _generate_video_dgl_high(
     output_format: str,
 ) -> list[dict[str, Any]]:
     """Run the quality=high two-stage DGL pipeline and return media items in the result shape."""
-    components = _dgl_required_components(requested_model, with_audio)
+    # The official template always muxes synchronized audio, so the audio VAE
+    # is required even for silent requests; downstream persistence strips the
+    # track again when the caller asked for none.
+    components = _dgl_required_components(requested_model, True)
     lora_paths = _dgl_lora_paths(loras)
 
     dgl_width, dgl_height = _dgl_output_size(width, height, init_image or end_image)
@@ -9745,12 +9993,25 @@ async def _generate_video_dgl_high(
     if seed_value < 0:
         seed_value = int(uuid.uuid4().int & 0x7FFFFFFF)
 
-    init_b64 = _b64_to_bytes(init_image) if init_image else None
-    end_b64 = _b64_to_bytes(end_image) if end_image else None
-    init_b64_str = base64.b64encode(init_b64).decode("ascii") if init_b64 else None
-    end_b64_str = base64.b64encode(end_b64).decode("ascii") if end_b64 else None
+    output_path = f"output/beloved-{uuid.uuid4().hex}.mp4"
+    first_frame_path = last_frame_path = None
+    for role, data_url in (("first", init_image), ("last", end_image)):
+        blob = _b64_to_bytes(data_url) if data_url else None
+        if not blob:
+            continue
+        suffix, _ = _guess_container(blob)
+        uploaded = await _dgl_upload_media(sd_url, headers, f"beloved-{role}{suffix}", blob)
+        if not uploaded:
+            raise HTTPException(
+                status_code=502,
+                detail=f"quality=high: sd-server refused the {role}-frame upload.",
+            )
+        if role == "first":
+            first_frame_path = uploaded
+        else:
+            last_frame_path = uploaded
 
-    script = _build_dgl_script(
+    script = _dgl_render_script(
         components,
         lora_paths,
         dgl_width,
@@ -9759,14 +10020,27 @@ async def _generate_video_dgl_high(
         fps,
         seed_value,
         prompt_text,
-        negative_prompt,
-        init_b64_str,
-        end_b64_str,
-        with_audio,
+        first_frame_path,
+        last_frame_path,
+        output_path,
     )
 
     job_id = await _dgl_submit_job(sd_url, headers, script)
-    items = await _dgl_poll_job(sd_url, headers, job_id)
+    data = await _dgl_poll_job(sd_url, headers, job_id)
+    items = _job_media(data)
+    if not items:
+        # The script writes the clip into the server's output directory; the
+        # job result may carry it inline, otherwise fetch it back by path.
+        raw = await _dgl_fetch_output(sd_url, headers, output_path)
+        if raw:
+            _, mime = _guess_container(raw)
+            items = [
+                {
+                    "b64_json": base64.b64encode(raw).decode("ascii"),
+                    "mime": mime,
+                    "output_format": output_format,
+                }
+            ]
     if not items:
         raise HTTPException(status_code=502, detail="quality=high: the DGL job returned no media.")
     return items
@@ -9877,7 +10151,9 @@ def _persist_take_items(
                     blob = restored
                     current["b64_json"] = base64.b64encode(restored).decode("ascii")
                     suffix, mime = _guess_container(restored)
-            if output_format == "video" and suffix in (".avi", ".webm"):
+            if output_format == "video" and (
+                suffix in (".avi", ".webm") or (suffix == ".mp4" and not keep_audio)
+            ):
                 mp4_bytes = _transcode_video_to_mp4(blob, suffix, keep_audio=keep_audio)
                 if mp4_bytes:
                     blob = mp4_bytes

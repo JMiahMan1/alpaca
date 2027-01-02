@@ -3094,50 +3094,78 @@ _DGL_COMPONENTS = {
 }
 
 
-def test_build_dgl_script_contains_two_stage_upscale_refine_seed_offsets(proxy):
-    """The DGL script implements draft + 2x latent upscale + refine at sigmas[-4:] with seed offsets."""
-    script = proxy._build_dgl_script(
+def test_dgl_render_script_official_template_two_stage(proxy):
+    """The script is the official two-stage template with request values substituted."""
+    script = proxy._dgl_render_script(
         _DGL_COMPONENTS,
-        [("/router-models/companions/lora/sulphur_kissing.safetensors", 1.0)],
+        [("/router-models/companions/lora/sulphur_kissing.safetensors", 0.8)],
         1152,
         768,
         49,
         24,
         1234,
         "the couple walks together",
-        "",
-        "initb64",
-        "endb64",
-        True,
+        "input/web-uploads/beloved-first.png",
+        None,
+        "output/beloved-deadbeef.mp4",
     )
+    # Official pipeline shape: draft, 2x latent upscale, refine at the last sigmas.
     assert "load_latent_upscaler" in script
     assert "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors" in script
-    assert "upscale_latent" in script
-    assert "upscaled = upscale_latent(draft_latent, latent_upscaler)" in script
-    assert "init_latent=upscaled" in script
-    assert "refine_sigmas = draft_sigmas[-4:]" in script
-    assert "draft_rng = make_rng(seed + 10000)" in script
-    assert "refine_rng = make_rng(seed + 20000)" in script
-    assert script.count("image::decode(data=") == 2  # first-frame + optional last-frame
-    assert "sulphur_kissing.safetensors" in script
-    assert "video::encode" in script and "format='mp4'" in script
-    assert "video::save" in script
-    assert "audio=true" in script
-    assert "draft_width = 576" in script  # floor(1152 / 2)
-    assert "draft_height = 384" in script  # floor(768 / 2)
-    assert "draft_sigmas = [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0]" in script
-
-
-def test_build_dgl_script_without_audio_omits_audio(proxy):
-    """with_audio=false: no synchronized audio and no audio VAE load in the script."""
-    components = dict(_DGL_COMPONENTS)
-    components["audio_vae_path"] = None
-    script = proxy._build_dgl_script(
-        components, [], 1152, 768, 49, 24, 1234, "p", "", None, None, False,
+    assert "upscale_latent(upscaler, dit_to_vae_latents(vae, draft.video))" in script
+    assert "sample_stage(vae_to_dit_latents(vae, upscaled), draft.audio, sigmas[-4:]" in script
+    assert "seed = seed + 10000" in script and "seed = seed + 20000" in script
+    assert (
+        "sigmas = tensor::vector([1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0])"
+        in script
     )
-    assert "audio=true" not in script
-    assert "audio_vae::load" not in script
-    assert script.count("image::decode(data=") == 0
+    # Request values landed in the var block only.
+    assert 'model_path = "/models/ltx-2.5-22b-distilled--q4_k_m.gguf"' in script
+    assert 'text_path = "/router-models/companions/t5xxl.safetensors"' in script
+    assert 'vae_path = "/router-models/companions/ltx-vae.safetensors"' in script
+    assert 'audio_vae_path = "/router-models/companions/audio_vae.safetensors"' in script
+    assert (
+        'hires_model_path = "/router-models/companions/lora/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"'
+        in script
+    )
+    assert 'lora_paths = ["/router-models/companions/lora/sulphur_kissing.safetensors"]' in script
+    assert "lora_strengths = [0.8]" in script
+    assert 'first_frame_paths = ["input/web-uploads/beloved-first.png"]' in script
+    assert "last_frame_paths = []" in script
+    assert "first_frame_mode = 1" in script  # start frame replaces the first latent frame
+    assert 'output_path = "output/beloved-deadbeef.mp4"' in script
+    assert 'prompt = "the couple walks together"' in script
+    assert "seed = 1234" in script
+    assert "width = 1152" in script and "height = 768" in script
+    assert "frames = 49" in script and "fps = 24" in script
+    # Function-body locals with the same names are untouched.
+    assert "width = size[0] * 32" in script
+    # The conditioned frame is read from the uploaded server-side media.
+    assert "image::load(spec.path)" in script
+
+
+def test_dgl_render_script_escapes_prompt_and_conditions_both_ends(proxy):
+    """A quoted, multi-line prompt survives; start+end frames use the template auto mode."""
+    script = proxy._dgl_render_script(
+        _DGL_COMPONENTS,
+        [],
+        640,
+        640,
+        33,
+        12,
+        7,
+        'she said "hi"\nand waved',
+        "input/web-uploads/a.png",
+        "input/web-uploads/b.png",
+        "output/beloved-x.mp4",
+    )
+    assert 'prompt = "she said \\"hi\\"\\nand waved"' in script
+    assert 'first_frame_paths = ["input/web-uploads/a.png"]' in script
+    assert 'last_frame_paths = ["input/web-uploads/b.png"]' in script
+    assert "first_frame_mode = 0" in script  # auto: both ends condition
+    assert "lora_paths = []" in script and "lora_strengths = []" in script
+    # The template always muxes audio from the audio VAE.
+    assert "audio_vae_decode" in script and "audio = output_audio" in script
 
 
 def test_dgl_output_size_multiples_of_64_capped(proxy):
@@ -3159,20 +3187,16 @@ def test_dgl_output_size_reads_dimensions_from_image_value(proxy):
     buf = io.BytesIO()
     Image.new("RGB", (1280, 640), (20, 40, 60)).save(buf, format="PNG")
     image_data_url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
-
-    # A wide 1280x640 init image drives the target aspect (clamped at 1.82), not the 768x512 fallback.
     w, h = proxy._dgl_output_size(768, 512, image_data_url)
-    assert (w, h) == (1280, 704)
-    assert w % 64 == 0 and h % 64 == 0 and max(w, h) <= 1280
+    assert (w, h) == (1280, 704)  # snapped up to the 64-step grid
 
-    # A portrait image flips the aspect the same way.
     buf = io.BytesIO()
     Image.new("RGB", (640, 1280), (20, 40, 60)).save(buf, format="PNG")
     portrait = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
     w2, h2 = proxy._dgl_output_size(768, 512, portrait)
     assert (w2, h2) == (704, 1280)
 
-    # A broken image payload falls back to the explicit width/height.
+    # A value that is not a real image leaves the requested size alone.
     w3, h3 = proxy._dgl_output_size(768, 512, "data:image/png;base64,not-real-png")
     assert (w3, h3) == proxy._dgl_output_size(768, 512)
 
@@ -3186,7 +3210,7 @@ def _dgl_route_setup(proxy, monkeypatch, tmp_path):
 
 
 def test_generate_video_quality_high_routes_to_dgl(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
-    """quality=high submits a DGL job, polls it, and extracts MP4 media; no native vid_gen call."""
+    """quality=high uploads the start frame, submits the template job, polls, and extracts MP4 media."""
     _dgl_route_setup(proxy, monkeypatch, tmp_path)
     fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
     mp4_b64 = base64.b64encode(fake_mp4).decode("ascii")
@@ -3197,7 +3221,9 @@ def test_generate_video_quality_high_routes_to_dgl(proxy_client, proxy, monkeypa
         calls.append((url, kwargs))
         resp = MagicMock()
         resp.status_code = 200
-        if url.endswith("/sdcpp/v1/dgl/jobs"):
+        if url.endswith("/sdcpp/v1/media/upload"):
+            resp.json.return_value = {"root": "input", "path": "web-uploads/beloved-first-abc.png"}
+        elif url.endswith("/sdcpp/v1/dgl/jobs"):
             resp.json.return_value = {"id": "dgl-job-1"}
         else:
             resp.json.return_value = {"data": [{"b64_json": mp4_b64}]}
@@ -3242,24 +3268,90 @@ def test_generate_video_quality_high_routes_to_dgl(proxy_client, proxy, monkeypa
         },
     )
     assert resp.status_code == 200, resp.text
+    # The start frame is uploaded as server-side media first.
+    uploads = [c for c in calls if c[0].endswith("/sdcpp/v1/media/upload")]
+    assert len(uploads) == 1
+    assert uploads[0][1]["params"]["name"] == "beloved-first.png"
     dgl_posts = [c for c in calls if c[0].endswith("/sdcpp/v1/dgl/jobs")]
     assert len(dgl_posts) == 1
-    script = dgl_posts[0][1]["json"]["script"]
+    assert "script" not in dgl_posts[0][1]["json"]  # the DGL API takes "source"
+    script = dgl_posts[0][1]["json"]["source"]
     assert "load_latent_upscaler" in script
     assert "upscale_latent" in script
-    assert "init_latent=upscaled" in script
-    assert "refine_sigmas = draft_sigmas[-4:]" in script
-    assert "make_rng(seed + 10000)" in script
+    assert "sigmas[-4:]" in script
+    assert "make_rng(rng_type, seed = seed + 10000)" in script
     assert "seed + 20000" in script
-    assert "image::decode(data=" in script
-    assert "video::encode" in script and "format='mp4'" in script
-    assert "audio=true" in script
+    assert "image::load(spec.path)" in script
+    assert "video::save" in script
+    assert "input/web-uploads/beloved-first-abc.png" in script
+    assert 'model_path = "/models/ltx-2.5-22b-distilled--q4_k_m.gguf"' in script
     assert any(c[0].endswith("/sdcpp/v1/jobs/dgl-job-1") for c in calls)
     # No native single-stage vid_gen call for quality=high.
     assert not any(c[0].endswith("/sdcpp/v1/vid_gen") for c in calls)
     body = resp.json()
     assert body["data"][0]["b64_json"]
     assert "url" not in body["data"][0]
+
+
+def test_generate_video_quality_high_fetches_saved_output_when_result_has_no_media(
+    proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path
+):
+    """When the finished job carries no inline media, the saved output file is fetched back."""
+    _dgl_route_setup(proxy, monkeypatch, tmp_path)
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+    saved: dict[str, str] = {"path": ""}
+    calls: list[tuple[str, dict]] = []
+
+    async def _fake_post(url, **kwargs):
+        calls.append((url, kwargs))
+        resp = MagicMock()
+        resp.status_code = 200
+        if url.endswith("/sdcpp/v1/media/upload"):
+            resp.json.return_value = {"root": "input", "path": "web-uploads/beloved-first-abc.png"}
+        else:
+            resp.json.return_value = {"id": "dgl-job-2"}
+        return resp
+
+    async def _fake_get(url, **kwargs):
+        calls.append((url, kwargs))
+        resp = MagicMock()
+        resp.status_code = 200
+        if "/jobs/dgl-job-2" in url:
+            resp.json.return_value = {"status": "completed", "result": {"type": "void"}}
+        else:
+            saved["path"] = kwargs.get("params", {}).get("path", "")
+            resp.content = fake_mp4
+        return resp
+
+    client = MagicMock()
+    client.post = AsyncMock(side_effect=_fake_post)
+    client.get = AsyncMock(side_effect=_fake_get)
+    monkeypatch.setattr(proxy, "client_sd_httpx", client)
+
+    _1px = (
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "reference",
+            "quality": "high",
+            "prompt": "the couple walks together",
+            "ref_images": [_1px],
+            "output_format": "video",
+            "ephemeral": True,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert base64.b64decode(body["data"][0]["b64_json"]) == fake_mp4
+    assert body["data"][0]["mime"] == "video/mp4"
+    # The fetch hit the view endpoint for the saved output path.
+    assert saved["path"], "the output file was never fetched"
+    script = next(c for c in calls if c[0].endswith("/sdcpp/v1/dgl/jobs"))[1]["json"]["source"]
+    wanted = script.split('output_path = "')[1].split('"')[0]
+    assert saved["path"] == wanted.split("/", 1)[1]
 
 
 def test_generate_video_quality_draft_stays_native_vid_gen(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
@@ -3336,8 +3428,12 @@ def test_generate_video_quality_high_dgl_endpoint_missing_returns_502(
     async def _fake_post(url, **kwargs):
         calls.append((url, kwargs))
         resp = MagicMock()
-        resp.status_code = 404
-        resp.text = "Not Found"
+        if url.endswith("/sdcpp/v1/media/upload"):
+            resp.status_code = 200
+            resp.json.return_value = {"root": "input", "path": "web-uploads/beloved-first-abc.png"}
+        else:
+            resp.status_code = 404
+            resp.text = "Not Found"
         return resp
 
     client = MagicMock()
@@ -3365,6 +3461,7 @@ def test_generate_video_quality_high_dgl_endpoint_missing_returns_502(
     assert "DGL" in detail or "dgl" in detail.lower()
     assert "404" not in detail  # actionable message, not a raw status leak
     assert not any(c[0].endswith("/sdcpp/v1/jobs/") for c in calls)
+
 
 def test_video_workflows_api_lists_the_built_in_workflows(web):
     """The AI Video studio can discover its named workflows without the proxy up."""
