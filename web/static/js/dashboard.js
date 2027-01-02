@@ -3107,14 +3107,27 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (pRamBar) pRamBar.style.width = `${ram.used_pct}%`;
             }
             if (data.system.gpus && data.system.gpus.length > 0) {
-                const gpu = data.system.gpus[0]; // primary GPU
+                const gpus = data.system.gpus;
+                const gpuPct = (g) => Number(g.used_pct != null ? g.used_pct : Math.round(((g.used_mb || 0) / Math.max(g.total_mb || 1, 1)) * 100));
+                const gpuShortName = (g) => String(g.name || 'GPU').replace(/^NVIDIA GeForce /, '').replace(/^Tesla /, '').split('-')[0];
+                // Show the GPU doing the work (the busiest card), not just the first one in the list.
+                const gpu = gpus.reduce((best, g) => (gpuPct(g) > gpuPct(best) ? g : best));
                 const total = gpu.total_mb;
                 const used = gpu.used_mb;
-                const pct = Math.round((used / Math.max(total, 1)) * 100);
-                const vramStr = `${used}MB / ${total}MB (${pct}%)`;
-                if (vramUsageText) vramUsageText.textContent = vramStr;
+                const pct = gpuPct(gpu);
+                const vramStr = gpus.length > 1
+                    ? `${gpuShortName(gpu)}: ${used}MB / ${total}MB (${pct}%)`
+                    : `${used}MB / ${total}MB (${pct}%)`;
+                const vramAll = gpus.map((g) => `${g.name}: ${g.used_mb}MB / ${g.total_mb}MB (${gpuPct(g)}%)`).join(' | ');
+                if (vramUsageText) {
+                    vramUsageText.textContent = vramStr;
+                    vramUsageText.title = vramAll;
+                }
                 if (vramBar) vramBar.style.width = `${pct}%`;
-                if (pVramUsage) pVramUsage.textContent = vramStr;
+                if (pVramUsage) {
+                    pVramUsage.textContent = vramStr;
+                    pVramUsage.title = vramAll;
+                }
                 if (pVramBar) pVramBar.style.width = `${pct}%`;
             }
 
