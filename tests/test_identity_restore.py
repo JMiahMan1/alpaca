@@ -570,19 +570,28 @@ def test_enhance_crop_missing_session_passthrough(monkeypatch):
     assert np.array_equal(identity_restore._enhance_crop(fake, 0.9), fake)
 
 
+def _fake_inputs(*sizes):
+    """Named, shaped fake session IO specs (target 4-D, source 2-D)."""
+    specs = []
+    for index, shape in enumerate(sizes):
+        spec = type("I", (), {"name": f"io{index}", "shape": list(shape)})()
+        specs.append(spec)
+    return specs
+
+
 def test_swap_one_hyperswap_uses_a_256_crop(monkeypatch):
     """The 256-px swapper feeds a larger aligned crop and blob."""
     calls = {}
 
     class _FakeSwapSession:
         def get_inputs(self):
-            return [type("I", (), {"name": "target"})(), type("I", (), {"name": "source"})()]
+            return _fake_inputs((1, 3, 256, 256), (1, 512))
 
         def get_outputs(self):
-            return [type("O", (), {"name": "out"})()]
+            return _fake_inputs((1, 3, 256, 256), (1, 1, 256, 256))
 
         def run(self, names, feeds):
-            calls["blob"] = feeds["target"].shape
+            calls["blob"] = feeds["io0"].shape
             calls["swap"] = True
             return [np.zeros((1, 3, 256, 256), np.float32)]
 
@@ -630,10 +639,10 @@ def test_swap_one_applies_enhancement(monkeypatch):
 
     class _FakeSwapSession:
         def get_inputs(self):
-            return [type("I", (), {"name": "target"})(), type("I", (), {"name": "source"})()]
+            return _fake_inputs((1, 3, 128, 128), (1, 512))
 
         def get_outputs(self):
-            return [type("O", (), {"name": "out"})()]
+            return _fake_inputs((1, 3, 128, 128))
 
         def run(self, names, feeds):
             calls["swap"] = True
@@ -660,10 +669,10 @@ def test_swap_one_enhance_strength_override(monkeypatch):
 
     class _FakeSwapSession:
         def get_inputs(self):
-            return [type("I", (), {"name": "target"})(), type("I", (), {"name": "source"})()]
+            return _fake_inputs((1, 3, 128, 128), (1, 512))
 
         def get_outputs(self):
-            return [type("O", (), {"name": "out"})()]
+            return _fake_inputs((1, 3, 128, 128))
 
         def run(self, names, feeds):
             calls["swap"] = True
