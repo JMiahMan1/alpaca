@@ -378,6 +378,34 @@ def test_handle_skipped_awaiting_review_ignores_genuine_blocker(world):
     assert job_state["state"] == "awaiting_review"
 
 
+def test_handle_skipped_awaiting_review_transitions_unlocked_job_to_failed(world):
+    """An unlocked, non-blocked skipped awaiting_review job transitions to failed with SUPERSEDED_BY_STALE_SKIP."""
+    store, _job, _event, tree, _brief = world
+    job_id = "job_skipped"
+    store.execute(
+        "INSERT INTO jobs (id, state, worktree, created_at, updated_at, title) VALUES (?, 'awaiting_review', ?, ?, ?, ?)",
+        (job_id, str(tree), NOW - 9000, NOW - 5000, "Test task"),
+    )
+    store.append_event(job_id, "ATTEMPT_STARTED", {})
+    store.append_event(job_id, "AI_REVIEW_SKIPPED", {"reason": "newer_job_exists"})
+
+    # Handle the skipped job - should transition to failed
+    closed = sr.handle_skipped_awaiting_review(store, NOW)
+    assert closed == [job_id]
+
+    # Verify state transitioned to failed
+    job_state = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+    assert job_state["state"] == "failed"
+
+    # Verify SUPERSEDED_BY_STALE_SKIP event was recorded
+    events = store.fetchall(
+        "SELECT type, payload_json FROM job_events WHERE job_id=? AND type='SUPERSEDED_BY_STALE_SKIP'",
+        (job_id,),
+    )
+    assert len(events) == 1
+    assert events[0]["type"] == "SUPERSEDED_BY_STALE_SKIP"
+
+
 def test_nothing_is_left_alone_for_more_than_a_quarter_of_an_hour(world):
     store, job, event, *_ = world
     assert max(sr.RECOVERY_DELAYS_S) <= 900
