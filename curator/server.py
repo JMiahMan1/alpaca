@@ -2146,6 +2146,14 @@ def create_app(
             curator.store, alive=curator.supervisor._cancel_observer_alive
         ):
             log.info("job %s is closed: a later job finished or superseded it, or its work vanished", job_id)
+
+        # Handle stale awaiting_review jobs that were skipped by AI review with terminal reasons.
+        # This runs on every self-recovery pass regardless of auto_ai_review setting,
+        # and is structurally independent of the AI-review trigger loop.
+        for job_id in self_recovery.handle_skipped_awaiting_review(
+            curator.store, now, curator.supervisor._cancel_observer_alive
+        ):
+            log.info("job %s is handled: AI review skipped and no active lock, transitioned to failed for finalization", job_id)
         for job in curator.store.fetchall(
             "SELECT * FROM jobs WHERE state IN ('needs_human', 'failed') ORDER BY priority, updated_at"
         ):
@@ -2197,12 +2205,6 @@ def create_app(
                     done["reviews"].append(str(job["id"]))
                     break  # one more each pass: a slow review holds up no other, and they do not all ask at once
 
-        # Handle stale awaiting_review jobs that were skipped by AI review with terminal reasons.
-        # This runs on every self-recovery pass regardless of auto_ai_review setting.
-        for job_id in self_recovery.handle_skipped_awaiting_review(
-            curator.store, now, curator.supervisor._cancel_observer_alive
-        ):
-            log.info("job %s is handled: AI review skipped and no active lock, transitioned to failed for finalization", job_id)
         return done
 
     app.state.self_recovery_once = self_recovery_once
