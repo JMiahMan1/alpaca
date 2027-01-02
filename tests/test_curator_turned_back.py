@@ -187,10 +187,10 @@ def test_after_a_new_approach_two_more_fixups_then_a_person(work):
     work.review(5)
     assert [entry[1] for entry in work.queued] == [1, 2, 1, 1, 2]
     result = work.review()
-    assert result["status"] == "needs_human"
+    assert result["status"] == "failed"
     assert len(work.queued) == 5
-    assert work.store.fetchone("SELECT state FROM jobs WHERE id='job_x'")["state"] == "needs_human"
-    stop = [e for e in work.store.events("job_x") if e["type"] == "JOB_NEEDS_HUMAN"][-1]["payload"]
+    assert work.store.fetchone("SELECT state FROM jobs WHERE id='job_x'")["state"] == "failed"
+    stop = [e for e in work.store.events("job_x") if e["type"] == "FAILED"][-1]["payload"]
     assert "sent back too often" in stop["reason"]
 
 
