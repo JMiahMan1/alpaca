@@ -8196,9 +8196,10 @@ def _wangp_lora_notes() -> list[dict[str, Any]]:
 
     Only add-ons listed here with a discreet public name are offered to
     clients; the render host's own file names never reach the app. The file is
-    an optional list (or ``{"loras": [...]}``) of objects with ``file`` (the
-    render host identifier) and ``name`` (the public name), plus optional
-    ``label``, ``about``, ``strength`` and ``words``.
+    an optional list (or ``{"loras": [...]}``) of objects with ``file`` (a
+    render host identifier) or ``files`` (a matched set, such as the high and
+    low noise halves of one Wan 2.2 add-on) and ``name`` (the public name),
+    plus optional ``label``, ``about``, ``strength`` and ``words``.
     """
     path = Path(os.getenv("DATA_DIR", "data")) / _WANGP_LORA_NOTES_FILE
     try:
@@ -8210,9 +8211,14 @@ def _wangp_lora_notes() -> list[dict[str, Any]]:
     for row in rows if isinstance(rows, list) else []:
         if not isinstance(row, dict):
             continue
-        file = str(row.get("file") or "").strip()
+        single = str(row.get("file") or "").strip()
+        grouped = row.get("files")
+        if isinstance(grouped, list):
+            files = [str(item or "").strip() for item in grouped if str(item or "").strip()]
+        else:
+            files = [single] if single else []
         name = str(row.get("name") or "").strip()
-        if not file or not name:
+        if not files or not name:
             continue
         try:
             strength = float(row.get("strength", 1.0))
@@ -8220,7 +8226,8 @@ def _wangp_lora_notes() -> list[dict[str, Any]]:
             strength = 1.0
         notes.append(
             {
-                "file": file,
+                "file": files[0],
+                "files": files,
                 "name": name,
                 "label": str(row.get("label") or name.replace("_", " ")).strip(),
                 "about": str(row.get("about") or "").strip(),
@@ -8238,7 +8245,7 @@ def _wangp_lora_for(name: str) -> dict[str, Any] | None:
         return None
     stem = wanted.removesuffix(".safetensors")
     for note in _wangp_lora_notes():
-        if wanted == note["file"].casefold() or stem == note["name"].casefold():
+        if stem == note["name"].casefold() or any(wanted == item.casefold() for item in note["files"]):
             return note
     return None
 
@@ -10862,6 +10869,11 @@ async def _generate_video_wangp(
     one WanGP job, and progress flows into the request registry so the monitor
     shows the render the same way it shows any other.
     """
+    # A render can be started again after a voice interruption or another
+    # card hand-back with the same request id. Give every invocation its own
+    # token so a fresh WanGP submission never collides with an earlier
+    # receipt that had different uploaded frames or a different seed.
+    run_token = uuid.uuid4().hex[:8]
     seed = payload.get("seed")
     if len(segments) > 1 and seed in (None, ""):
         seed = int(uuid.uuid4().int & 0x7FFFFFFF)
@@ -10899,7 +10911,7 @@ async def _generate_video_wangp(
                 # The retry key is unique per attempt: a lost take is really
                 # submitted again, while a retried request on the same attempt
                 # still finds the job it already queued.
-                attempt_key = f"{request_id}-{seg_index}" + (f"-r{attempt}" if attempt else "")
+                attempt_key = f"{request_id}-{run_token}-{seg_index}" + (f"-r{attempt}" if attempt else "")
                 job_id = await wangp_backend.submit_video_job(settings, attempt_key)
                 deadline = time.monotonic() + _WANGP_JOB_TIMEOUT_S
                 while True:
@@ -11060,7 +11072,7 @@ async def generate_videos(request: Request) -> JSONResponse:
                 continue
             curated = _wangp_lora_for(requested_lora)
             if curated is not None:
-                cleaned = curated["file"]
+                cleaned_files = list(curated.get("files") or [curated["file"]])
                 public = curated["name"]
                 if strength in (None, ""):
                     strength = curated.get("strength")
@@ -11072,16 +11084,21 @@ async def generate_videos(request: Request) -> JSONResponse:
                     raise HTTPException(status_code=400, detail=f"LoRA name is not valid: {name}")
                 if not cleaned.lower().endswith(".safetensors"):
                     cleaned = f"{cleaned}.safetensors"
+                cleaned_files = [cleaned]
                 public = cleaned
-            if strength in (None, ""):
-                parsed.append({"name": cleaned})
-                continue
-            try:
-                parsed.append({"name": cleaned, "weight": float(strength)})
-            except (TypeError, ValueError):
-                raise HTTPException(
-                    status_code=400, detail=f"The strength of {public} must be a number."
-                ) from None
+            weight: float | None = None
+            if strength not in (None, ""):
+                try:
+                    weight = float(strength)
+                except (TypeError, ValueError):
+                    raise HTTPException(
+                        status_code=400, detail=f"The strength of {public} must be a number."
+                    ) from None
+            for cleaned in cleaned_files:
+                if weight is None:
+                    parsed.append({"name": cleaned})
+                else:
+                    parsed.append({"name": cleaned, "weight": weight})
         wangp_loras = parsed or None
     else:
         try:

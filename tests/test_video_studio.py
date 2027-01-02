@@ -3994,6 +3994,35 @@ def test_generate_video_wangp_lost_take_resubmits_new_request_key(
     assert calls["cancels"] == ["job-1"]
 
 
+@pytest.mark.asyncio
+async def test_generate_video_wangp_voice_retry_uses_fresh_request_key(proxy, monkeypatch, tmp_path):
+    """A replayed render (same request id) must not reuse an earlier WanGP request key."""
+    calls = _wangp_stub(proxy, monkeypatch, tmp_path)
+    kwargs = {
+        "model_type": "i2v_2_2",
+        "payload": {"prompt": "x"},
+        "prompt_text": "x",
+        "segments": [{"init_image": _WANGP_PNG, "end_image": None}],
+        "width": 512,
+        "height": 512,
+        "video_frames": 33,
+        "fps": 16,
+        "loras": None,
+        "with_audio": True,
+        "ephemeral": True,
+        "output_format": "video",
+        "restore_profiles": None,
+        "start_image_bytes": None,
+        "cast": None,
+    }
+    await proxy._generate_video_wangp("voice-retry", **kwargs)
+    await proxy._generate_video_wangp("voice-retry", **kwargs)
+    keys = [key for _settings, key in calls["submits"]]
+    assert len(keys) == 2
+    assert keys[0] != keys[1]
+    assert keys[0].endswith("-0") and keys[1].endswith("-0")
+
+
 def test_generate_video_wangp_timeout_is_502_and_cancels(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
     monkeypatch.setattr(proxy, "_WANGP_JOB_TIMEOUT_S", -1.0)
     calls = _wangp_stub(proxy, monkeypatch, tmp_path, states=[{"done": False, "progress": None}])
@@ -4282,6 +4311,45 @@ def test_wangp_lora_notes_give_discreet_public_names(proxy_client, proxy, monkey
     settings = calls["submits"][0][0]
     assert settings["activated_loras"] == ["internal_motion_a.safetensors", "internal_motion_b.safetensors"]
     assert settings["loras_multipliers"] == "0.8;0.5"
+
+
+def test_wangp_lora_notes_bundle_matched_files_under_one_public_addon(
+    proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path
+):
+    """A grouped pair is one selectable add-on and expands to both files on the render host."""
+    calls = _wangp_stub(proxy, monkeypatch, tmp_path)
+    data = tmp_path / "data"
+    data.mkdir(parents=True)
+    (data / "wangp_loras.json").write_text(
+        json.dumps([
+            {
+                "files": ["internal_high.safetensors", "internal_low.safetensors"],
+                "name": "natural_motion",
+                "label": "Natural Motion",
+                "strength": 0.7,
+            },
+        ]),
+        encoding="utf-8",
+    )
+    catalog = proxy_client.get("/v1/images/loras", params={"model": "wangp/i2v_2_2"})
+    assert catalog.status_code == 200
+    loras = catalog.json()["loras"]
+    assert [(lora["name"], lora["label"]) for lora in loras] == [("natural_motion", "Natural Motion")]
+    assert "internal_" not in catalog.text
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "wangp/i2v_2_2",
+            "prompt": "x",
+            "init_image": _WANGP_PNG,
+            "with_audio": True,
+            "lora": ["natural_motion"],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    settings = calls["submits"][0][0]
+    assert settings["activated_loras"] == ["internal_high.safetensors", "internal_low.safetensors"]
+    assert settings["loras_multipliers"] == "0.7;0.7"
 
 
 def test_video_models_catalog_merges_wangp_entries(proxy_client, proxy, monkeypatch):
