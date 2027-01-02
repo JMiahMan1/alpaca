@@ -485,7 +485,7 @@ async def test_a_model_is_loaded_to_the_end_although_nobody_waits():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/v1/images/generations", "/v1/images/edits", "/v1/audio/music"])
+@pytest.mark.parametrize("path", ["/v1/images/generations", "/v1/images/edits", "/v1/videos/generations", "/v1/audio/music"])
 @pytest.mark.parametrize("by_name", [True, False])
 async def test_whoever_leaves_or_presses_stop_ends_the_work(path, by_name):
     ended, sent, hang_up = [], [], asyncio.Event()

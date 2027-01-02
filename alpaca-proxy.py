@@ -4474,6 +4474,7 @@ _ENDS_WITH_CALLER = {
     "/api/generate",
     "/v1/images/generations",
     "/v1/images/edits",
+    "/v1/videos/generations",
     "/v1/audio/music",
     "/v1/audio/talk",
 }
