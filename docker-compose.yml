@@ -364,6 +364,10 @@ services:
       ALPACA_IDENTITY_COLOR_STRENGTH: "${ALPACA_IDENTITY_COLOR_STRENGTH:-0.7}"
       ALPACA_IDENTITY_ENHANCE_STRENGTH: "${ALPACA_IDENTITY_ENHANCE_STRENGTH:-0.75}"
       ALPACA_IDENTITY_ENHANCE_MODEL: "${ALPACA_IDENTITY_ENHANCE_MODEL:-gfpgan}"
+      # Close-up scenes get a calmer restorer strength: on large faces the
+      # re-texture covers most of the visible skin and reads as artificial,
+      # which showed up as a slow face-geometry drift in reviewed clips.
+      ALPACA_IDENTITY_ENHANCE_STRENGTH_CLOSE: "${ALPACA_IDENTITY_ENHANCE_STRENGTH_CLOSE:-0.55}"
       # Saved portrait groups in submission order; strangers score near zero
       # and no longer receive a saved likeness.
       ALPACA_IDENTITY_MIN_ASSIGN: "${ALPACA_IDENTITY_MIN_ASSIGN:-0.25}"

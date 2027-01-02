@@ -469,16 +469,18 @@ def test_should_swap_hysteresis(monkeypatch):
     assert identity_restore._should_swap(0.40, 0, state) is True
     # Between the bars: sticky swapping continues.
     assert identity_restore._should_swap(0.60, 0, state) is True
-    # Above the exit bar: stop swapping.
-    assert identity_restore._should_swap(0.75, 0, state) is False
-    # Between the bars while keeping: sticky keeping continues.
-    assert identity_restore._should_swap(0.60, 0, state) is False
-    # Back below the enter bar: swap again.
-    assert identity_restore._should_swap(0.50, 0, state) is True
-    # A second subject tracks independently.
-    assert identity_restore._should_swap(0.40, 1, state) is True
+    # A swapped face reads close to its reference by construction, so a high
+    # score must NOT turn the swap off: once restoring, keep restoring for the
+    # whole clip instead of oscillating between both identities.
+    assert identity_restore._should_swap(0.75, 0, state) is True
+    assert identity_restore._should_swap(0.90, 0, state) is True
+    # A second subject seen confident at first sight keeps its native face.
     assert identity_restore._should_swap(0.70, 1, state) is False
-    assert state["swap"] == {0: True, 1: False}
+    assert identity_restore._should_swap(0.60, 1, state) is False
+    # ...until its native confidence really degrades, then it latches too.
+    assert identity_restore._should_swap(0.50, 1, state) is True
+    assert identity_restore._should_swap(0.80, 1, state) is True
+    assert state["swap"] == {0: True, 1: True}
     assert state["votes"] == {}
 
 
@@ -934,13 +936,15 @@ def test_should_swap_debounces_single_frame_glitches(monkeypatch):
     assert 0 not in state["votes"] and state["swap"][0] is True
 
 
-def test_restore_frame_forces_opening_frames(monkeypatch):
+def test_restore_frame_lock_latches_the_swap(monkeypatch):
     monkeypatch.setenv("ALPACA_IDENTITY_MODE", "selective")
     monkeypatch.setenv("ALPACA_IDENTITY_SELECTIVE_ENTER", "0.55")
     monkeypatch.setenv("ALPACA_IDENTITY_SELECTIVE_EXIT", "0.68")
     monkeypatch.setenv("ALPACA_IDENTITY_LOCK_FRAMES", "2")
     kps = np.array([[0, 0], [10, 0], [5, 5], [0, 10], [10, 10]], np.float32)
-    emb = np.eye(512, dtype=np.float32)[0] * 0.9  # high confidence, would skip
+    emb_high = np.eye(512, dtype=np.float32)[0] * 0.9  # a confident native face
+    emb_low = np.eye(512, dtype=np.float32)[0] * 0.3  # drifted: above the assignment floor, below the enter bar
+    current = {"emb": emb_high}
     refs = [np.eye(512, dtype=np.float32)[0]]
     calls: list = []
 
@@ -949,18 +953,22 @@ def test_restore_frame_forces_opening_frames(monkeypatch):
         return target
 
     monkeypatch.setattr(identity_restore, "_detect_faces", lambda bgr: [_fake_det(kps, 100)])
-    monkeypatch.setattr(identity_restore, "_embed", lambda bgr, k: emb)
+    monkeypatch.setattr(identity_restore, "_embed", lambda bgr, k: current["emb"])
     monkeypatch.setattr(identity_restore, "_swap_one", fake_swap)
     frame = np.zeros((20, 20, 3), np.uint8)
     state: dict = {"swap": {}, "kps": {}, "color": {}, "votes": {}}
     identity_restore._restore_frame(frame, refs, state, 0.0, 0)
-    assert len(calls) == 1  # locked open even though confidence is high
+    assert len(calls) == 0  # a confident opening face needs no swap
+    current["emb"] = emb_low
+    identity_restore._restore_frame(frame, refs, state, 0.0, 1)
+    assert len(calls) == 1  # the lock trusts the measurement right away
+    current["emb"] = emb_high
     identity_restore._restore_frame(frame, refs, state, 0.0, 5)
-    assert len(calls) == 2  # lock released: debounce keeps one swapped frame
+    assert len(calls) == 2  # latched: post-swap scores belong to the swapped face
     identity_restore._restore_frame(frame, refs, state, 0.0, 6)
-    assert len(calls) == 2  # second clean frame flips to native
+    assert len(calls) == 3
     identity_restore._restore_frame(frame, refs, state, 0.0, 9)
-    assert len(calls) == 2  # high confidence leaves it native
+    assert len(calls) == 4  # no oscillation back to the generated identity
 
 
 def test_detector_name_env_and_defaults(monkeypatch, tmp_path):

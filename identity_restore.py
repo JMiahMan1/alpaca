@@ -1188,17 +1188,15 @@ def _match_color_anchored(
 
 
 def _enhance_crop(bgr_fake: np.ndarray, strength: float) -> np.ndarray:
-    """Run the configured restorer over a swapped crop and blend it back.
-
-    The blend keeps the swap's identity: full replacement re-imagines the
-    face toward the restorer's training distribution, so ``strength`` stays
-    a blend weight rather than a replacement flag.
-    """    """Re-render portrait detail on a swapped crop with a restorer network.
+    """Re-render portrait detail on a swapped crop with a restorer network.
 
     Follows the published face-restoration inference recipe: the crop is
     bicubic-upscaled to 512, normalized to the signed unit range, run through
     the model, mapped back, downscaled, and blended by ``strength`` so the
-    scene's own texture is preserved where the restorer is not wanted.
+    scene's own texture is preserved where the restorer is not wanted. The
+    blend keeps the swap's identity: full replacement re-imagines the face
+    toward the restorer's training distribution, so ``strength`` stays a
+    blend weight rather than a replacement flag.
     """
     if strength <= 0.0:
         return bgr_fake
@@ -1302,14 +1300,20 @@ def _should_swap(confidence: float, ref_index: int, state: dict | None, force: b
     """Sticky swap decision for selective mode.
 
     A subject starts swapping when its native confidence sits below the enter
-    bar and keeps swapping until confidence climbs above the exit bar, so a
-    face the generator already renders well is left untouched instead of
-    being re-swapped frame by frame. ``state`` carries the per-reference
-    swapping flags under ``swap``; None state or full mode means always swap.
+    bar, so a face the generator already renders well is left untouched
+    instead of being re-swapped frame by frame. ``state`` carries the
+    per-reference swapping flags under ``swap``; None state or full mode
+    means always swap.
+
+    Once a slot swaps it keeps swapping for the rest of the clip: every later
+    confidence reading belongs to the swapped face, not the generator's, so
+    there is no honest signal for turning the swap off again.
 
     Two-frame debounce: a flip needs that many consecutive contrary frames so
     one blurry or glancing frame cannot pulse the texture. ``force`` (the
-    opening frames) swaps immediately and primes the sticky flag.
+    opening frames) decides from the measurement right away instead of
+    waiting out the debounce, while the reading is still the generator's own
+    face.
     """
     if state is None or _mode() != "selective":
         return True
@@ -1317,14 +1321,27 @@ def _should_swap(confidence: float, ref_index: int, state: dict | None, force: b
     votes = state.setdefault("votes", {})
     if force:
         votes.pop(ref_index, None)
-        swaps[ref_index] = True
-        return True
+        # Only an undecided or native (never swapped) slot may re-decide:
+        # once a swap runs, the reading belongs to the swapped face and must
+        # not unlatch it.
+        if swaps.get(ref_index) is not True:
+            swaps[ref_index] = confidence < _selective_enter()
+        return swaps[ref_index]
     swapping = swaps.get(ref_index)
     if swapping is None:
         wanted = confidence < _selective_enter()
         swaps[ref_index] = wanted
         return wanted
-    wanted = confidence < _selective_exit() if swapping else confidence < _selective_enter()
+    if swapping:
+        # A face we chose to restore stays restored for the whole clip. The
+        # confidence measured now belongs to the swapped face — it sits close
+        # to the reference by construction — so re-evaluating it against the
+        # exit bar would latch the swap off after a few frames, let the
+        # generator's face seep back in, and start the swap again later. That
+        # cycle is exactly the slow identity drift this mode exists to avoid.
+        votes.pop(ref_index, None)
+        return True
+    wanted = confidence < _selective_enter()
     if wanted == swapping:
         votes.pop(ref_index, None)
         return swapping
