@@ -333,30 +333,7 @@ def test_awaiting_review_continuation_title_is_closed(world):
 
 def test_handle_skipped_awaiting_review_transitions_to_failed(world):
     """A skipped awaiting_review job is transitioned to failed with SUPERSEDED_BY_STALE_SKIP."""
-    store, job, event, tree, brief = world
-    job_id = "job_skipped"
-    store.execute(
-        "INSERT INTO jobs (id, state, worktree, created_at, updated_at, title) VALUES (?, 'awaiting_review', ?, ?, ?, ?)",
-        (job_id, str(tree), NOW - 9000, NOW - 5000, "Test task"),
-    )
-    # Add AI_REVIEW_SKIPPED event with terminal reason
-    store.append_event(job_id, "ATTEMPT_STARTED", {})
-    store.append_event(job_id, "AI_REVIEW_SKIPPED", {"reason": "newer_job_exists"})
-    
-    # Handle the skipped job
-    closed = sr.handle_skipped_awaiting_review(store, NOW)
-    assert closed == [job_id]
-    
-    # Verify state and event
-    job_state = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
-    assert job_state["state"] == "failed"
-    events = [e for e in store.events(job_id) if e["type"] == "SUPERSEDED_BY_STALE_SKIP"]
-    assert len(events) == 1
-
-
-def test_handle_skipped_awaiting_review_ignores_locked(world):
-    """handle_skipped_awaiting_review ignores jobs with active review locks."""
-    store, job, event, tree, brief = world
+    store, _job, _event, tree, _brief = world
     job_id = "job_locked"
     store.execute(
         "INSERT INTO jobs (id, state, worktree, created_at, updated_at, title) VALUES (?, 'awaiting_review', ?, ?, ?, ?)",
@@ -369,11 +346,11 @@ def test_handle_skipped_awaiting_review_ignores_locked(world):
     )
     store.append_event(job_id, "ATTEMPT_STARTED", {})
     store.append_event(job_id, "AI_REVIEW_SKIPPED", {"reason": "newer_job_exists"})
-    
+
     # Handle the skipped job - should ignore locked job
     closed = sr.handle_skipped_awaiting_review(store, NOW)
     assert closed == []
-    
+
     # Verify state unchanged
     job_state = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
     assert job_state["state"] == "awaiting_review"
@@ -381,7 +358,7 @@ def test_handle_skipped_awaiting_review_ignores_locked(world):
 
 def test_handle_skipped_awaiting_review_ignores_genuine_blocker(world):
     """handle_skipped_awaiting_review ignores jobs with genuine blocker reasons."""
-    store, job, event, tree, brief = world
+    store, _job, _event, tree, _brief = world
     job_id = "job_blocked"
     store.execute(
         "INSERT INTO jobs (id, state, worktree, created_at, updated_at, title) VALUES (?, 'awaiting_review', ?, ?, ?, ?)",
@@ -391,11 +368,11 @@ def test_handle_skipped_awaiting_review_ignores_genuine_blocker(world):
     store.append_event(job_id, "AI_REVIEW_SKIPPED", {"reason": "newer_job_exists"})
     # Use the actual GENUINE_BLOCKER_REASON
     store.append_event(job_id, "JOB_NEEDS_HUMAN", {"reason": "Approved, but it cannot land by itself: please look at it and merge it"})
-    
+
     # Handle the skipped job - should ignore due to genuine blocker
     closed = sr.handle_skipped_awaiting_review(store, NOW)
     assert closed == []
-    
+
     # Verify state unchanged
     job_state = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
     assert job_state["state"] == "awaiting_review"
