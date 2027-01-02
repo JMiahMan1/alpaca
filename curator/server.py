@@ -1897,13 +1897,17 @@ def create_app(
         )
         queue_fixup({**job, "priority": landing_priority}, str(path), 1, requested_by="landing")
 
-    def landing_needs_person(job_id: str, reason: str, needs_human: bool = False) -> None:
-        if needs_human:
+    def landing_needs_person(job_id: str, reason: str, genuine: bool) -> None:
+        if genuine:
+            # A safety or merge approval only a person can give: this one really waits.
             curator.store.execute("UPDATE jobs SET state='needs_human', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
-            curator.supervisor.emit(job_id, "JOB_NEEDS_HUMAN", {"job_id": job_id, "reason": reason, "source": "landing", "needs_human": True})
-        else:
-            curator.store.execute("UPDATE jobs SET state='failed', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
-            curator.supervisor.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "source": "landing", "needs_human": False})
+            curator.supervisor.emit(job_id, "JOB_NEEDS_HUMAN", {"job_id": job_id, "reason": reason, "source": "landing",
+                                                                "needs_human": True})
+            return
+        # An ordinary landing/check stop: recoverable failed, and self-recovery retries it.
+        curator.store.execute("UPDATE jobs SET state='failed', updated_at=? WHERE id=?", (utc_now_iso(), job_id))
+        curator.supervisor.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "source": "landing",
+                                                   "needs_human": False})
 
     lander = landing.Landing(curator.store, send_back_from_landing, landing_needs_person)
     app.state.lander = lander
@@ -1926,14 +1930,20 @@ def create_app(
         return job_in_new_folder(repo, base, head, name, lane=3, priority=3, requested_by="the plan", title=title, brief=brief)
 
     def plan_item_stuck(job_id: str, why: str) -> None:
-        curator.supervisor.emit(job_id, "PLAN_ITEM_ASIDE", {"job_id": job_id, "reason": why, "source": "the plan", "needs_human": False})
+        # The planner puts the item aside by itself and picks it up again when its
+        # text changes: an ordinary mechanical hold, never a question for a person.
+        curator.supervisor.emit(job_id, "PLAN_ITEM_ASIDE", {"job_id": job_id, "reason": why, "source": "the plan",
+                                                            "needs_human": False})
 
     def not_live(repo: str, why: str) -> None:
         log.error("%s is not live: %s", repo, why)
         row = curator.store.fetchone(
             "SELECT job_id FROM landings WHERE repo=? AND state='merged' ORDER BY updated_at DESC LIMIT 1", (repo,))
         if row:
-            curator.supervisor.emit(str(row["job_id"]), "GOING_LIVE_STUCK", {"job_id": row["job_id"], "reason": why, "source": "going live", "needs_human": False})
+            # A failed live check is recorded on the merged job (going live already
+            # retried and repaired within its budgets): never a person question.
+            curator.supervisor.emit(str(row["job_id"]), "GOING_LIVE_STUCK", {"job_id": row["job_id"], "reason": why,
+                                                                              "source": "going live", "needs_human": False})
 
     goer = going_live.GoingLive(curator.store, repair_on_base, not_live)
     app.state.goer = goer

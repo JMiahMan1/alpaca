@@ -7,21 +7,9 @@ geometry/assignment/blend math or asserts the disabled/degraded paths.
 import importlib.util
 import pathlib
 
+import cv2
+import numpy as np
 import pytest
-
-# Try importing optional dependencies; tests will skip if unavailable
-try:
-    import cv2
-except ImportError:
-    cv2 = None
-
-try:
-    import numpy as np
-except ImportError:
-    np = None
-
-if cv2 is None or np is None:
-    pytest.skip("cv2 and numpy are required for these tests", allow_module_level=True)
 
 MODULE_PATH = pathlib.Path(__file__).resolve().parent.parent / "identity_restore.py"
 SPEC = importlib.util.spec_from_file_location("identity_restore", MODULE_PATH)

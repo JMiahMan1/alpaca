@@ -29,15 +29,8 @@ import tempfile
 import threading
 from pathlib import Path
 
-try:
-    import cv2
-except ImportError:
-    cv2 = None
-
-try:
-    import numpy as np
-except ImportError:
-    np = None
+import cv2
+import numpy as np
 
 try:  # onnxruntime is optional: without it the module is a no-op.
     import onnxruntime as _ort
@@ -73,15 +66,10 @@ _MODEL_DIRS = (
 )
 
 #: Five-point portrait template (eyes, nose tip, mouth corners) for a 112 box.
-# None when numpy is unavailable: the module degrades to a no-op import.
-_ARCFACE_DST = (
-    np.array(
-        [[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366],
-         [41.5493, 92.3655], [70.7299, 92.2041]],
-        dtype=np.float32,
-    )
-    if np is not None
-    else None
+_ARCFACE_DST = np.array(
+    [[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366],
+     [41.5493, 92.3655], [70.7299, 92.2041]],
+    dtype=np.float32,
 )
 
 _sessions: dict = {}
