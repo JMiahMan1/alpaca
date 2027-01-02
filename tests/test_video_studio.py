@@ -19,6 +19,7 @@ import base64
 import importlib.util
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -3429,6 +3430,107 @@ def test_generate_video_quality_high_fetches_saved_output_when_result_has_no_med
     script = next(c for c in calls if c[0].endswith("/sdcpp/v1/dgl/jobs"))[1]["json"]["source"]
     wanted = script.split('output_path = "')[1].split('"')[0]
     assert saved["path"] == wanted.split("/", 1)[1]
+
+
+def test_generate_video_quality_high_stitches_keyframe_segments(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    """quality=high with keyframes renders one FLF2V take per adjacent pair and stitches them."""
+    import io
+
+    from PIL import Image
+
+    _dgl_route_setup(proxy, monkeypatch, tmp_path)
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+    mp4_b64 = base64.b64encode(fake_mp4).decode("ascii")
+    scripts: list[str] = []
+    uploads: list[str] = []
+
+    def _png(color: tuple[int, int, int]) -> str:
+        buf = io.BytesIO()
+        Image.new("RGB", (2, 2), color).save(buf, "PNG")
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    async def _fake_post(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        if url.endswith("/sdcpp/v1/media/upload"):
+            # Same rule the real server enforces: supported extension, matching header.
+            name = kwargs["params"]["name"]
+            body = kwargs.get("content") or b""
+            if not name.endswith((".png", ".jpeg", ".jpg", ".gif", ".webp")) or (
+                name.endswith(".png") and not body.startswith(b"\x89PNG")
+            ):
+                resp.status_code = 400
+                resp.text = "bad upload name"
+                return resp
+            uploads.append(name)
+            resp.json.return_value = {"root": "input", "path": f"web-uploads/upload-{len(uploads)}.png"}
+        elif url.endswith("/sdcpp/v1/dgl/jobs"):
+            scripts.append(kwargs["json"]["source"])
+            resp.json.return_value = {"id": f"dgl-job-{len(scripts)}"}
+        else:
+            resp.json.return_value = {"data": [{"b64_json": mp4_b64}]}
+        return resp
+
+    async def _fake_get(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "status": "completed",
+            "result": {"media": [{"b64_json": mp4_b64, "mime_type": "video/mp4"}]},
+        }
+        return resp
+
+    client = MagicMock()
+    client.post = AsyncMock(side_effect=_fake_post)
+    client.get = AsyncMock(side_effect=_fake_get)
+    monkeypatch.setattr(proxy, "client_sd_httpx", client)
+
+    stitched: dict = {}
+
+    def _fake_stitch(takes, model, output_format, fps, **kwargs):
+        stitched["takes"] = takes
+        stitched["kwargs"] = kwargs
+        return {"id": "stitched", "object": "video", "model": model, "data": [{"b64_json": mp4_b64, "mime": "video/mp4"}]}
+
+    monkeypatch.setattr(proxy, "_stitch_takes", _fake_stitch)
+
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "keyframes",
+            "quality": "high",
+            "prompt": "she turns toward the light",
+            "keyframes": [_png((255, 0, 0)), _png((255, 0, 0)), _png((0, 0, 255))],
+            # The app always sends the whole clip's frame count alongside the
+            # duration: 97 frames must be divided across the two segments.
+            "frames": 97,
+            "duration_seconds": 4,
+            "with_audio": True,
+            "output_format": "video",
+            "ephemeral": True,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["mime"] == "video/mp4"
+    assert body["data"][0]["b64_json"]
+    # Two adjacent pairs -> two DGL jobs, and both frames of every take uploaded.
+    assert len(scripts) == 2
+    assert len(uploads) == 4
+    first_paths = [re.search(r'(?m)^\s*first_frame_paths = \["([^"]+)"\]$', s).group(1) for s in scripts]
+    assert first_paths[0] != first_paths[1]
+    # Every take is anchored to its photos and carries the bridge cue.
+    for script in scripts:
+        assert "image::load(spec.path)" in script
+        assert "Smooth, realistic continuous motion" in script
+        assert re.search(r"(?m)^\s*frames = 49$", script), "frames were not divided across segments"
+    # One coherent seed across the takes.
+    seeds = [re.search(r"(?m)^\s*seed = (\d+)$", s).group(1) for s in scripts]
+    assert seeds[0] == seeds[1]
+    # The takes were stitched into one clip, not returned separately.
+    assert len(stitched["takes"]) == 2
+    assert stitched["kwargs"]["keep_audio"] is True
 
 
 def test_generate_video_quality_draft_stays_native_vid_gen(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):

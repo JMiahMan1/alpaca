@@ -10812,6 +10812,12 @@ async def generate_videos(request: Request) -> JSONResponse:
         raw_frames = payload.get("video_frames") if payload.get("video_frames") is not None else payload.get("frames")
         if raw_frames is not None:
             video_frames = _snap_video_frames(int(raw_frames), is_ltx)
+            # The app derives raw_frames from the WHOLE clip's duration, so with
+            # several segments that frame total must be divided across them,
+            # not repeated per segment (which doubles or triples the length).
+            if payload.get("duration_seconds") is not None and len(segments) > 1:
+                per_segment = round((int(raw_frames) - 1) / len(segments)) + 1
+                video_frames = _snap_video_frames(per_segment, is_ltx)
         elif payload.get("duration_seconds") is not None:
             per_segment_s = max(1.0, float(payload["duration_seconds"]) / max(1, len(segments)))
             derived = round(per_segment_s * fps) + 1
@@ -10834,45 +10840,96 @@ async def generate_videos(request: Request) -> JSONResponse:
         restore_cast = str(payload.get("scene_cast") or "").strip().lower()
         if restore_cast not in ("auto", "solo1", "solo2", "couple"):
             restore_cast = None
+        _KEYFRAME_BRIDGE_CUE = (
+            "Smooth, realistic continuous motion bridging naturally from the opening frame "
+            "to the closing frame, preserving subject identity, anatomy, lighting, and "
+            "background without warping or sudden jumps."
+        )
         if quality == "high":
-            dgl_items = await _generate_video_dgl_high(
-                sd_url,
-                headers,
-                requested_model,
-                prompt_text,
-                width,
-                height,
-                video_frames,
-                fps,
-                payload.get("seed"),
-                str(payload.get("negative_prompt") or ""),
-                init_image,
-                end_image,
-                with_audio,
-                loras,
-                ephemeral,
-                output_format,
-            )
-            dgl_items = await asyncio.to_thread(
-                _persist_take_items,
-                dgl_items,
-                requested_model,
-                output_format,
-                keep_audio=with_audio,
-                ephemeral=ephemeral,
-                fps=fps,
-                restore_profiles=restore_profiles,
-                start_image_bytes=restore_start_bytes,
-                cast=restore_cast,
-            )
-            result_data = {
-                "id": f"dgl-{uuid.uuid4().hex[:8]}",
-                "object": "video",
-                "model": requested_model,
-                "data": dgl_items,
-            }
-            if dgl_items and dgl_items[0].get("mime"):
-                result_data["mime"] = dgl_items[0]["mime"]
+            # Every adjacent keyframe pair is one first-to-last-frame segment;
+            # a single init/end pair is the same loop with one iteration. One
+            # coherent seed across segments keeps style and lighting consistent
+            # when bridging gaps between photos.
+            dgl_seed = payload.get("seed")
+            if len(segments) > 1 and dgl_seed in (None, ""):
+                dgl_seed = int(uuid.uuid4().int & 0x7FFFFFFF)
+
+            async def _one_dgl_take(segment: dict) -> list[dict[str, Any]]:
+                """One DGL take, tried again when sd-server was restarted underneath it."""
+                seg_prompt = prompt_text
+                if segment.get("init_image") and segment.get("end_image"):
+                    seg_prompt = f"{seg_prompt}. {_KEYFRAME_BRIDGE_CUE}" if seg_prompt else _KEYFRAME_BRIDGE_CUE
+                for attempt in range(_TAKE_MAX_RETRIES + 1):
+                    try:
+                        return await _generate_video_dgl_high(
+                            sd_url,
+                            headers,
+                            requested_model,
+                            seg_prompt,
+                            width,
+                            height,
+                            video_frames,
+                            fps,
+                            dgl_seed,
+                            str(payload.get("negative_prompt") or ""),
+                            segment.get("init_image"),
+                            segment.get("end_image"),
+                            with_audio,
+                            loras,
+                            ephemeral,
+                            output_format,
+                        )
+                    except (_TransientSdTake, httpx.TransportError) as exc:
+                        if attempt >= _TAKE_MAX_RETRIES:
+                            raise
+                        logger.warning(
+                            "Video take lost (%s); trying it again (%d of %d) once sd-server is back.",
+                            exc.__class__.__name__,
+                            attempt + 1,
+                            _TAKE_MAX_RETRIES,
+                        )
+                        await asyncio.sleep(_TAKE_RETRY_PAUSE_S)
+                raise HTTPException(status_code=502, detail="sd-server video take failed")
+
+            dgl_takes = [await _one_dgl_take(segment) for segment in segments]
+
+            if len(dgl_takes) == 1:
+                dgl_items = await asyncio.to_thread(
+                    _persist_take_items,
+                    dgl_takes[0],
+                    requested_model,
+                    output_format,
+                    keep_audio=with_audio,
+                    ephemeral=ephemeral,
+                    fps=fps,
+                    restore_profiles=restore_profiles,
+                    start_image_bytes=restore_start_bytes,
+                    cast=restore_cast,
+                )
+                result_data = {
+                    "id": f"dgl-{uuid.uuid4().hex[:8]}",
+                    "object": "video",
+                    "model": requested_model,
+                    "data": dgl_items,
+                }
+            else:
+                # Several segments are the stitched motion video: restore every
+                # take, then join the clips (boundary duplicate dropped) or, for
+                # a GIF, join the frame lists and encode once.
+                result_data = await asyncio.to_thread(
+                    _stitch_takes,
+                    [(items, {}) for items in dgl_takes],
+                    requested_model,
+                    output_format,
+                    fps,
+                    ephemeral=ephemeral,
+                    keep_audio=with_audio,
+                    restore_profiles=restore_profiles,
+                    start_image_bytes=restore_start_bytes,
+                    cast=restore_cast,
+                )
+            if result_data.get("data") and result_data["data"][0].get("mime"):
+                result_data["mime"] = result_data["data"][0]["mime"]
             return JSONResponse(content=result_data)
 
         # quality missing or "draft": single-stage /sdcpp/v1/vid_gen (backward
@@ -10936,12 +10993,6 @@ async def generate_videos(request: Request) -> JSONResponse:
         # lighting stay consistent when bridging gaps between photos.
         if len(segments) > 1 and "seed" not in native_payload:
             native_payload["seed"] = int(uuid.uuid4().int & 0x7FFFFFFF)
-
-        _KEYFRAME_BRIDGE_CUE = (
-            "Smooth, realistic continuous motion bridging naturally from the opening frame "
-            "to the closing frame, preserving subject identity, anatomy, lighting, and "
-            "background without warping or sudden jumps."
-        )
 
         async def _attempt_take(segment: dict) -> tuple[list[dict], dict]:
             """Submit one vid_gen job and follow it to a finished result."""
