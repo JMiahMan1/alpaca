@@ -2196,6 +2196,10 @@ def create_app(
                     trigger_auto_ai_review(str(job["id"]))
                     done["reviews"].append(str(job["id"]))
                     break  # one more each pass: a slow review holds up no other, and they do not all ask at once
+            for job_id in self_recovery.handle_skipped_awaiting_review(
+                curator.store, now, curator.supervisor._cancel_observer_alive
+            ):
+                log.info("job %s is handled: AI review skipped and no active lock, transitioned to failed for finalization", job_id)
         return done
 
     app.state.self_recovery_once = self_recovery_once

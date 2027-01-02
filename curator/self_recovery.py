@@ -312,6 +312,50 @@ def close_finished_by_another(store: Store, *, alive: Callable[[dict[str, Any]],
     return closed
 
 
+def handle_skipped_awaiting_review(store: Store, now: float, alive: Callable[[dict[str, Any]], bool] | None = None) -> list[str]:
+    """Handle awaiting_review jobs that were skipped by AI review and cannot be retried.
+
+    These are jobs that have been skipped from AI review (e.g., due to newer_job_exists)
+    with no active review lock. They are transitioned to 'failed' state so self-recovery
+    can finalize them. Genuine merge-policy human approvals and active review locks
+    are NOT touched.
+
+    Returns list of job IDs that were processed.
+    """
+    closed: list[str] = []
+    skip_marks = ",".join("?" for _ in _TERMINAL_SKIP_REASONS)
+
+    for job in store.fetchall(
+        "SELECT * FROM jobs WHERE state='awaiting_review' AND COALESCE(title,'')<>'' AND COALESCE(worktree,'')<>''"
+        " ORDER BY created_at"
+    ):
+        job_id = str(job["id"])
+        if alive is not None and alive(job):
+            continue
+        if _has_review_lock(store, job_id):
+            continue
+        stop = _last_stop(store, job_id)
+        if stop and any(text in stop["reason"] for text in GENUINE_BLOCKER_REASONS):
+            continue
+        skip_event = store.fetchone(
+            f"SELECT sequence, payload_json FROM job_events WHERE job_id=?"
+            f" AND type='AI_REVIEW_SKIPPED'"
+            f" AND COALESCE(json_extract(payload_json, '$.reason'), '') IN ({skip_marks})"
+            " ORDER BY sequence DESC LIMIT 1",
+            (job_id, *_TERMINAL_SKIP_REASONS),
+        )
+        if skip_event:
+            store.execute(
+                "UPDATE jobs SET state='failed', updated_at=? WHERE id=?", (utc_now_iso(), job_id)
+            )
+            store.append_event(
+                job_id, "SUPERSEDED_BY_STALE_SKIP",
+                {"job_id": job_id, "reason": "awaiting_review job skipped by AI review, no active lock, no reviewer follow-up"},
+            )
+            closed.append(job_id)
+    return closed
+
+
 def recovery_try(store: Store, job_id: str) -> int:
     """Automatic tries this job already used since a person last sent it on.
 
