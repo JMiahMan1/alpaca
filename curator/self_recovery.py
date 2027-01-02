@@ -41,6 +41,8 @@ FINAL_REASONS = ("worktree or brief gone", *AUTO_FINAL_REASONS)
 #: themselves). A stop whose reason holds one is a real question, never a
 #: mechanical loop, so decide leaves it and stop_status asks a person.
 GENUINE_BLOCKER_REASONS = ("please look at it and merge it",)
+#: Stop reasons that warrant an immediate rethink on automatic recovery instead
+#: of waiting for RETHINK_AFTER tries.
 IMMEDIATE_RETHINK_REASONS = ("total limit", "across commits/models")
 #: Wait before try 1, 2, 3...: a short outage should pass in between.
 #: After those it goes on slowly: other models become free, limits reset.
