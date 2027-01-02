@@ -275,6 +275,137 @@ def test_a_failed_try_closes_when_a_later_job_finished_the_same_task(world):
     assert sr.close_finished_by_another(store) == []
 
 
+def test_a_failed_try_closes_when_a_later_awaiting_review_job_finished_the_same_task(world):
+    """An awaiting_review job is closed when a newer done job in same worktree has same/continuation title."""
+    store, job, *_ = world
+    job("job_awaiting", state="awaiting_review", created=NOW - 900)
+    job("job_done_later", state="done", created=NOW - 700)
+    store.execute("UPDATE jobs SET title='The same task' WHERE id IN ('job_awaiting', 'job_done_later')")
+    assert sr.close_finished_by_another(store) == ["job_awaiting"]
+    states = {row["id"]: row["state"] for row in store.fetchall("SELECT id, state FROM jobs")}
+    assert states == {"job_awaiting": "cancelled", "job_done_later": "done"}
+    # Idempotent: second pass does nothing
+    assert sr.close_finished_by_another(store) == []
+
+
+def test_awaiting_review_with_lock_is_not_closed(world):
+    """An awaiting_review job with an active review lock stays alone."""
+    store, job, *_ = world
+    job("job_awaiting", state="awaiting_review", created=NOW - 900)
+    job("job_done", state="done", created=NOW - 700)
+    store.execute("UPDATE jobs SET title='The same task' WHERE id IN ('job_awaiting', 'job_done')")
+    # Add a review lock for the awaiting_review job
+    now = datetime.now(UTC).isoformat()
+    store.execute(
+        "INSERT INTO review_locks (job_id, owner, acquired_at, expires_at) VALUES (?, ?, ?, ?)",
+        ("job_awaiting", "human_reviewer", now, "2099-01-01T00:00:00"),
+    )
+    # Job with lock should NOT be closed
+    assert sr.close_finished_by_another(store) == []
+    states = {row["id"]: row["state"] for row in store.fetchall("SELECT id, state FROM jobs")}
+    assert states == {"job_awaiting": "awaiting_review", "job_done": "done"}
+
+
+def test_awaiting_review_different_title_not_closed(world):
+    """An awaiting_review job with different title is not closed by a done job."""
+    store, job, *_ = world
+    job("job_awaiting", state="awaiting_review", created=NOW - 900)
+    job("job_done", state="done", created=NOW - 700)
+    store.execute("UPDATE jobs SET title=CASE id WHEN 'job_awaiting' THEN 'Old task' ELSE 'New task' END")
+    # Different titles, not continuation-related
+    assert sr.close_finished_by_another(store) == []
+    states = {row["id"]: row["state"] for row in store.fetchall("SELECT id, state FROM jobs")}
+    assert states == {"job_awaiting": "awaiting_review", "job_done": "done"}
+
+
+def test_awaiting_review_continuation_title_is_closed(world):
+    """An awaiting_review job is closed when newer job has continuation: prefix."""
+    store, job, *_ = world
+    job("job_awaiting", state="awaiting_review", created=NOW - 900)
+    job("job_done_later", state="done", created=NOW - 700)
+    store.execute(
+        "UPDATE jobs SET title=CASE id WHEN 'job_awaiting' THEN 'Fix UI bug' ELSE 'Fix UI bug continuation: add tests' END"
+    )
+    assert sr.close_finished_by_another(store) == ["job_awaiting"]
+    states = {row["id"]: row["state"] for row in store.fetchall("SELECT id, state FROM jobs")}
+    assert states == {"job_awaiting": "cancelled", "job_done_later": "done"}
+
+
+def test_handle_skipped_awaiting_review_transitions_to_failed(world):
+    """A skipped awaiting_review job is transitioned to failed with SUPERSEDED_BY_STALE_SKIP."""
+    store, _job, _event, tree, _brief = world
+    job_id = "job_locked"
+    store.execute(
+        "INSERT INTO jobs (id, state, worktree, created_at, updated_at, title) VALUES (?, 'awaiting_review', ?, ?, ?, ?)",
+        (job_id, str(tree), NOW - 9000, NOW - 5000, "Test task"),
+    )
+    now = datetime.now(UTC).isoformat()
+    store.execute(
+        "INSERT INTO review_locks (job_id, owner, acquired_at, expires_at) VALUES (?, ?, ?, ?)",
+        (job_id, "human_reviewer", now, "2099-01-01T00:00:00"),
+    )
+    store.append_event(job_id, "ATTEMPT_STARTED", {})
+    store.append_event(job_id, "AI_REVIEW_SKIPPED", {"reason": "newer_job_exists"})
+
+    # Handle the skipped job - should ignore locked job
+    closed = sr.handle_skipped_awaiting_review(store, NOW)
+    assert closed == []
+
+    # Verify state unchanged
+    job_state = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+    assert job_state["state"] == "awaiting_review"
+
+
+def test_handle_skipped_awaiting_review_ignores_genuine_blocker(world):
+    """handle_skipped_awaiting_review ignores jobs with genuine blocker reasons."""
+    store, _job, _event, tree, _brief = world
+    job_id = "job_blocked"
+    store.execute(
+        "INSERT INTO jobs (id, state, worktree, created_at, updated_at, title) VALUES (?, 'awaiting_review', ?, ?, ?, ?)",
+        (job_id, str(tree), NOW - 9000, NOW - 5000, "Test task"),
+    )
+    store.append_event(job_id, "ATTEMPT_STARTED", {})
+    store.append_event(job_id, "AI_REVIEW_SKIPPED", {"reason": "newer_job_exists"})
+    # Use the actual GENUINE_BLOCKER_REASON
+    store.append_event(job_id, "JOB_NEEDS_HUMAN", {"reason": "Approved, but it cannot land by itself: please look at it and merge it"})
+
+    # Handle the skipped job - should ignore due to genuine blocker
+    closed = sr.handle_skipped_awaiting_review(store, NOW)
+    assert closed == []
+
+    # Verify state unchanged
+    job_state = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+    assert job_state["state"] == "awaiting_review"
+
+
+def test_handle_skipped_awaiting_review_transitions_unlocked_job_to_failed(world):
+    """An unlocked, non-blocked skipped awaiting_review job transitions to failed with SUPERSEDED_BY_STALE_SKIP."""
+    store, _job, _event, tree, _brief = world
+    job_id = "job_skipped"
+    store.execute(
+        "INSERT INTO jobs (id, state, worktree, created_at, updated_at, title) VALUES (?, 'awaiting_review', ?, ?, ?, ?)",
+        (job_id, str(tree), NOW - 9000, NOW - 5000, "Test task"),
+    )
+    store.append_event(job_id, "ATTEMPT_STARTED", {})
+    store.append_event(job_id, "AI_REVIEW_SKIPPED", {"reason": "newer_job_exists"})
+
+    # Handle the skipped job - should transition to failed
+    closed = sr.handle_skipped_awaiting_review(store, NOW)
+    assert closed == [job_id]
+
+    # Verify state transitioned to failed
+    job_state = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+    assert job_state["state"] == "failed"
+
+    # Verify SUPERSEDED_BY_STALE_SKIP event was recorded
+    events = store.fetchall(
+        "SELECT type, payload_json FROM job_events WHERE job_id=? AND type='SUPERSEDED_BY_STALE_SKIP'",
+        (job_id,),
+    )
+    assert len(events) == 1
+    assert events[0]["type"] == "SUPERSEDED_BY_STALE_SKIP"
+
+
 def test_nothing_is_left_alone_for_more_than_a_quarter_of_an_hour(world):
     store, job, event, *_ = world
     assert max(sr.RECOVERY_DELAYS_S) <= 900

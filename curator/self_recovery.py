@@ -204,11 +204,63 @@ def _missing_work(job: dict[str, Any]) -> str | None:
         return "the folder is no longer a git worktree"
     return None
 
+def _titles_are_continuation_related(title1: str, title2: str) -> bool:
+    """Check if two titles are related via continuation or fix-it prefix.
 
-def _cancel_if_stopped(store: Store, job_id: str, event_type: str, payload: dict[str, Any]) -> bool:
-    """Cancel one stopped job and record why; the event only fires on a real transition."""
+    Continuation jobs have titles like "Fix it, keep the work: {old_title}" or "Fix it, keep the work",
+    or "{old_title} continuation: {details}". An older awaiting_review job may match
+    a newer continuation job with this relationship.
+    """
+    if not title1 or not title2:
+        return False
+
+    # Check for "Fix it, keep the work" prefix pattern
+    FIXIT_PREFIX = "Fix it, keep the work"
+    if title1.startswith(FIXIT_PREFIX) and title2.startswith(FIXIT_PREFIX):
+        suffix1 = title1[len(FIXIT_PREFIX):].lstrip(": ")
+        suffix2 = title2[len(FIXIT_PREFIX):].lstrip(": ")
+        return suffix1 == suffix2 or suffix1 in suffix2 or suffix2 in suffix1
+    if title1.startswith(FIXIT_PREFIX):
+        suffix = title1[len(FIXIT_PREFIX):].lstrip(": ")
+        return suffix == title2 or title2.startswith(suffix)
+    if title2.startswith(FIXIT_PREFIX):
+        suffix = title2[len(FIXIT_PREFIX):].lstrip(": ")
+        return suffix == title1 or title1.startswith(suffix)
+
+    # Check for "continuation:" pattern (e.g., "Original task continuation: finish UI and tests")
+    # This matches the pattern where a newer job continues the work of an older one
+    CONTINUATION_MARKER = " continuation: "
+    if CONTINUATION_MARKER in title1 and CONTINUATION_MARKER in title2:
+        prefix1 = title1.split(CONTINUATION_MARKER, 1)[0]
+        prefix2 = title2.split(CONTINUATION_MARKER, 1)[0]
+        return prefix1 == prefix2
+    if CONTINUATION_MARKER in title1:
+        prefix1 = title1.split(CONTINUATION_MARKER, 1)[0]
+        return prefix1 == title2
+    if CONTINUATION_MARKER in title2:
+        prefix2 = title2.split(CONTINUATION_MARKER, 1)[0]
+        return prefix2 == title1
+
+    return False
+
+
+def _has_review_lock(store: Store, job_id: str) -> bool:
+    """Check if a job has an active review lock (not expired)."""
+    locked, _ = store.is_review_locked(job_id)
+    return locked
+
+
+
+
+def _cancel_if_stopped(store: Store, job_id: str, event_type: str, payload: dict[str, Any], additional_states: tuple[str, ...] = ()) -> bool:
+    """Cancel one stopped job and record why; the event only fires on a real transition.
+
+    By default, only 'failed' and 'needs_human' states can be cancelled. Pass
+    additional_states to also cancel jobs in those states (e.g., 'awaiting_review').
+    """
+    state_clause = ", ".join(f"'{s}'" for s in ("failed", "needs_human", *additional_states))
     cursor = store.execute(
-        "UPDATE jobs SET state='cancelled', updated_at=? WHERE id=? AND state IN ('failed', 'needs_human')",
+        f"UPDATE jobs SET state='cancelled', updated_at=? WHERE id=? AND state IN ({state_clause})",
         (utc_now_iso(), job_id),
     )
     if getattr(cursor, "rowcount", 1) <= 0:
@@ -227,10 +279,14 @@ def close_finished_by_another(store: Store, *, alive: Callable[[dict[str, Any]],
     live worker is never cancelled. Genuine policy questions (a person must
     look at it and merge it) are left alone. ``alive`` is the live-worker
     check supplied by the server; when it is None the check is skipped.
+
+    Also processes jobs in 'awaiting_review' state that have no review lock and
+    are superseded by newer jobs or have stale review conditions.
     """
     closed: list[str] = []
+    # Process pending states (failed, needs_human, awaiting_review)
     for job in store.fetchall(
-        "SELECT * FROM jobs WHERE state IN ('failed', 'needs_human')"
+        "SELECT * FROM jobs WHERE state IN ('failed', 'needs_human', 'awaiting_review')"
         " AND COALESCE(title,'')<>'' AND COALESCE(worktree,'')<>''"
         " ORDER BY created_at"
     ):
@@ -240,20 +296,79 @@ def close_finished_by_another(store: Store, *, alive: Callable[[dict[str, Any]],
         stop = _last_stop(store, job_id)
         if stop and any(text in stop["reason"] for text in GENUINE_BLOCKER_REASONS):
             continue  # a person's call, not an idle failed job
+        # For awaiting_review jobs: check if there's an active review lock
+        if str(job.get("state")) == "awaiting_review" and _has_review_lock(store, job_id):
+            continue  # an active review is happening, do not cancel
         newer = store.fetchone(
-            "SELECT id, state FROM jobs WHERE worktree=? AND title=? AND id<>? AND created_at>?"
+            "SELECT id, state, title FROM jobs WHERE worktree=? AND id<>? AND created_at>?"
             " ORDER BY created_at DESC LIMIT 1",
-            (job["worktree"], job["title"], job_id, job["created_at"]),
+            (job["worktree"], job_id, job["created_at"]),
         )
         if newer is not None:
-            event_type = "FINISHED_BY_ANOTHER" if str(newer["state"]) == "done" else "SUPERSEDED"
-            if _cancel_if_stopped(store, job_id, event_type, {"by": newer["id"], "by_state": newer["state"]}):
-                closed.append(job_id)
+            newer_title = str(newer.get("title") or "")
+            newer_state = str(newer["state"])
+            job_title = str(job.get("title") or "")
+            # Check for exact title match or continuation-related titles
+            is_same_title = newer_title == job_title
+            is_continuation_related = _titles_are_continuation_related(job_title, newer_title)
+            if is_same_title or is_continuation_related:
+                event_type = "FINISHED_BY_ANOTHER" if newer_state == "done" else "SUPERSEDED"
+                # For awaiting_review, allow cancellation; for failed/needs_human, use existing logic
+                additional_states = ("awaiting_review",)
+                if _cancel_if_stopped(store, job_id, event_type, {"by": newer["id"], "by_state": newer_state}, additional_states=additional_states):
+                    closed.append(job_id)
             continue
         missing = _missing_work(job)
-        if missing is not None and _cancel_if_stopped(
-            store, job_id, "WORKTREE_OR_BRIEF_GONE", {"reason": missing}
-        ):
+        if missing is not None:
+            if str(job.get("state")) == "awaiting_review":
+                # For awaiting_review jobs with missing work, cancel them
+                if _cancel_if_stopped(store, job_id, "WORKTREE_OR_BRIEF_GONE", {"reason": missing}, additional_states=("awaiting_review",)):
+                    closed.append(job_id)
+            elif _cancel_if_stopped(store, job_id, "WORKTREE_OR_BRIEF_GONE", {"reason": missing}):
+                closed.append(job_id)
+    return closed
+
+
+def handle_skipped_awaiting_review(store: Store, now: float, alive: Callable[[dict[str, Any]], bool] | None = None) -> list[str]:
+    """Handle awaiting_review jobs that were skipped by AI review and cannot be retried.
+
+    These are jobs that have been skipped from AI review (e.g., due to newer_job_exists)
+    with no active review lock. They are transitioned to 'failed' state so self-recovery
+    can finalize them. Genuine merge-policy human approvals and active review locks
+    are NOT touched.
+
+    Returns list of job IDs that were processed.
+    """
+    closed: list[str] = []
+    skip_marks = ",".join("?" for _ in _TERMINAL_SKIP_REASONS)
+
+    for job in store.fetchall(
+        "SELECT * FROM jobs WHERE state='awaiting_review' AND COALESCE(title,'')<>'' AND COALESCE(worktree,'')<>''"
+        " ORDER BY created_at"
+    ):
+        job_id = str(job["id"])
+        if alive is not None and alive(job):
+            continue
+        if _has_review_lock(store, job_id):
+            continue
+        stop = _last_stop(store, job_id)
+        if stop and any(text in stop["reason"] for text in GENUINE_BLOCKER_REASONS):
+            continue
+        skip_event = store.fetchone(
+            f"SELECT sequence, payload_json FROM job_events WHERE job_id=?"
+            f" AND type='AI_REVIEW_SKIPPED'"
+            f" AND COALESCE(json_extract(payload_json, '$.reason'), '') IN ({skip_marks})"
+            " ORDER BY sequence DESC LIMIT 1",
+            (job_id, *_TERMINAL_SKIP_REASONS),
+        )
+        if skip_event:
+            store.execute(
+                "UPDATE jobs SET state='failed', updated_at=? WHERE id=?", (utc_now_iso(), job_id)
+            )
+            store.append_event(
+                job_id, "SUPERSEDED_BY_STALE_SKIP",
+                {"job_id": job_id, "reason": "awaiting_review job skipped by AI review, no active lock, no reviewer follow-up"},
+            )
             closed.append(job_id)
     return closed
 

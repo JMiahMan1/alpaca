@@ -2154,12 +2154,23 @@ class Supervisor:
         interrupts its session and stops the process. A finished job is left
         as it is. Without this, an oversized job could only be stopped by
         editing the database and restarting the curator.
+
+        For awaiting_review jobs: only allowed if there is no active review lock.
         """
         job = self.job(job_id)
         if job is None:
             raise KeyError(job_id)
         state = job["state"]
-        if state in TERMINAL_STATES or state == "cancelling":
+        if state == "cancelling":
+            return state
+        if state == "awaiting_review":
+            locked, _ = self.store.is_review_locked(job_id)
+            if locked:
+                return state  # Active review lock, cannot cancel
+            self._set_state(job_id, "cancelled")
+            self.emit(job_id, "CANCELLED", {"job_id": job_id, "was": state})
+            return "cancelled"
+        if state in TERMINAL_STATES:
             return state
         if state == "running":
             self._set_state(job_id, "cancelling")
