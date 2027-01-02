@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import math
 import os
 import subprocess
 import tempfile
@@ -190,6 +191,8 @@ def _group_sexes() -> list[int | None]:
     mixed-up subject wearing a spousal face.
     """
     raw = os.environ.get("ALPACA_IDENTITY_GROUP_SEX", "")
+    if not raw.strip():
+        return []
     sexes: list[int | None] = []
     for part in raw.split(","):
         token = part.strip().lower()
@@ -406,6 +409,59 @@ def _nms_boxes(boxes: np.ndarray, scores: np.ndarray, threshold: float) -> list[
     return keep
 
 
+def _scrfd_flat(tensor: np.ndarray) -> np.ndarray:
+    """One det_10g tensor as flat (anchors, channels), whichever rank arrived."""
+    if tensor.ndim == 4 and tensor.shape[0] == 1:
+        tensor = tensor[0]
+    if tensor.ndim == 3:
+        tensor = tensor.reshape(-1, tensor.shape[-1])
+    return tensor
+
+
+def _scrfd_stages(
+    outputs: list, canvas: int,
+) -> list[tuple[int, int, np.ndarray, np.ndarray, np.ndarray]]:
+    """Pair the det_10g outputs per stride as (stride, cells, scores, boxes, kps).
+
+    The exporter's tensor order and rank are not stable across builds and
+    input shapes, so every output is recognised by its channel width
+    instead of its position: 1 or 2 per anchor for scores, 4 or 8 for
+    boxes and 10 or 20 for landmarks. The three tensors of one stride
+    share an anchor count, and the stride follows from the fixed square
+    canvas geometry, not from the list position.
+    """
+    tensors = [_scrfd_flat(o) for o in outputs]
+    score_maps = [t for t in tensors if t.ndim == 2 and t.shape[1] in (1, 2)]
+    box_maps = [t for t in tensors if t.ndim == 2 and t.shape[1] in (4, 8)]
+    kps_maps = [t for t in tensors if t.ndim == 2 and t.shape[1] in (10, 20)]
+    if len(score_maps) != 3 or len(box_maps) != 3 or len(kps_maps) != 3:
+        raise ValueError("unexpected det_10g output layout")
+    stages: list[tuple[int, int, np.ndarray, np.ndarray, np.ndarray]] = []
+    for scores in score_maps:
+        per_anchor = scores.shape[1]
+        boxes = next(
+            (m for m in box_maps if m.shape[0] == scores.shape[0] and m.shape[1] == 4 * per_anchor),
+            None,
+        )
+        kps = next(
+            (m for m in kps_maps if m.shape[0] == scores.shape[0] and m.shape[1] == 10 * per_anchor),
+            None,
+        )
+        if boxes is None or kps is None:
+            raise ValueError("det_10g stride tensors do not align")
+        anchors = scores.shape[0]
+        cells = next(
+            (anchors // count for count in (1, 2, 3, 4)
+             if anchors % count == 0 and math.isqrt(anchors // count) ** 2 == anchors // count),
+            0,
+        )
+        if cells == 0:
+            raise ValueError("det_10g anchor count is not a square grid")
+        side = math.isqrt(cells)
+        stages.append((max(1, canvas // side), side, scores, boxes, kps))
+    return stages
+
+
 def _scrfd_detect(bgr: np.ndarray) -> list[dict]:
     """Detect portraits with the SCRFD-10G stride pyramid (yields kps too)."""
     session = _scrfd_session()
@@ -413,38 +469,30 @@ def _scrfd_detect(bgr: np.ndarray) -> list[dict]:
         return []
     height, width = bgr.shape[:2]
     side = max(height, width)
-    scale = 1.0
-    det_img = bgr
-    limit = _det_side()
-    if limit > 0 and side > limit:
-        scale = limit / float(side)
-        det_img = cv2.resize(
-            bgr,
-            (max(1, round(width * scale)), max(1, round(height * scale))),
-        )
+    # One fixed square canvas for every frame: the cached session always sees
+    # the same input shape, which keeps its output layout stable.
+    canvas = max(32, (_det_side() if _det_side() > 0 else 640) // 32 * 32)
+    scale = min(1.0, canvas / float(side))
+    det_img = cv2.resize(
+        bgr,
+        (max(1, round(width * scale)), max(1, round(height * scale))),
+    )
     det_h, det_w = det_img.shape[:2]
-    stride = 32
-    pad_h = (stride - det_h % stride) % stride
-    pad_w = (stride - det_w % stride) % stride
-    if pad_h or pad_w:
-        det_img = cv2.copyMakeBorder(
-            det_img, 0, pad_h, 0, pad_w, cv2.BORDER_CONSTANT, value=(0, 0, 0),
-        )
+    det_img = cv2.copyMakeBorder(
+        det_img, 0, max(0, canvas - det_h), 0, max(0, canvas - det_w),
+        cv2.BORDER_CONSTANT, value=(0, 0, 0),
+    )
     blob = cv2.dnn.blobFromImage(
-        det_img, 1.0 / 128.0, (det_img.shape[1], det_img.shape[0]),
+        det_img, 1.0 / 128.0, (canvas, canvas),
         (127.5, 127.5, 127.5), swapRB=True,
     )
     outputs = session.run(None, {session.get_inputs()[0].name: blob})
-    # det_10g = 3 strides x (scores, boxes, kps), stride order 8, 16, 32.
     faces: list[dict] = []
     thresh = _scrfd_score()
-    for stride_index, (scores, boxes, kps_offsets) in enumerate(
-        zip(outputs[0:3], outputs[3:6], outputs[6:9], strict=False)
-    ):
-        stride = 8 * (2 ** stride_index)
-        rows, cols = scores.shape[1], scores.shape[2]
-        grid = np.stack(np.mgrid[:rows, :cols][::-1], axis=-1).astype(np.float32)
-        centers = (np.stack([grid] * 2, axis=1).reshape(-1, 2) + 0.5) * stride
+    for stride, side, scores, boxes, kps_offsets in _scrfd_stages(outputs, canvas):
+        grid = np.stack(np.mgrid[:side, :side][::-1], axis=-1).astype(np.float32)
+        per_cell = scores.shape[0] // (side * side)
+        centers = (np.stack([grid] * per_cell, axis=1).reshape(-1, 2) + 0.5) * stride
         flat_scores = scores.reshape(-1)
         flat_boxes = _distance_to_boxes(centers, boxes.reshape(-1, 4))
         flat_kps = _distance_to_kps(centers, kps_offsets.reshape(-1, 10))
@@ -678,10 +726,15 @@ def _face_sex(bgr: np.ndarray, box: list[int]) -> int | None:
 
 def _detect_faces(bgr: np.ndarray) -> list[dict]:
     """Faces of one frame as dicts of kps (5x2), score and bbox area."""
+    faces: list[dict] = []
     if _detector_name() == "scrfd":
-        raw = _scrfd_detect(bgr)
-        faces = raw if (raw or _scrfd_session() is not None) else _yunet_detect(bgr)
-    else:
+        # A broken or empty SCRFD read must never take the pipeline down:
+        # fall back to the built-in YuNet detector instead.
+        try:
+            faces = _scrfd_detect(bgr)
+        except Exception:
+            faces = []
+    if not faces:
         faces = _yunet_detect(bgr)
     if faces and _refine_landmarks():
         for face in faces:
@@ -1346,7 +1399,8 @@ def _restore_frame(
             apparent = _face_sex(frame, box)
             if apparent is None:
                 continue
-            if sexes[assigned[position]] is not None and apparent != sexes[assigned[position]]:
+            expected = sexes[assigned[position]] if assigned[position] < len(sexes) else None
+            if expected is not None and apparent != expected:
                 del assigned[position]
     locked = frame_index is not None and frame_index < _lock_frames()
     out = frame

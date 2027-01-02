@@ -6,6 +6,7 @@ geometry/assignment/blend math or asserts the disabled/degraded paths.
 
 import importlib.util
 import pathlib
+import types
 
 import cv2
 import numpy as np
@@ -972,3 +973,286 @@ def test_detector_name_env_and_defaults(monkeypatch, tmp_path):
     assert identity_restore._detector_name() == "yunet"
     monkeypatch.setenv("ALPACA_IDENTITY_DETECTOR", "scrfd")
     assert identity_restore._detector_name() == "scrfd"
+
+# ----------------------------------------------------------------------
+# Portrait guarding: assignment floors and apparent-sex pairing
+# ----------------------------------------------------------------------
+
+
+def test_min_assign_default_refuses_strangers(monkeypatch):
+    monkeypatch.delenv("ALPACA_IDENTITY_MIN_ASSIGN", raising=False)
+    assert identity_restore._min_assign() == 0.25
+    rng = np.random.default_rng(17)
+    wife = _fake_embedding(rng)
+    stranger = _fake_embedding(rng)
+    assert identity_restore.assign_faces([stranger], [wife], 0.25) == {}
+    close = wife * 0.9 + stranger * 0.1
+    close /= np.linalg.norm(close)
+    assert identity_restore.assign_faces([close], [wife], 0.25) == {0: 0}
+
+
+def test_min_assign_solo_floor_env(monkeypatch):
+    monkeypatch.setenv("ALPACA_IDENTITY_MIN_ASSIGN_SOLO", "0.12")
+    assert identity_restore._min_assign_solo() == 0.12
+
+
+def test_group_sexes_parse(monkeypatch):
+    cases = {
+        "female,male": [0, 1],
+        "m, w": [1, 0],
+        "male": [1],
+        "bogus,,": [None, None, None],
+    }
+    for raw, expected in cases.items():
+        monkeypatch.setenv("ALPACA_IDENTITY_GROUP_SEX", raw)
+        assert identity_restore._group_sexes() == expected
+    monkeypatch.delenv("ALPACA_IDENTITY_GROUP_SEX", raising=False)
+    assert identity_restore._group_sexes() == []
+
+
+def _fake_gender_session(pred):
+    class _Session:
+        def get_inputs(self):
+            return [types.SimpleNamespace(name="input")]
+
+        def run(self, _names, _feeds):
+            return [pred]
+
+    return _Session()
+
+
+def test_face_sex_reads_first_two_outputs(monkeypatch):
+    frame = np.full((200, 200, 3), 120, dtype=np.uint8)
+    box = [60, 60, 140, 140]
+    monkeypatch.setattr(
+        identity_restore,
+        "_gender_session",
+        lambda: _fake_gender_session(np.array([[0.1, 0.9, 31.0]])),
+    )
+    assert identity_restore._face_sex(frame, box) == 1
+    monkeypatch.setattr(
+        identity_restore,
+        "_gender_session",
+        lambda: _fake_gender_session(np.array([[0.9, 0.1, 28.0]])),
+    )
+    assert identity_restore._face_sex(frame, box) == 0
+
+
+def test_face_sex_survives_a_broken_classifier(monkeypatch):
+    class _Broken:
+        def get_inputs(self):
+            return []
+
+        def run(self, *_args, **_kwargs):
+            raise RuntimeError("down")
+
+    monkeypatch.setattr(identity_restore, "_gender_session", lambda: _Broken())
+    frame = np.full((200, 200, 3), 120, dtype=np.uint8)
+    assert identity_restore._face_sex(frame, [60, 60, 140, 140]) is None
+
+
+def _sex_gate_frame(monkeypatch, refs, det, emb, apparent, cast, state=None):
+    monkeypatch.setenv("ALPACA_IDENTITY_GROUP_SEX", "female,male")
+    monkeypatch.setenv("ALPACA_IDENTITY_MODE", "full")
+    monkeypatch.setattr(identity_restore, "_detect_faces", lambda _bgr: [det])
+    monkeypatch.setattr(identity_restore, "_embed", lambda _bgr, _kps: emb)
+    monkeypatch.setattr(identity_restore, "_face_sex", lambda _bgr, _box: apparent)
+    swaps = []
+
+    def _recorder(target, _kps, ref, *args, **kwargs):
+        swaps.append(next(index for index, candidate in enumerate(refs) if candidate is ref))
+        return target
+
+    monkeypatch.setattr(identity_restore, "_swap_one", _recorder)
+    frame = np.full((240, 240, 3), 90, dtype=np.uint8)
+    out = identity_restore._restore_frame(frame, refs, state=state, cast=cast)
+    return out, swaps
+
+
+def test_restore_frame_sex_gate_blocks_mismatched_face(monkeypatch):
+    rng = np.random.default_rng(23)
+    refs = [_fake_embedding(rng), _fake_embedding(rng)]
+    weak = refs[1] * 0.95 + refs[0] * 0.05
+    weak /= np.linalg.norm(weak)
+    det = dict(
+        _fake_det(np.array([[30.0, 30.0], [60.0, 30.0], [45.0, 60.0], [30.0, 80.0], [60.0, 80.0]], dtype=np.float32), 4000.0),
+        box=[20, 20, 90, 90],
+    )
+    # A female-reading face can never wear the male spouse's likeness.
+    _, swaps = _sex_gate_frame(monkeypatch, refs, det, weak, 0, "couple")
+    assert swaps == []
+
+
+def test_restore_frame_sex_gate_keeps_matching_face(monkeypatch):
+    rng = np.random.default_rng(29)
+    refs = [_fake_embedding(rng), _fake_embedding(rng)]
+    weak = refs[1] * 0.95 + refs[0] * 0.05
+    weak /= np.linalg.norm(weak)
+    det = dict(
+        _fake_det(np.array([[30.0, 30.0], [60.0, 30.0], [45.0, 60.0], [30.0, 80.0], [60.0, 80.0]], dtype=np.float32), 4000.0),
+        box=[20, 20, 90, 90],
+    )
+    _, swaps = _sex_gate_frame(monkeypatch, refs, det, weak, 1, "couple")
+    assert swaps == [1]
+
+
+def test_restore_frame_without_box_skips_the_sex_gate(monkeypatch):
+    rng = np.random.default_rng(31)
+    refs = [_fake_embedding(rng), _fake_embedding(rng)]
+    weak = refs[1] * 0.95 + refs[0] * 0.05
+    weak /= np.linalg.norm(weak)
+    det = _fake_det(np.array([[30.0, 30.0], [60.0, 30.0], [45.0, 60.0], [30.0, 80.0], [60.0, 80.0]], dtype=np.float32), 4000.0)
+    _, swaps = _sex_gate_frame(monkeypatch, refs, det, weak, 0, "couple")
+    assert swaps == [1]
+
+
+def test_restore_frame_solo_cast_admits_invented_companion(monkeypatch):
+    rng = np.random.default_rng(37)
+    refs = [_fake_embedding(rng), _fake_embedding(rng)]
+    stranger = _fake_embedding(rng)
+    faint = refs[1] * 0.15 + stranger * 0.85
+    faint /= np.linalg.norm(faint)
+    det = dict(
+        _fake_det(np.array([[30.0, 30.0], [60.0, 30.0], [45.0, 60.0], [30.0, 80.0], [60.0, 80.0]], dtype=np.float32), 4000.0),
+        box=[20, 20, 90, 90],
+    )
+    # A faint stranger match is below the couple floor but above the solo one.
+    _, couple_swaps = _sex_gate_frame(monkeypatch, refs, det, faint, 1, "couple")
+    assert couple_swaps == []
+    _, solo_swaps = _sex_gate_frame(monkeypatch, refs, det, faint, 1, "solo1")
+    assert solo_swaps == [1]
+
+
+# ----------------------------------------------------------------------
+# SCRFD fixed canvas and shape-based output pairing
+# ----------------------------------------------------------------------
+
+
+def _scrfd_maps(canvas: int) -> dict[int, tuple]:
+    """The det_10g answer for one canvas: flat (anchors, channels) tensors.
+
+    Two anchors per grid cell, scores first, then boxes, then landmarks,
+    exactly as the real model lays its nine outputs out.
+    """
+    maps: dict[int, tuple] = {}
+    for stride in (8, 16, 32):
+        anchors = 2 * (canvas // stride) ** 2
+        maps[stride] = (
+            np.zeros((anchors, 1), np.float32),
+            np.zeros((anchors, 4), np.float32),
+            np.zeros((anchors, 10), np.float32),
+        )
+    return maps
+
+
+def test_scrfd_stages_pair_outputs_by_shape_not_order():
+    canvas = 960
+    scores8, boxes8, kps8 = _scrfd_maps(canvas)[8]
+    scores16, boxes16, kps16 = _scrfd_maps(canvas)[16]
+    scores32, boxes32, kps32 = _scrfd_maps(canvas)[32]
+    scrambled = [
+        kps32, scores8, boxes16, kps8, scores32, boxes8, kps16, scores16, boxes32,
+    ]
+    stages = {
+        stride: (side, scores, boxes, kps)
+        for stride, side, scores, boxes, kps in identity_restore._scrfd_stages(scrambled, canvas)
+    }
+    assert sorted(stages) == [8, 16, 32]
+    assert stages[8][0] == 120 and stages[16][0] == 60 and stages[32][0] == 30
+    assert stages[8][1] is scores8 and stages[8][2] is boxes8 and stages[8][3] is kps8
+    assert stages[16][2] is boxes16 and stages[32][3] is kps32
+
+
+def test_scrfd_stages_accept_mixed_rank_maps():
+    canvas = 960
+    scores8, boxes8, kps8 = _scrfd_maps(canvas)[8]
+    scores16, boxes16, kps16 = _scrfd_maps(canvas)[16]
+    scores32, boxes32, kps32 = _scrfd_maps(canvas)[32]
+    flat = [
+        scores8.reshape(1, 120, 240, 1),  # batched 4D
+        scores16[0],  # already 1D? no: squeeze to (7200,) would break; use 2D
+        scores32,
+        boxes8, boxes16, boxes32,
+        kps8.reshape(120, 240, 10),  # 3D map
+        kps16, kps32,
+    ]
+    flat[1] = scores16
+    strides = sorted(stride for stride, *_ in identity_restore._scrfd_stages(flat, canvas))
+    assert strides == [8, 16, 32]
+
+
+def test_scrfd_stages_reject_a_broken_layout():
+    canvas = 960
+    scores8, boxes8, kps8 = _scrfd_maps(canvas)[8]
+    with pytest.raises(ValueError):
+        identity_restore._scrfd_stages([scores8, boxes8], canvas)
+    broken_boxes = np.zeros((scores8.shape[0], 5), np.float32)
+    with pytest.raises(ValueError):
+        identity_restore._scrfd_stages(
+            [scores8, scores8, scores8, broken_boxes, broken_boxes, broken_boxes, kps8, kps8, kps8],
+            canvas,
+        )
+
+
+class _ScrfdSession:
+    """Records every blob shape and answers with the real flat pyramid."""
+
+    def __init__(self) -> None:
+        self.shapes: list[tuple] = []
+
+    def get_inputs(self):
+        return [types.SimpleNamespace(name="input")]
+
+    def run(self, _names, feeds):
+        blob = feeds["input"]
+        self.shapes.append(tuple(blob.shape))
+        canvas = blob.shape[-1]
+        maps = {}
+        for stride in (8, 16, 32):
+            anchors = 2 * (canvas // stride) ** 2
+            maps[stride] = (
+                np.zeros((anchors, 1), np.float32),
+                np.zeros((anchors, 4), np.float32),
+                np.zeros((anchors, 10), np.float32),
+            )
+        scores, boxes, kps = maps[8]
+        anchor = 10 * (2 * 120) + 0 * 120 + 5  # row 10, anchor 0, column 5
+        scores[anchor, 0] = 0.9
+        boxes[anchor, :] = (4, 4, 6, 6)
+        kps[anchor, :] = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+        return [t for stride in (8, 16, 32) for t in maps[stride]]
+
+
+def test_scrfd_detect_uses_one_fixed_square_canvas(monkeypatch):
+    monkeypatch.delenv("ALPACA_IDENTITY_DET_SIDE", raising=False)
+    session = _ScrfdSession()
+    monkeypatch.setattr(identity_restore, "_scrfd_session", lambda: session)
+    tall = np.zeros((1200, 3000, 3), np.uint8)
+    faces = identity_restore._scrfd_detect(tall)
+    small = np.zeros((500, 700, 3), np.uint8)
+    identity_restore._scrfd_detect(small)
+    assert session.shapes == [(1, 3, 960, 960), (1, 3, 960, 960)]
+    # One detection on the stride 8 anchors, scaled back into the tall frame.
+    back = 3000 / 960
+    assert len(faces) == 1
+    assert faces[0]["box"] == [round(40 * back), round(80 * back), round(50 * back), round(90 * back)]
+    assert faces[0]["score"] == pytest.approx(0.9)
+    assert faces[0]["area"] == pytest.approx(10 * 10 * back * back)
+    assert faces[0]["kps"][0][0] == pytest.approx((44 + 1) * back)
+    assert faces[0]["kps"][0][1] == pytest.approx((84 + 2) * back)
+
+
+def test_detect_faces_falls_back_to_yunet_when_scrfd_fails(monkeypatch):
+    monkeypatch.setenv("ALPACA_IDENTITY_DETECTOR", "scrfd")
+    monkeypatch.setattr(identity_restore, "_refine_landmarks", lambda: False)
+    yunet_face = [{"kps": np.zeros((5, 2), np.float32), "score": 0.9, "area": 100.0, "box": [1, 1, 9, 9]}]
+    monkeypatch.setattr(identity_restore, "_yunet_detect", lambda _bgr: yunet_face)
+    frame = np.zeros((60, 60, 3), np.uint8)
+
+    def _boom(_bgr):
+        raise RuntimeError("scrfd down")
+
+    monkeypatch.setattr(identity_restore, "_scrfd_detect", _boom)
+    assert identity_restore._detect_faces(frame) == yunet_face
+    monkeypatch.setattr(identity_restore, "_scrfd_detect", lambda _bgr: [])
+    assert identity_restore._detect_faces(frame) == yunet_face
