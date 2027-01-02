@@ -9497,7 +9497,21 @@ def _dgl_required_components(requested_model: str, with_audio: bool) -> dict[str
     text_encoder_path = resolve_companion_path(
         profile.get("t5xxl") or profile.get("clip_l") or profile.get("text_encoder") or ""
     )
+    if not text_encoder_path:
+        # LTX-2.5 keeps no separate T5/CLIP-L companion: its text encoder is
+        # the LLM companion itself (sd.cpp loads it as --llm single-stage and
+        # as the DGL text encoder), so accept the profile's llm entry.
+        text_encoder_path = resolve_companion_path(profile.get("llm") or "")
     upscaler_path = resolve_companion_path(_LTX_LATENT_UPSCALER_NAME)
+    if not upscaler_path:
+        # The shipped layout keeps latent upscalers in the upscalers folder.
+        upscaler_dir = resolve_companion_path(
+            os.path.basename(str(profile.get("hires_upscalers_dir") or "upscalers").replace("\\", "/"))
+        )
+        if upscaler_dir and os.path.isdir(upscaler_dir):
+            candidate = os.path.join(upscaler_dir, _LTX_LATENT_UPSCALER_NAME)
+            if os.path.exists(candidate):
+                upscaler_path = candidate
     audio_vae_path = (
         resolve_companion_path(profile.get("audio_vae_path") or profile.get("audio_vae") or "")
         if with_audio

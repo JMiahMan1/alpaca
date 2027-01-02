@@ -6151,6 +6151,38 @@ def test_persist_take_items_forwards_cast(monkeypatch):
     assert stub.restored and stub.restored[0][2] == "solo2"
 
 
+def test_dgl_components_accept_ltx_llm_text_encoder_and_upscalers_dir(tmp_path, monkeypatch):
+    """LTX-2.5 ships its text encoder as the llm companion and latent upscalers in a subfolder."""
+    companions = tmp_path / "companions"
+    upscalers = companions / "upscalers"
+    upscalers.mkdir(parents=True)
+    (upscalers / alpaca_proxy._LTX_LATENT_UPSCALER_NAME).write_bytes(b"x")
+    (companions / "gemma4-12b-with-proj.safetensors").write_bytes(b"x")
+    (companions / "ltx-vae.safetensors").write_bytes(b"x")
+
+    def _fake_resolve(filename):
+        if not filename:
+            return None
+        candidate = companions / os.path.basename(filename)
+        return str(candidate) if candidate.exists() else None
+
+    monkeypatch.setattr(alpaca_proxy, "resolve_companion_path", _fake_resolve)
+    monkeypatch.setattr(
+        alpaca_proxy,
+        "get_model_profile",
+        lambda _path: {
+            "vae": "ltx-vae.safetensors",
+            "llm": "gemma4-12b-with-proj.safetensors",
+            "hires_upscalers_dir": "/router-models/companions/upscalers",
+        },
+    )
+    monkeypatch.setattr(alpaca_proxy, "find_local_model_file", lambda name: str(tmp_path / "m.gguf"))
+    components = alpaca_proxy._dgl_required_components("ltx-model", False)
+    assert components["text_encoder_path"].endswith("gemma4-12b-with-proj.safetensors")
+    assert components["upscaler_path"].endswith(alpaca_proxy._LTX_LATENT_UPSCALER_NAME)
+    assert components["vae_path"].endswith("ltx-vae.safetensors")
+
+
 def _vision_request(payload=None, *, fail_json=False):
     class _Request:
         async def json(self):
