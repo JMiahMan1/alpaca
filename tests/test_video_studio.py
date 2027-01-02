@@ -3749,6 +3749,8 @@ def _wangp_stub(proxy, monkeypatch, tmp_path, *, states=None, submit_error=None)
     monkeypatch.setattr(proxy, "video_clips_dir", lambda: clips_dir)
     monkeypatch.setattr(proxy, "_TAKE_RETRY_PAUSE_S", 0.0)
     monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(proxy, "active_wangp_model", None)
+    monkeypatch.setattr(proxy, "active_wangp_started_at", None)
 
     record: dict = {
         "uploads": [],
@@ -3757,11 +3759,14 @@ def _wangp_stub(proxy, monkeypatch, tmp_path, *, states=None, submit_error=None)
         "progress": [],
         "prepared": 0,
         "prepared_at_submit": [],
+        "active_at_prepare": [],
+        "active_during_job": [],
         "clips_dir": clips_dir,
     }
 
     async def _prepare_cards():
         record["prepared"] += 1
+        record["active_at_prepare"].append(proxy.active_wangp_model)
 
     async def _upload_media(filename, blob):
         record["uploads"].append((filename, blob))
@@ -3777,6 +3782,7 @@ def _wangp_stub(proxy, monkeypatch, tmp_path, *, states=None, submit_error=None)
     remaining = list(states or [])
 
     async def _job_state(job_id, wait_s=None):
+        record["active_during_job"].append(proxy.active_wangp_model)
         state = remaining.pop(0) if remaining else {"done": True, "result": {"success": True}}
         if isinstance(state, Exception):
             raise state
@@ -3874,6 +3880,11 @@ def test_generate_video_wangp_model_renders_through_service(proxy_client, proxy,
     # A non-ephemeral render lands in the clip store.
     assert len(list(calls["clips_dir"].iterdir())) == 1
     assert not proxy.sd_execution_lock.locked()
+    # The monitor sees WanGP holding the card during the render, then idle.
+    assert calls["active_at_prepare"] == ["wangp/i2v_2_2"]
+    assert set(calls["active_during_job"]) == {"wangp/i2v_2_2"}
+    assert proxy.active_wangp_model is None
+    assert proxy.last_wangp_model == "wangp/i2v_2_2"
 
 
 def test_generate_video_wangp_keyframes_stitch_segments(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
@@ -3940,6 +3951,7 @@ def test_generate_video_wangp_job_failure_is_502_and_cancels(proxy_client, proxy
     assert "CUDA out of memory" in resp.json()["detail"]
     assert calls["cancels"] == ["job-1"]
     assert proxy.complete_active_request.called
+    assert proxy.active_wangp_model is None
 
 
 def test_generate_video_wangp_unavailable_retries_then_503(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
@@ -4013,17 +4025,115 @@ def test_generate_video_wangp_model_works_for_beloved_app_requests(proxy_client,
 async def test_prepare_wangp_cards_drains_language_models_then_unloads_picture(proxy, monkeypatch):
     order = []
 
-    async def _clear():
-        order.append("clear")
+    async def _evict():
+        order.append("evict")
 
     async def _leave():
         order.append("leave")
 
     monkeypatch.setattr(proxy, "PROXY_CO_RESIDENT_SD", False)
-    monkeypatch.setattr(proxy, "_clear_the_cards_of_language_models", _clear)
+    monkeypatch.setattr(proxy, "_evict_models_for_wangp", _evict)
     monkeypatch.setattr(proxy, "_leave_picture_server", _leave)
     await proxy._prepare_wangp_cards()
-    assert order == ["clear", "leave"]
+    assert order == ["evict", "leave"]
+
+
+@pytest.mark.asyncio
+async def test_evict_models_for_wangp_unloads_every_engine_model(proxy, monkeypatch):
+    calls = []
+
+    async def _residents():
+        calls.append(("list",))
+        return (
+            [{"id": "main-model", "_engine": "main"}, {"id": "vision-model", "_engine": "vision"}]
+            if [c for c in calls if c == ("list",)] == [("list",)]
+            else []
+        )
+
+    async def _wait(backend, priority):
+        calls.append(("wait", backend, priority))
+
+    async def _post(action, payload, engine=None):
+        calls.append(("unload", action, payload, engine))
+
+    async def _record(backend):
+        calls.append(("record", backend))
+
+    async def _release(engine, models, before, timeout=None):
+        calls.append(("release", engine, tuple(models)))
+
+    async def _vram(engine=proxy.ENGINE_MAIN):
+        calls.append(("vram", engine))
+        return 1234
+
+    monkeypatch.setattr(proxy, "_all_engine_residents", _residents)
+    monkeypatch.setattr(proxy, "_wait_for_requests_to_finish", _wait)
+    monkeypatch.setattr(proxy, "post_router_model_action", _post)
+    monkeypatch.setattr(proxy, "record_model_unloaded_by_backend_id", _record)
+    monkeypatch.setattr(proxy, "_wait_release_for_engine", _release)
+    monkeypatch.setattr(proxy, "_get_gpu_vram_used_mib", _vram)
+    monkeypatch.setattr(proxy, "engine_uses_gpu", lambda engine: engine == "main")
+
+    await proxy._evict_models_for_wangp()
+
+    # Each model's own requests finish before it is asked to unload.
+    assert ("wait", "main-model", proxy.PRIORITY_NORMAL) in calls
+    assert ("wait", "vision-model", proxy.PRIORITY_NORMAL) in calls
+    assert ("unload", "unload", "main-model", "main") in calls
+    assert ("unload", "unload", "vision-model", "vision") in calls
+    assert ("record", "main-model") in calls
+    assert ("record", "vision-model") in calls
+    # Only the GPU engine needs a VRAM release wait.
+    assert ("release", "main", ("main-model",)) in calls
+    assert not any(c[0] == "release" and c[1] == "vision" for c in calls)
+
+
+@pytest.mark.asyncio
+async def test_evict_models_for_wangp_restarts_engine_when_gpu_model_stays(proxy, monkeypatch):
+    restarted = []
+
+    async def _residents():
+        return [{"id": "stuck-model", "_engine": "main"}]
+
+    async def _noop(*args, **kwargs):
+        return None
+
+    async def _vram(engine=proxy.ENGINE_MAIN):
+        return 100
+
+    async def _restart():
+        restarted.append(True)
+
+    monkeypatch.setattr(proxy, "_all_engine_residents", _residents)
+    monkeypatch.setattr(proxy, "_wait_for_requests_to_finish", _noop)
+    monkeypatch.setattr(proxy, "post_router_model_action", _noop)
+    monkeypatch.setattr(proxy, "record_model_unloaded_by_backend_id", _noop)
+    monkeypatch.setattr(proxy, "_wait_release_for_engine", _noop)
+    monkeypatch.setattr(proxy, "_get_gpu_vram_used_mib", _vram)
+    monkeypatch.setattr(proxy, "engine_uses_gpu", lambda engine: True)
+    monkeypatch.setattr(proxy, "_evict_llama_vram", _restart)
+
+    await proxy._evict_models_for_wangp()
+    assert restarted == [True]
+
+
+def test_wangp_runtime_state_reports_the_active_render(proxy, monkeypatch):
+    import wangp_backend
+
+    monkeypatch.setattr(wangp_backend, "is_enabled", lambda: True)
+    monkeypatch.setattr(wangp_backend, "cached_available", lambda: True)
+    monkeypatch.setattr(proxy, "active_wangp_model", "wangp/i2v_2_2")
+    monkeypatch.setattr(proxy, "last_wangp_model", "wangp/i2v_2_2")
+    monkeypatch.setattr(proxy, "wangp_total_renders", 7)
+    state = proxy.wangp_runtime_state()
+    assert state == {
+        "enabled": True,
+        "online": True,
+        "active_model": "wangp/i2v_2_2",
+        "last_model": "wangp/i2v_2_2",
+        "active_requests": 1,
+        "total_requests": 7,
+    }
 
 
 @pytest.mark.asyncio

@@ -594,6 +594,22 @@ def test_sd_status_reports_offline_rather_than_erroring(client):
     assert "proxy down" in body["error"]
 
 
+def test_sd_status_forwards_the_wangp_active_model(client):
+    http = _upstream(
+        {
+            "online": True,
+            "active_model": None,
+            "wangp_active_model": "wangp/i2v_2_2",
+            "sd_server_healthy": True,
+        }
+    )
+    with _patched(http):
+        res = client.get("/api/sd/status")
+
+    assert res.status_code == 200
+    assert res.get_json()["wangp_active_model"] == "wangp/i2v_2_2"
+
+
 def test_sd_get_routes_reject_post(client):
     for route in ("/api/sd/models", "/api/sd/capabilities", "/api/sd/presets", "/api/sd/status"):
         assert client.post(route, json={}).status_code == 405

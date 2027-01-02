@@ -22,6 +22,7 @@ import json
 import os
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -84,6 +85,22 @@ _state: dict[str, Any] = new_state()
 def model_prefix() -> str:
     """The prefix that routes a model name to WanGP, e.g. ``wangp/``."""
     return _MODEL_PREFIX
+
+
+def is_enabled() -> bool:
+    """Whether this proxy is allowed to talk to the WanGP service at all."""
+    return _ENABLED
+
+
+def cached_available() -> bool | None:
+    """The last probe's answer without touching the service; None when never probed or stale."""
+    if not _ENABLED:
+        return False
+    if _state["available"] is None:
+        return None
+    if time.monotonic() - _state["available_at"] >= _AVAILABILITY_TTL_S:
+        return None
+    return bool(_state["available"])
 
 
 def match_video_model(name: str) -> str | None:
@@ -429,6 +446,12 @@ async def _download(url: str) -> bytes:
     client = await _client()
     if not url.startswith("http"):
         url = _MCP_ORIGIN + (url if url.startswith("/") else "/" + url)
+    origin = urlparse(_MCP_ORIGIN)
+    target = urlparse(url)
+    if target.scheme != origin.scheme or target.netloc != origin.netloc:
+        # The service hands out its own download paths; never let a reply send
+        # the proxy to fetch anything from outside that service.
+        raise WangpError("WanGP returned a media location outside its service.")
     try:
         resp = await client.get(url, timeout=httpx.Timeout(_DOWNLOAD_TIMEOUT_S))
     except (httpx.HTTPError, OSError) as exc:

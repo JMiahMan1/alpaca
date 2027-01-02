@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import time
 
 import httpx
 import pytest
@@ -409,3 +410,23 @@ async def test_cancel_job_sends_cancel_action(fake_mcp):
         "wangp_session",
         {"action": "cancel_job", "arguments": {"job_id": "job-1"}},
     )
+
+
+@pytest.mark.asyncio
+async def test_download_refuses_locations_outside_the_service(fake_mcp):
+    with pytest.raises(wangp_backend.WangpError, match="outside"):
+        await wangp_backend._download("http://example.com/media.mp4")
+    assert fake_mcp.requests == []
+
+
+def test_enabled_and_cached_availability(fake_mcp, monkeypatch):
+    assert wangp_backend.is_enabled() is True
+    assert wangp_backend.cached_available() is None
+    wangp_backend._state["available"] = True
+    wangp_backend._state["available_at"] = time.monotonic()
+    assert wangp_backend.cached_available() is True
+    wangp_backend._state["available_at"] = time.monotonic() - wangp_backend._AVAILABILITY_TTL_S - 1
+    assert wangp_backend.cached_available() is None
+    monkeypatch.setattr(wangp_backend, "_ENABLED", False)
+    assert wangp_backend.is_enabled() is False
+    assert wangp_backend.cached_available() is False

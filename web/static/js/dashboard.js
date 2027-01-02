@@ -2958,7 +2958,12 @@ document.addEventListener('DOMContentLoaded', () => {
             sdStatusBadge.className = "badge badge-success";
             sdStatusBadge.textContent = "Online";
 
-            if (data.active_model) {
+            if (data.wangp_active_model) {
+                sdActiveModelBadge.textContent = `Model: ${data.wangp_active_model} (WanGP)`;
+                sdConnectionSubtitle.textContent = `WanGP is rendering a video. GPU VRAM: ${data.vram_used_mb}MB / ${data.vram_total_mb}MB`;
+                const activeBtn = document.getElementById('sd-reload-last-btn');
+                if (activeBtn) activeBtn.remove();
+            } else if (data.active_model) {
                 const modelName = data.active_model.split('/').pop();
                 sdActiveModelBadge.textContent = `Model: ${modelName}`;
                 sdConnectionSubtitle.textContent = `SD-Server is active. Queue depth: ${data.queue_depth || 0}. GPU VRAM: ${data.vram_used_mb}MB / ${data.vram_total_mb}MB`;
@@ -3115,6 +3120,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             // 2. Currently Loaded Model Details
             const loaded = data.runtime.loaded_models || [];
+            const wangp = data.runtime.wangp || {};
             let activeModelName = null;
             const runningSettingsContainer = document.getElementById('loaded-model-running-settings');
             const syncBadge = document.getElementById('loaded-model-sync-badge');
@@ -3128,7 +3134,28 @@ document.addEventListener('DOMContentLoaded', () => {
                 syncBadge.classList.add('d-none');
             }
             
-            if (loaded.length > 0) {
+            if (wangp.active_model) {
+                // WanGP holds the card while it renders a video; show it as the loaded model.
+                activeModelName = wangp.active_model;
+                currentModelName = null;
+                loadedModelName.textContent = `${wangp.active_model} (WanGP)`;
+                loadedModelRequests.textContent = wangp.active_requests || 0;
+                if (peakReqs) peakReqs.textContent = wangp.active_requests || 0;
+                if (totalReqs) totalReqs.textContent = wangp.total_requests || 0;
+                loadedModelContext.textContent = "Video render";
+                loadedModelTtl.textContent = "Unloads when the render ends";
+                if (runningSettingsContainer) {
+                    [
+                        ['Engine', 'WanGP'],
+                        ['Status', 'Rendering on the card']
+                    ].forEach(([label, val]) => {
+                        const div = document.createElement('div');
+                        div.className = 'flex-space';
+                        div.innerHTML = `<span style="font-size:0.75rem; color:var(--text-muted);">${label}</span><span style="font-size:0.8rem; color:white;">${val}</span>`;
+                        runningSettingsContainer.appendChild(div);
+                    });
+                }
+            } else if (loaded.length > 0) {
                 const activeModel = loaded[0];
                 activeModelName = activeModel.name;
                 currentModelName = activeModel.name;

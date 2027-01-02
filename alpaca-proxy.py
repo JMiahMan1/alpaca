@@ -10710,8 +10710,117 @@ class _WangpJobFailed(RuntimeError):
     """The job itself failed (model error, timeout, no media); not worth a retry."""
 
 
+#: Which WanGP model holds the card right now, and the last one that did. The
+#: monitor shows the active render as the loaded model while WanGP is running.
+active_wangp_model: str | None = None
+active_wangp_started_at: float | None = None
+last_wangp_model: str | None = None
+wangp_total_renders: int = 0
+
+
+def _mark_wangp_render_started(model_name: str) -> None:
+    global active_wangp_model, active_wangp_started_at, last_wangp_model, wangp_total_renders
+    active_wangp_model = model_name
+    active_wangp_started_at = time.time()
+    last_wangp_model = model_name
+    wangp_total_renders += 1
+
+
+def _mark_wangp_render_ended(model_name: str) -> None:
+    global active_wangp_model, active_wangp_started_at
+    if active_wangp_model == model_name:
+        active_wangp_model = None
+        active_wangp_started_at = None
+
+
+def wangp_runtime_state() -> dict[str, Any]:
+    """WanGP's reachability and the render currently holding the card, for /admin/runtime."""
+    return {
+        "enabled": wangp_backend.is_enabled(),
+        "online": wangp_backend.cached_available(),
+        "active_model": active_wangp_model,
+        "last_model": last_wangp_model,
+        "active_requests": 1 if active_wangp_model else 0,
+        "total_requests": wangp_total_renders,
+    }
+
+
+async def _all_engine_residents() -> list[dict]:
+    """Loaded/loading models on every configured engine, tagged with their ``_engine``.
+
+    Unlike ``_gpu_engine_residents`` this includes engines that hold their model
+    on the CPU (the vision engine when it runs there): a WanGP render takes the
+    machine to itself, so every language model is asked to leave first. Probes
+    are short and best-effort, like the GPU-only listing.
+    """
+    if client_httpx is None:
+        return []
+    result: list[dict] = []
+    for engine in VALID_ENGINES:
+        if not engine_is_configured(engine):
+            continue
+        try:
+            resp = await asyncio.wait_for(
+                client_httpx.get(
+                    router_models_url_for_engine(engine),
+                    headers=engine_headers(engine) or None,
+                    timeout=httpx.Timeout(2.0),
+                ),
+                timeout=5.0,
+            )
+            if resp.status_code != 200:
+                continue
+            data = resp.json().get("data") or []
+            result.extend(
+                dict(entry, _engine=engine)
+                for entry in data
+                if router_entry_status(entry) in ("loaded", "loading")
+            )
+        except Exception as exc:
+            logger.debug(f"No resident models readable from the {engine} engine: {exc}")
+    return result
+
+
+async def _evict_models_for_wangp() -> None:
+    """Unload every language model from its engine before a WanGP render.
+
+    Waits for each model's in-flight requests to finish first so a running chat
+    is never interrupted. A GPU model that refuses to leave the card gets its
+    engine restarted as a fallback; a CPU-only model (vision) is unloaded
+    directly, with no restart needed.
+    """
+    for _attempt in range(3):
+        residents = await _all_engine_residents()
+        if not residents:
+            return
+        for entry in residents:
+            engine, backend_model = entry.get("_engine") or ENGINE_MAIN, entry.get("id")
+            if not backend_model:
+                continue
+            await _wait_for_requests_to_finish(backend_model, PRIORITY_NORMAL)
+            before = await _get_gpu_vram_used_mib(engine=engine) if engine_uses_gpu(engine) else None
+            logger.info(f"Evicting {backend_model} from the {engine} engine before the WanGP render.")
+            try:
+                await post_router_model_action("unload", backend_model, engine=engine)
+                await record_model_unloaded_by_backend_id(backend_model)
+                if engine_uses_gpu(engine):
+                    await _wait_release_for_engine(engine, [backend_model], before)
+            except Exception as exc:
+                logger.warning(f"Could not unload {backend_model} before the WanGP render: {exc}")
+    left = await _all_engine_residents()
+    if any(engine_uses_gpu(entry.get("_engine") or ENGINE_MAIN) for entry in left):
+        logger.warning("A language model does not leave the cards before WanGP; its engine is restarted.")
+        await _evict_llama_vram()
+    else:
+        for entry in left:
+            logger.warning(
+                f"Language model {entry.get('id')} is still loaded on the {entry.get('_engine')} engine "
+                "before the WanGP render."
+            )
+
+
 async def _prepare_wangp_cards() -> None:
-    """Clear the render cards for WanGP: drain language models and any loaded picture model.
+    """Clear the render cards for WanGP: drain every language model and any loaded picture model.
 
     The caller holds ``sd_execution_lock`` (so no picture render runs beside this);
     ``make_on_the_cards`` runs this again after a voice interruption gave the cards
@@ -10723,7 +10832,7 @@ async def _prepare_wangp_cards() -> None:
     async with router_model_lock:
         pass
     async with backend_swap_lock:
-        await _clear_the_cards_of_language_models()
+        await _evict_models_for_wangp()
         await _leave_picture_server()
 
 
@@ -11144,29 +11253,34 @@ async def generate_videos(request: Request) -> JSONResponse:
             # loaded picture model unloaded) and lent back for a voice until the
             # render can run. A voice interruption cancels the WanGP job inside
             # the render helper before the request is attempted again.
-            await _to_the_end(_prepare_wangp_cards())
-            result_data = await make_on_the_cards(
-                _prepare_wangp_cards,
-                lambda: _generate_video_wangp(
-                    request_id,
-                    wangp_model_type,
-                    payload,
-                    prompt_text,
-                    segments,
-                    width,
-                    height,
-                    video_frames,
-                    fps,
-                    loras=wangp_loras,
-                    with_audio=with_audio,
-                    ephemeral=ephemeral,
-                    output_format=output_format,
-                    restore_profiles=restore_profiles,
-                    start_image_bytes=restore_start_bytes,
-                    cast=restore_cast,
-                ),
-                _leave_picture_server,
-            )
+            wangp_model_name = f"{wangp_backend.model_prefix()}{wangp_model_type}"
+            _mark_wangp_render_started(wangp_model_name)
+            try:
+                await _to_the_end(_prepare_wangp_cards())
+                result_data = await make_on_the_cards(
+                    _prepare_wangp_cards,
+                    lambda: _generate_video_wangp(
+                        request_id,
+                        wangp_model_type,
+                        payload,
+                        prompt_text,
+                        segments,
+                        width,
+                        height,
+                        video_frames,
+                        fps,
+                        loras=wangp_loras,
+                        with_audio=with_audio,
+                        ephemeral=ephemeral,
+                        output_format=output_format,
+                        restore_profiles=restore_profiles,
+                        start_image_bytes=restore_start_bytes,
+                        cast=restore_cast,
+                    ),
+                    _leave_picture_server,
+                )
+            finally:
+                _mark_wangp_render_ended(wangp_model_name)
             if result_data.get("data") and result_data["data"][0].get("mime"):
                 result_data["mime"] = result_data["data"][0]["mime"]
             return JSONResponse(content=result_data)
@@ -11645,6 +11759,7 @@ async def admin_sd_health():
         "online": True,
         "active_model": active_model,
         "last_model": last_model,
+        "wangp_active_model": active_wangp_model,
         "sd_server_healthy": sd_healthy,
         "queue_depth": 0,
         "vram_total_mb": total_vram,
@@ -12497,6 +12612,7 @@ async def admin_runtime():
     return {
         "home_model": HOME_MODEL,
         "cards_busy_with": cards_busy_with(),
+        "wangp": wangp_runtime_state(),
         "loaded_models": loaded,
         "loading_models": loading,
         "active_requests": active,
