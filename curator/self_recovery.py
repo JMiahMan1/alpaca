@@ -240,7 +240,7 @@ def _cancel_if_stopped(store: Store, job_id: str, event_type: str, payload: dict
     By default, only 'failed' and 'needs_human' states can be cancelled. Pass
     additional_states to also cancel jobs in those states (e.g., 'awaiting_review').
     """
-    state_clause = ", ".join(f"'{s}'" for s in ("failed", "needs_human",) + additional_states)
+    state_clause = ", ".join(f"'{s}'" for s in ("failed", "needs_human", *additional_states))
     cursor = store.execute(
         f"UPDATE jobs SET state='cancelled', updated_at=? WHERE id=? AND state IN ({state_clause})",
         (utc_now_iso(), job_id),
@@ -279,9 +279,8 @@ def close_finished_by_another(store: Store, *, alive: Callable[[dict[str, Any]],
         if stop and any(text in stop["reason"] for text in GENUINE_BLOCKER_REASONS):
             continue  # a person's call, not an idle failed job
         # For awaiting_review jobs: check if there's an active review lock
-        if str(job.get("state")) == "awaiting_review":
-            if _has_review_lock(store, job_id):
-                continue  # an active review is happening, do not cancel
+        if str(job.get("state")) == "awaiting_review" and _has_review_lock(store, job_id):
+            continue  # an active review is happening, do not cancel
         newer = store.fetchone(
             "SELECT id, state, title FROM jobs WHERE worktree=? AND id<>? AND created_at>?"
             " ORDER BY created_at DESC LIMIT 1",
