@@ -1078,6 +1078,7 @@ async def test_ensure_model_recovers_from_crash_for_large_models():
 
 @pytest.mark.asyncio
 async def test_restore_models_on_recovery_only_preloads_last(monkeypatch):
+    monkeypatch.setattr(alpaca_proxy, "HOME_MODEL", "")
     monkeypatch.setattr(alpaca_proxy, "DEFAULT_KEEP_ALIVE", "-1")
     alpaca_proxy.load_loaded_models_state = AsyncMock(
         return_value=["model-A:latest", "model-B:latest", "model-C:latest"]
@@ -5969,7 +5970,8 @@ class _StubIdentityRestore:
         self.starts = []
         self.restored = []
         self.identify_calls = []
-        self.identify_result = [{"box": [1, 2, 3, 4], "name": "Michele", "match": 0.7, "score": 0.9}]
+        self.identify_result = [{"box": [0, 0, 6, 6], "score": 0.99, "name": None, "match": 0.0}]
+        self._restore_enabled = True
 
     def build_reference_embeddings(self, groups, start_image_bytes=None):
         self.planned.append(list(groups))
@@ -5980,12 +5982,12 @@ class _StubIdentityRestore:
         self.restored.append((blob, keep_audio))
         return b"\x00\x00\x00 ftypisomrestored"
 
-    def restore_enabled(self):
-        return True
-
     def identify_faces(self, image, references, min_score=0.4, max_faces=8):
         self.identify_calls.append((image, dict(references), min_score, max_faces))
         return self.identify_result
+
+    def restore_enabled(self):
+        return self._restore_enabled
 
 
 def _mp4_blob():
@@ -6132,7 +6134,7 @@ def _vision_request(payload=None, *, fail_json=False):
 
 def _vision_stub(monkeypatch, *, enabled=True):
     stub = _StubIdentityRestore()
-    stub.restore_enabled = lambda: enabled
+    stub._restore_enabled = enabled
     monkeypatch.setattr(alpaca_proxy, "identity_restore", stub)
     return stub
 

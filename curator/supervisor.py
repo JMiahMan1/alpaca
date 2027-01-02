@@ -2430,7 +2430,7 @@ class Supervisor:
 
         reason = "; ".join(reasons)
         age_stop = any("age limit" in item or "attempt time limit" in item for item in reasons)
-        new_state = "failed"
+        new_state = "failed" if age_stop else "needs_human"
         logger = logging.getLogger(__name__)
         logger.warning("curator watchdog escalating job %s (%s): %s", job_id, state, reason)
         self.emit(

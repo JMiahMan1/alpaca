@@ -214,7 +214,7 @@ def test_watchdog_marks_stuck_running_job_needs_human(store, worktree, harness, 
     assert actions
     assert actions[0]["job_id"] == job_id
     job = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
-    assert job["state"] == "failed"
+    assert job["state"] == "needs_human"
     types = event_types(store, job_id)
     assert "JOB_WATCHDOG" in types
     assert "FAILED" in types
@@ -238,7 +238,7 @@ def test_watchdog_catches_requeue_loop(store, worktree, harness, tmp_path, monke
 
     assert any(a["job_id"] == job_id for a in actions)
     job = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
-    assert job["state"] == "failed"
+    assert job["state"] == "needs_human"
     reasons = next(e for e in store.events(job_id) if e["type"] == "FAILED")["payload"]["reasons"]
     assert any("requeued" in r for r in reasons)
 
@@ -348,7 +348,7 @@ def test_a_worker_that_is_active_is_not_stopped_for_being_quiet(
 
     assert bool(action) is stopped
     assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == (
-        "failed" if stopped else "running"
+        "needs_human" if stopped else "running"
     )
 
 
@@ -390,7 +390,7 @@ def test_watchdog_judges_a_model_by_its_own_failures(store, worktree, harness, t
     supervisor.watchdog_tick()
 
     state = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"]
-    assert state == ("failed" if stopped else "running")
+    assert state == ("needs_human" if stopped else "running")
 
 
 def test_a_refused_report_names_the_points_that_are_still_open():
@@ -446,7 +446,7 @@ def test_watchdog_stops_job_exceeding_total_runtime_even_with_commits(store, wor
     action = supervisor._watchdog_check_job(job, start + 700, watchdog_config_from_env())
 
     assert action is not None
-    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "failed"
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "needs_human"
     assert "total limit" in action["reason"]
     # Self-recovery stays autonomous (continues after cooldown) and immediately activates rethink mode.
     updated = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
@@ -476,7 +476,7 @@ def test_watchdog_stops_job_after_total_verification_failures_across_commits_and
     action = supervisor._watchdog_check_job(job, start + 120, watchdog_config_from_env())
 
     assert action is not None
-    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "failed"
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "needs_human"
     assert "across commits/models" in action["reason"]
     updated = store.fetchone("SELECT * FROM jobs WHERE id=?", (job_id,))
     decision = sr.decide(store, updated, start + 500, alive=lambda _j: False)
@@ -593,7 +593,7 @@ def test_verification_limit_still_trips_within_the_new_phase(
     action = supervisor._watchdog_check_job(job, start + 120, watchdog_config_from_env())
 
     assert action is not None
-    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "failed"
+    assert store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "needs_human"
     assert "across commits/models" in action["reason"]
 
 def test_watchdog_hard_failure_stops_worker_route_loop(
