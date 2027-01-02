@@ -3533,6 +3533,82 @@ def test_generate_video_quality_high_stitches_keyframe_segments(proxy_client, pr
     assert stitched["kwargs"]["keep_audio"] is True
 
 
+def test_generate_video_quality_high_composes_start_frame_from_face_profiles_only(
+    proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path
+):
+    """A couple scene with no scene photo composes its start frame from the saved faces."""
+    _dgl_route_setup(proxy, monkeypatch, tmp_path)
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+    mp4_b64 = base64.b64encode(fake_mp4).decode("ascii")
+    scripts: list[str] = []
+    uploads: list[str] = []
+    composed: dict = {}
+
+    _1px = (
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+
+    async def _fake_compose(sd_url, ref_images, prompt_text, width, height, *, face_profiles=None, composition_prompt=None):
+        composed["ref_images"] = list(ref_images)
+        composed["face_groups"] = [len(group) for group in (face_profiles or [])]
+        composed["prompt"] = prompt_text
+        return _1px
+
+    monkeypatch.setattr(proxy, "_compose_reference_start_frame", _fake_compose)
+
+    async def _fake_post(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        if url.endswith("/sdcpp/v1/media/upload"):
+            uploads.append(kwargs["params"]["name"])
+            resp.json.return_value = {"root": "input", "path": f"web-uploads/upload-{len(uploads)}.png"}
+        elif url.endswith("/sdcpp/v1/dgl/jobs"):
+            scripts.append(kwargs["json"]["source"])
+            resp.json.return_value = {"id": f"dgl-job-{len(scripts)}"}
+        else:
+            resp.json.return_value = {"data": [{"b64_json": mp4_b64}]}
+        return resp
+
+    async def _fake_get(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "status": "completed",
+            "result": {"media": [{"b64_json": mp4_b64, "mime_type": "video/mp4"}]},
+        }
+        return resp
+
+    client = MagicMock()
+    client.post = AsyncMock(side_effect=_fake_post)
+    client.get = AsyncMock(side_effect=_fake_get)
+    monkeypatch.setattr(proxy, "client_sd_httpx", client)
+
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "ltx-2.5-22b-distilled:q4_k_m",
+            "mode": "reference",
+            "quality": "high",
+            "prompt": "the couple dances in the kitchen",
+            "face_profiles": [[_1px], [_1px]],
+            "output_format": "video",
+            "ephemeral": True,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    # The start frame was composed from the two face groups alone.
+    assert composed["ref_images"] == []
+    assert composed["face_groups"] == [1, 1]
+    assert composed["prompt"] == "the couple dances in the kitchen"
+    # The composed still anchors the render as its first frame.
+    assert len(uploads) == 1
+    assert uploads[0] == "beloved-first.png"
+    assert len(scripts) == 1
+    assert re.search(r'(?m)^\s*first_frame_paths = \["input/web-uploads/upload-1\.png"\]$', scripts[0])
+    body = resp.json()
+    assert body["data"][0]["b64_json"]
+
+
 def test_generate_video_quality_draft_stays_native_vid_gen(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
     """quality=draft (or missing) keeps the single-stage /sdcpp/v1/vid_gen path and never calls DGL."""
     _dgl_route_setup(proxy, monkeypatch, tmp_path)

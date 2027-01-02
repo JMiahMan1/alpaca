@@ -10771,12 +10771,13 @@ async def generate_videos(request: Request) -> JSONResponse:
 
         # LTX-2.5 image-to-video uses init_image (and optional end_image), not ref_images.
         # For 1 ref photo -> direct init_image animation.
-        # For 2+ ref photos in reference mode -> composite them into one cohesive
-        # starting scene (people + places + things) via Qwen image-edit first so
-        # subjects appear together instead of morphing into each other.
+        # For any other reference set (scene photos, saved face profiles, or both)
+        # in reference mode -> composite them into one cohesive starting scene
+        # via Qwen image-edit first so subjects appear together instead of the
+        # model inventing people that were never in any photo.
         caller_mode = str(payload.get("mode") or "reference").strip().lower()
         composition_prompt = str(payload.get("composition_prompt") or "").strip() or None
-        if is_ltx and ref_images and not init_image and not keyframes:
+        if is_ltx and (ref_images or face_profiles) and not init_image and not keyframes:
             if caller_mode == "reference":
                 # Reference mode: build one coherent starting still from the
                 # reference photos (plus both spouse face profiles). A single
