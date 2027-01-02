@@ -127,6 +127,132 @@ def post_commit_no_report_worker(worktree: str) -> Any:
     return behavior
 
 
+def _git(worktree: str, *args: str) -> str:
+    import subprocess
+
+    result = subprocess.run(["git", *args], cwd=worktree, capture_output=True, text=True, check=True)
+    return result.stdout.strip()
+
+
+def test_worker_reset_to_base_records_no_commit_then_real_commit_detected(store, worktree, harness, tmp_path, monkeypatch):
+    """A reset to base is not a commit; the next real commit is still detected."""
+    monkeypatch.chdir(tmp_path)
+    base_sha = _git(worktree, "rev-parse", "HEAD")
+    clock = Clock()
+    job_id_holder: dict[str, str] = {}
+
+    def behavior(entry: Any, prompt: str, resume: bool, state: Any) -> ScriptedHandle:
+        def on_poll(polls: int) -> int | None:
+            if polls == 2:
+                commit_file(worktree, "wip.py", "print('wip')\n", "Curator: wip")
+                return None
+            if polls == 3:
+                # Worker resets back to the job's own base commit: HEAD changes
+                # but nothing was committed by the job just now.
+                _git(worktree, "reset", "--hard", base_sha)
+                return None
+            if polls == 4:
+                commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+                return None
+            if polls == 5:
+                sha = _git(worktree, "rev-parse", "HEAD")
+                write_worker_report(job_dir(tmp_path, job_id_holder["id"]), commit_sha=sha)
+                return 0
+            return None
+
+        return ScriptedHandle(on_poll)
+
+    supervisor = make_supervisor(store, harness, scripted_launcher([behavior]), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path), base_sha=base_sha)
+    job_id_holder["id"] = job_id
+    result = supervisor.run(job_id, selection(local_route_row(MODEL_A)))
+
+    assert result["status"] == "awaiting_review"
+    job = store.fetchone("SELECT state FROM jobs WHERE id=?", (job_id,))
+    assert job["state"] == "awaiting_review"
+    commit_events = [e for e in store.events(job_id) if e["type"] == "COMMIT"]
+    commit_shas = [e["payload"]["sha"] for e in commit_events]
+    assert base_sha not in commit_shas, "a reset to base must not be recorded as a job commit"
+    head_sha = _git(worktree, "rev-parse", "HEAD")
+    assert head_sha in commit_shas, "the real commit after the reset must be recorded"
+    assert not any(
+        e["type"] == "FAILED" and e["payload"].get("kind") == "base_sha_self_referencing"
+        for e in store.events(job_id)
+    )
+
+
+def test_stale_commit_event_naming_valid_base_does_not_fail_recovery(store, worktree, harness, tmp_path, monkeypatch):
+    """A stale/duplicate COMMIT event naming base must not condemn a valid ancestor base."""
+    monkeypatch.chdir(tmp_path)
+    base_sha = _git(worktree, "rev-parse", "HEAD")
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path), base_sha=base_sha)
+    # Prior attempt committed real work on top of base, then the (now fixed)
+    # emit site recorded a duplicate COMMIT for the base itself on a reset.
+    ahead_sha = commit_file(worktree, "wip.py", "print('wip')\n", "Curator: wip")
+    _git(worktree, "reset", "--hard", base_sha)
+    store.append_event(job_id, "COMMIT", {"worktree": worktree, "sha": ahead_sha, "subject": "Curator: wip"})
+    store.append_event(job_id, "COMMIT", {"worktree": worktree, "sha": base_sha, "subject": "base"})
+    job_id_holder: dict[str, str] = {"id": job_id}
+
+    def behavior(entry: Any, prompt: str, resume: bool, state: Any) -> ScriptedHandle:
+        def on_poll(polls: int) -> int | None:
+            if polls == 2:
+                sha = commit_file(worktree, "fix.py", "print('fixed')\n", "Curator: supervised fix")
+                write_worker_report(job_dir(tmp_path, job_id_holder["id"]), commit_sha=sha)
+                return 0
+            return None
+
+        return ScriptedHandle(on_poll)
+
+    supervisor.launcher = scripted_launcher([behavior])
+    result = supervisor.run(job_id, selection(local_route_row(MODEL_A)))
+
+    assert result["status"] == "awaiting_review"
+    assert not any(
+        e["type"] == "FAILED" and e["payload"].get("kind") == "base_sha_self_referencing"
+        for e in store.events(job_id)
+    )
+
+
+def test_self_referencing_base_commit_still_rejected(store, worktree, harness, tmp_path, monkeypatch):
+    """A recorded base that is the job's own commit with no pre-worker base still fails."""
+    monkeypatch.chdir(tmp_path)
+    _git(worktree, "rev-parse", "HEAD")
+    own_commit = commit_file(worktree, "worker.py", "print('worker')\n", "Curator: worker commit")
+    # Corrupt row: the recorded base IS the worker commit, with nothing before it.
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path), base_sha=own_commit)
+    store.append_event(job_id, "COMMIT", {"worktree": worktree, "sha": own_commit, "subject": "Curator: worker commit"})
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL_A)))
+
+    assert result["status"] == "failed"
+    failed = [e for e in store.events(job_id) if e["type"] == "FAILED"]
+    assert failed
+    assert failed[-1]["payload"]["kind"] == "base_sha_self_referencing"
+
+
+def test_missing_base_captured_from_own_commit_still_rejected(store, worktree, harness, tmp_path, monkeypatch):
+    """An empty legacy base captured from HEAD that is the job's own commit still fails."""
+    monkeypatch.chdir(tmp_path)
+    own_commit = commit_file(worktree, "worker.py", "print('worker')\n", "Curator: worker commit")
+    clock = Clock()
+    supervisor = make_supervisor(store, harness, scripted_launcher([]), clock)
+    job_id = create_job(supervisor, worktree, write_brief(tmp_path), base_sha=None)
+    store.execute("UPDATE jobs SET base_sha='' WHERE id=?", (job_id,))
+    store.append_event(job_id, "COMMIT", {"worktree": worktree, "sha": own_commit, "subject": "Curator: worker commit"})
+
+    result = supervisor.run(job_id, selection(local_route_row(MODEL_A)))
+
+    assert result["status"] == "failed"
+    failed = [e for e in store.events(job_id) if e["type"] == "FAILED"]
+    assert failed
+    assert failed[-1]["payload"]["kind"] == "base_sha_self_referencing"
+
+
 def test_verification_circuit_breaker_stops_after_threshold(store, worktree, harness, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("CURATOR_MAX_VERIFICATION_FAILURES", "1")

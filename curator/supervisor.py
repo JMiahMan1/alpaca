@@ -2849,10 +2849,27 @@ class Supervisor:
             base_sha = head_sha
             self.store.execute("UPDATE jobs SET base_sha=? WHERE id=?", (base_sha, job_id))
         elif base_sha in own_shas:
-            reason = f"base_sha {base_sha[:12]} is one of this job's own commits; it must predate the worker"
-            self._set_state(job_id, "failed")
-            self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "kind": "base_sha_self_referencing"})
-            return {"status": "failed", "reason": reason}
+            # A stale or duplicate COMMIT event naming the base commit (for
+            # example one recorded before the emit site skipped a reset to
+            # base) must not condemn a base that is a valid ancestor of HEAD
+            # with real commits after it. Reject only when nothing of this job
+            # sits after the base and HEAD has not moved past it either: that
+            # is a recorded base that really is one of this job's own commits,
+            # with no valid pre-worker base to fall back to.
+            git = self.git(worktree)
+            head_sha = (git.head() or "").strip()
+            has_commits_after = bool(
+                head_sha and head_sha != base_sha and git.is_ancestor(base_sha, head_sha)
+            )
+            if not has_commits_after:
+                has_commits_after = any(
+                    sha != base_sha and git.is_ancestor(base_sha, sha) for sha in own_shas
+                )
+            if not has_commits_after:
+                reason = f"base_sha {base_sha[:12]} is one of this job's own commits; it must predate the worker"
+                self._set_state(job_id, "failed")
+                self.emit(job_id, "FAILED", {"job_id": job_id, "reason": reason, "kind": "base_sha_self_referencing"})
+                return {"status": "failed", "reason": reason}
         job["base_sha"] = base_sha
         # Bug 2 pre-flight: fail clearly only when worktree has no resolvable HEAD.
         # Missing origin remote or merge-base is non-fatal: checks will fall back
@@ -4694,17 +4711,28 @@ class Supervisor:
                     return True, False
             head = self.git(worktree).head()
             if head and head != last_head:
-                subject = self._head_subject(worktree)
-                self.emit(
-                    job_id,
-                    "COMMIT",
-                    {"worktree": worktree, "sha": head, "subject": subject, "ahead_of_base": True},
-                    dedupe=f"commit:{job_id}:{head}",
+                git = self.git(worktree)
+                base_sha = str(job.get("base_sha") or "").strip()
+                # Only a genuine new job commit earns a COMMIT event. A worker
+                # that resets or checks out the job's own base (or anywhere not
+                # ahead of it) moved HEAD without committing: record nothing.
+                ahead_of_base = head != base_sha and (
+                    not base_sha or git.is_ancestor(base_sha, head)
                 )
+                if ahead_of_base:
+                    subject = self._head_subject(worktree)
+                    self.emit(
+                        job_id,
+                        "COMMIT",
+                        {"worktree": worktree, "sha": head, "subject": subject, "ahead_of_base": True},
+                        dedupe=f"commit:{job_id}:{head}",
+                    )
+                    idle_emitted = False
+                    last_progress = now
+                    last_commit_at = now
+                # Keep last_head in sync even when HEAD moved without a commit,
+                # so a later real commit is still detected.
                 last_head = head
-                idle_emitted = False
-                last_progress = now
-                last_commit_at = now
                 seen_fingerprints.add(_fp())
             mtime = self.git(worktree).newest_change_mtime(exclude=_excludes())
             if mtime is not None and mtime != last_mtime_seen:
