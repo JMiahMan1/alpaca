@@ -6178,3 +6178,64 @@ def test_vision_faces_unavailable_without_portrait_stack(monkeypatch):
     payload = {"image": base64.b64encode(b"photo-bytes").decode("ascii")}
     out = asyncio.run(alpaca_proxy.vision_faces(_vision_request(payload)))
     assert out.status_code == 503
+
+
+def _b64(raw: bytes) -> str:
+    return "data:application/octet-stream;base64," + base64.b64encode(raw).decode("ascii")
+
+
+def test_video_restore_returns_restored_clip(monkeypatch):
+    stub = _vision_stub(monkeypatch)
+    payload = {
+        "video": _b64(b"clip-bytes"),
+        "face_profiles": [[_b64(b"wife-a"), _b64(b"wife-b")], [_b64(b"husband-a")]],
+        "start_image": _b64(b"start-bytes"),
+    }
+    out = asyncio.run(alpaca_proxy.video_restore(_vision_request(payload)))
+    assert out.status_code == 200
+    assert out.media_type == "video/mp4"
+    assert out.body == b"\x00\x00\x00 ftypisomrestored"
+    assert stub.planned == [[[b"wife-a", b"wife-b"], [b"husband-a"]]]
+    assert stub.starts == [b"start-bytes"]
+    blob, keep_audio = stub.restored[0]
+    assert blob == b"clip-bytes"
+    assert keep_audio is True
+
+
+def test_video_restore_rejects_missing_video(monkeypatch):
+    _vision_stub(monkeypatch)
+    out = asyncio.run(alpaca_proxy.video_restore(_vision_request({"face_profiles": [[_b64(b"a")]]})))
+    assert out.status_code == 400
+
+
+def test_video_restore_rejects_bad_profiles(monkeypatch):
+    _vision_stub(monkeypatch)
+    payload = {"video": _b64(b"clip-bytes"), "face_profiles": "nope"}
+    out = asyncio.run(alpaca_proxy.video_restore(_vision_request(payload)))
+    assert out.status_code == 400
+    payload = {"video": _b64(b"clip-bytes"), "face_profiles": [[_b64(b"a")], [[]]]}
+    out = asyncio.run(alpaca_proxy.video_restore(_vision_request(payload)))
+    assert out.status_code == 400
+
+
+def test_video_restore_unavailable_without_portrait_stack(monkeypatch):
+    _vision_stub(monkeypatch, enabled=False)
+    payload = {"video": _b64(b"clip-bytes"), "face_profiles": [[_b64(b"a")]]}
+    out = asyncio.run(alpaca_proxy.video_restore(_vision_request(payload)))
+    assert out.status_code == 503
+
+
+def test_video_restore_reports_unusable_reference(monkeypatch):
+    stub = _vision_stub(monkeypatch)
+    stub.build_reference_embeddings = lambda groups, start_image_bytes=None: None
+    payload = {"video": _b64(b"clip-bytes"), "face_profiles": [[_b64(b"a")]]}
+    out = asyncio.run(alpaca_proxy.video_restore(_vision_request(payload)))
+    assert out.status_code == 422
+
+
+def test_video_restore_reports_no_restoration(monkeypatch):
+    stub = _vision_stub(monkeypatch)
+    stub.restore_video_bytes = lambda blob, refs, keep_audio=True: None
+    payload = {"video": _b64(b"clip-bytes"), "face_profiles": [[_b64(b"a")]]}
+    out = asyncio.run(alpaca_proxy.video_restore(_vision_request(payload)))
+    assert out.status_code == 422

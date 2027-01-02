@@ -495,7 +495,7 @@ def test_restore_frame_selective_leaves_confident_face(monkeypatch):
     ref[0] = 1.0
     swaps = []
 
-    def _fake_swap(target, k, ref_arg, color_strength=0.0, color_state=None):
+    def _fake_swap(target, k, ref_arg, color_strength=0.0, color_state=None, enhance_strength=None):
         swaps.append(color_strength)
         return target
 
@@ -568,6 +568,61 @@ def test_enhance_crop_missing_session_passthrough(monkeypatch):
     monkeypatch.setattr(identity_restore, "_enhancer", lambda: None)
     fake = np.full((128, 128, 3), 120, np.uint8)
     assert np.array_equal(identity_restore._enhance_crop(fake, 0.9), fake)
+
+
+def test_swap_one_hyperswap_uses_a_256_crop(monkeypatch):
+    """The 256-px swapper feeds a larger aligned crop and blob."""
+    calls = {}
+
+    class _FakeSwapSession:
+        def get_inputs(self):
+            return [type("I", (), {"name": "target"})(), type("I", (), {"name": "source"})()]
+
+        def get_outputs(self):
+            return [type("O", (), {"name": "out"})()]
+
+        def run(self, names, feeds):
+            calls["blob"] = feeds["target"].shape
+            calls["swap"] = True
+            return [np.zeros((1, 3, 256, 256), np.float32)]
+
+    emap = np.eye(512, dtype=np.float32)
+    monkeypatch.setattr(identity_restore, "_swapper_name", lambda: "hyperswap")
+    monkeypatch.setattr(identity_restore, "_swapper", lambda: _FakeSwapSession())
+    monkeypatch.setattr(identity_restore, "_emap", lambda: emap)
+    monkeypatch.setattr(identity_restore, "_enhance_strength", lambda: 0.0)
+    monkeypatch.setattr(identity_restore, "_enhance_crop", lambda crop, strength: crop)
+    target = np.zeros((300, 300, 3), np.uint8)
+    kps = np.full((5, 2), 100.0, np.float32)
+    identity_restore._swap_one(target, kps, np.eye(512, dtype=np.float32)[0], 0.0)
+    assert calls["swap"] is True
+    assert calls["blob"] == (1, 3, 256, 256)
+
+
+def test_swapper_name_env_and_default(monkeypatch):
+    monkeypatch.setenv("ALPACA_IDENTITY_SWAPPER", "hyperswap")
+    assert identity_restore._swapper_name() == "hyperswap"
+    monkeypatch.setenv("ALPACA_IDENTITY_SWAPPER", "inswapper")
+    assert identity_restore._swapper_name() == "inswapper"
+    monkeypatch.delenv("ALPACA_IDENTITY_SWAPPER", raising=False)
+    # No model directory in the unit environment: the original stays default.
+    monkeypatch.setattr(identity_restore, "_models_dir", lambda: None)
+    assert identity_restore._swapper_name() == "inswapper"
+
+
+def test_clip_enhance_strength_picks_close_up(monkeypatch):
+    monkeypatch.setenv("ALPACA_IDENTITY_ENHANCE_STRENGTH_CLOSE", "0.5")
+    monkeypatch.setenv("ALPACA_IDENTITY_ENHANCE_SPAN_CLOSE", "44")
+    wide = [_fake_det(np.array([[10, 40], [80, 40], [45, 80], [25, 100], [65, 100]], np.float32), 900)]
+    narrow = [_fake_det(np.array([[10, 20], [18, 20], [14, 26], [11, 30], [17, 30]], np.float32), 100)]
+    monkeypatch.setattr(identity_restore, "_detect_faces", lambda frame: wide)
+    frame = np.zeros((200, 200, 3), np.uint8)
+    assert identity_restore._clip_enhance_strength(frame) == 0.5
+    monkeypatch.setattr(identity_restore, "_detect_faces", lambda frame: narrow)
+    assert identity_restore._clip_enhance_strength(frame) is None
+    monkeypatch.setenv("ALPACA_IDENTITY_ENHANCE_STRENGTH_CLOSE", "0")
+    monkeypatch.setattr(identity_restore, "_detect_faces", lambda frame: wide)
+    assert identity_restore._clip_enhance_strength(frame) is None
 
 
 def test_swap_one_applies_enhancement(monkeypatch):
@@ -654,7 +709,7 @@ def test_restore_frame_smooths_landmarks_per_slot(monkeypatch):
     husband_kps = np.full((5, 2), 30.0, np.float32)
     seen = []
 
-    def _fake_swap(target, k, ref_arg, color_strength=0.0, color_state=None):
+    def _fake_swap(target, k, ref_arg, color_strength=0.0, color_state=None, enhance_strength=None):
         seen.append((k[0, 0], float(np.argmax(ref_arg))))
         return target
 
@@ -690,7 +745,7 @@ def test_restore_frame_anchors_color_per_slot(monkeypatch):
     husband_kps = np.full((5, 2), 30.0, np.float32)
     states = []
 
-    def _fake_swap(target, k, ref_arg, color_strength=0.0, color_state=None):
+    def _fake_swap(target, k, ref_arg, color_strength=0.0, color_state=None, enhance_strength=None):
         states.append(color_state)
         return target
 
@@ -879,7 +934,7 @@ def test_restore_frame_forces_opening_frames(monkeypatch):
     refs = [np.eye(512, dtype=np.float32)[0]]
     calls: list = []
 
-    def fake_swap(target, k, ref, color_strength=0.0, color_state=None):
+    def fake_swap(target, k, ref, color_strength=0.0, color_state=None, enhance_strength=None):
         calls.append(k)
         return target
 

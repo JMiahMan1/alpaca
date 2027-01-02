@@ -10258,6 +10258,56 @@ async def vision_faces(request: Request) -> JSONResponse:
     return JSONResponse({"faces": faces})
 
 
+@app.post("/video/restore")
+async def video_restore(request: Request) -> Response:
+    """Re-render the paired portrait regions of a finished clip.
+
+    A standalone callable module endpoint over the same restoration stack the
+    video pipeline uses inline.  Body: ``{"video": <data url or base64>,
+    "face_profiles": [[data url, ...], [data url, ...]], "start_image":
+    <data url, optional>, "keep_audio": bool}``.  Returns the restored MP4 as
+    ``video/mp4`` bytes, or JSON errors: 503 stack unavailable, 400 bad body,
+    422 restoration did not apply.  Runs on CPU only; minutes per clip.
+    """
+    if identity_restore is None or not identity_restore.restore_enabled():
+        return JSONResponse(status_code=503, content={"error": {"message": "Portrait stack unavailable."}})
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"error": {"message": "Invalid JSON body."}})
+    video_bytes = _decode_image_data(_normalize_media_data_url(payload.get("video") or ""))
+    if not video_bytes:
+        return JSONResponse(status_code=400, content={"error": {"message": "Missing video."}})
+    if len(video_bytes) > 512 * 1024 * 1024:
+        return JSONResponse(status_code=400, content={"error": {"message": "Video too large."}})
+    groups = payload.get("face_profiles")
+    if not isinstance(groups, list) or not (1 <= len(groups) <= 2):
+        return JSONResponse(status_code=400, content={"error": {"message": "Face profiles required."}})
+    decoded_groups: list[list[bytes]] = []
+    for group in groups:
+        if not isinstance(group, list) or not group:
+            return JSONResponse(status_code=400, content={"error": {"message": "Face profiles required."}})
+        images = [_decode_image_data(_normalize_media_data_url(img)) for img in group[:16]]
+        images = [img for img in images if img]
+        if not images:
+            return JSONResponse(status_code=400, content={"error": {"message": "Face profiles required."}})
+        decoded_groups.append(images)
+    start_bytes = None
+    if payload.get("start_image"):
+        start_bytes = _decode_image_data(_normalize_media_data_url(payload.get("start_image")))
+    refs = identity_restore.build_reference_embeddings(decoded_groups, start_image_bytes=start_bytes)
+    if not refs:
+        return JSONResponse(status_code=422, content={"error": {"message": "No usable portrait reference."}})
+    keep_audio = payload.get("keep_audio")
+    keep_audio = True if keep_audio is None else bool(keep_audio)
+    restored = await asyncio.to_thread(
+        identity_restore.restore_video_bytes, video_bytes, refs, keep_audio
+    )
+    if not restored:
+        return JSONResponse(status_code=422, content={"error": {"message": "Restoration did not apply."}})
+    return Response(content=restored, media_type="video/mp4")
+
+
 @app.post("/v1/videos/generations")
 async def generate_videos(request: Request) -> JSONResponse:
     """OpenAI-compatible video generations endpoint.

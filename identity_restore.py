@@ -59,6 +59,13 @@ _EXTRA_FILES = {
     "refiner": "2d106det.onnx",
 }
 
+#: Optional swapper weights, keyed by swapper choice. The 256-px model keeps
+#: facial structure truer on large close-up faces than the 128-px original.
+_SWAP_FILES = {
+    "inswapper": ("inswapper_128.onnx", 128),
+    "hyperswap": ("hyperswap_1a_256.onnx", 256),
+}
+
 #: Optional portrait detail restorers, keyed by model choice.
 _ENHANCE_FILES = {
     "gfpgan": "gfpgan_1.4.onnx",
@@ -187,6 +194,32 @@ def _enhance_model() -> str:
 
 def _enhance_strength() -> float:
     return _env_float("ALPACA_IDENTITY_ENHANCE_STRENGTH", 0.0)
+
+
+def _enhance_strength_close() -> float:
+    """Fixed strength for close-up scenes, chosen once per clip.
+
+    On large faces the detail restorer re-textures most of the visible
+    skin, which reads as artificial; a calmer strength keeps the close
+    look natural. Staying constant within a clip preserves temporal
+    stability.
+    """
+    return _env_float("ALPACA_IDENTITY_ENHANCE_STRENGTH_CLOSE", 0.0)
+
+
+def _enhance_span_close() -> float:
+    """Eye span in pixels above which a scene counts as close-up."""
+    return _env_float("ALPACA_IDENTITY_ENHANCE_SPAN_CLOSE", 44.0)
+
+
+def _swapper_name() -> str:
+    choice = os.environ.get("ALPACA_IDENTITY_SWAPPER", "auto").strip().lower()
+    if choice in _SWAP_FILES:
+        return choice
+    directory = _models_dir()
+    if directory is not None and (directory / _SWAP_FILES["hyperswap"][0]).is_file():
+        return "hyperswap"
+    return "inswapper"
 
 
 def _kps_alpha() -> float:
@@ -416,14 +449,19 @@ def _embedder():
 def _swapper():
     if _ort is None:
         return None
+    name = _swapper_name()
+    file_name = _SWAP_FILES.get(name, _SWAP_FILES["inswapper"])[0]
+    directory = _models_dir()
+    if directory is None or not (directory / file_name).is_file():
+        file_name = _SWAP_FILES["inswapper"][0]
 
     def build():
         return _ort.InferenceSession(
-            str(_models_dir() / _MODEL_FILES["swapper"]),
+            str(directory / file_name),
             providers=_providers(),
         )
 
-    return _cached("swapper", build)
+    return _cached(f"swapper:{name}", build)
 
 
 def _emap() -> np.ndarray:
@@ -1054,8 +1092,9 @@ def _swap_one(
     session = _swapper()
     if session is None:
         return target
-    aimg, matrix = norm_crop2(target, kps, 128)
-    blob = cv2.dnn.blobFromImage(aimg, 1.0 / 255.0, (128, 128), (0.0, 0.0, 0.0), swapRB=True)
+    size = 256 if _swapper_name() == "hyperswap" else 128
+    aimg, matrix = norm_crop2(target, kps, size)
+    blob = cv2.dnn.blobFromImage(aimg, 1.0 / 255.0, (size, size), (0.0, 0.0, 0.0), swapRB=True)
     latent = ref.reshape(1, -1) @ _emap()
     norm = float(np.linalg.norm(latent))
     if norm <= 0:
@@ -1143,12 +1182,40 @@ def _should_swap(confidence: float, ref_index: int, state: dict | None, force: b
     return swapping
 
 
+def _clip_enhance_strength(first_frame: np.ndarray) -> float | None:
+    """Pick the detail-restorer strength once for the whole clip.
+
+    A close-up scene (large eye spans on the opening frame) gets the calmer
+    close-up strength so large re-textured faces stay natural; everything
+    else keeps the configured default. Returning None leaves the default in
+    charge (feature off or the probe found no measurable face).
+    """
+    close = _enhance_strength_close()
+    if close <= 0.0:
+        return None
+    spans = []
+    try:
+        for face in _detect_faces(first_frame):
+            kps = face.get("kps")
+            if kps is None or len(kps) < 2:
+                continue
+            spans.append(float(np.linalg.norm(kps[0] - kps[1])))
+    except Exception:
+        return None
+    if not spans:
+        return None
+    if max(spans) >= _enhance_span_close():
+        return close
+    return None
+
+
 def _restore_frame(
     frame: np.ndarray,
     refs: list[np.ndarray],
     state: dict | None = None,
     color_strength: float = 0.0,
     frame_index: int | None = None,
+    enhance_strength: float | None = None,
 ) -> np.ndarray:
     faces = _detect_faces(frame)
     if not faces:
@@ -1177,7 +1244,7 @@ def _restore_frame(
             color_state = color_slots.setdefault(ref_index, {})
         else:
             color_state = None
-        out = _swap_one(out, kps, refs[ref_index], color_strength, color_state)
+        out = _swap_one(out, kps, refs[ref_index], color_strength, color_state, enhance_strength)
     return out
 
 
@@ -1235,12 +1302,21 @@ def restore_video_bytes(blob: bytes, refs: list[np.ndarray], keep_audio: bool = 
             failures = 0
             state: dict = {"swap": {}, "kps": {}, "color": {}, "votes": {}}
             color_strength = _color_strength()
-            frame_no = 0
+            ok, first_frame = cap.read()
+            if not ok:
+                return None
+            clip_enhance = _clip_enhance_strength(first_frame)
+            restored = _restore_frame(
+                first_frame, refs, state, color_strength, 0, enhance_strength=clip_enhance
+            )
+            frame_no = 1
             while True:
                 ok, frame = cap.read()
                 if not ok:
                     break
-                restored = _restore_frame(frame, refs, state, color_strength, frame_no)
+                restored = _restore_frame(
+                    frame, refs, state, color_strength, frame_no, enhance_strength=clip_enhance
+                )
                 frame_no += 1
                 try:
                     proc.stdin.write(restored.tobytes())
