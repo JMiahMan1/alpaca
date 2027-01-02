@@ -33,6 +33,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response, Streami
 from starlette.background import BackgroundTask
 
 import image_loras
+import wangp_backend
 
 try:  # Optional post-render portrait restoration; the proxy boots fine without it.
     import identity_restore
@@ -8186,9 +8187,86 @@ async def get_image_capabilities() -> JSONResponse:
     return JSONResponse(content={**caps, "native": True})
 
 
+_WANGP_LORA_NOTES_FILE = "wangp_loras.json"
+
+
+def _wangp_lora_notes() -> list[dict[str, Any]]:
+    """Curated public names for WanGP add-ons, from DATA_DIR/wangp_loras.json.
+
+    Only add-ons listed here with a discreet public name are offered to
+    clients; the render host's own file names never reach the app. The file is
+    an optional list (or ``{"loras": [...]}``) of objects with ``file`` (the
+    render host identifier) and ``name`` (the public name), plus optional
+    ``label``, ``about``, ``strength`` and ``words``.
+    """
+    path = Path(os.getenv("DATA_DIR", "data")) / _WANGP_LORA_NOTES_FILE
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    rows = raw.get("loras") if isinstance(raw, dict) else raw
+    notes: list[dict[str, Any]] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        file = str(row.get("file") or "").strip()
+        name = str(row.get("name") or "").strip()
+        if not file or not name:
+            continue
+        try:
+            strength = float(row.get("strength", 1.0))
+        except (TypeError, ValueError):
+            strength = 1.0
+        notes.append(
+            {
+                "file": file,
+                "name": name,
+                "label": str(row.get("label") or name.replace("_", " ")).strip(),
+                "about": str(row.get("about") or "").strip(),
+                "strength": strength,
+                "words": str(row.get("words") or "").strip(),
+            }
+        )
+    return notes
+
+
+def _wangp_lora_for(name: str) -> dict[str, Any] | None:
+    """The curated WanGP add-on matching a requested name (public or host id)."""
+    wanted = str(name or "").strip().casefold()
+    if not wanted:
+        return None
+    stem = wanted.removesuffix(".safetensors")
+    for note in _wangp_lora_notes():
+        if wanted == note["file"].casefold() or stem == note["name"].casefold():
+            return note
+    return None
+
+
 @app.get("/v1/images/loras")
 async def list_image_loras(model: str = "") -> JSONResponse:
     """The installed LoRAs and what each is for; with ``model``, whether it works with that one."""
+    if wangp_backend.match_video_model(model) is not None:
+        # WanGP keeps its own add-on library: sd-server LoRAs never apply to
+        # its models, and only curated entries with a discreet public name are
+        # offered (never the host's raw file names).
+        entries = [
+            {
+                "name": note["name"],
+                "label": note["label"],
+                "about": note["about"],
+                "models": [],
+                "strength": note["strength"],
+                "words": note["words"],
+                "with": [],
+                "change": "",
+                "video": True,
+                "beloved_only": False,
+                "fits": True,
+                "always_on": False,
+            }
+            for note in _wangp_lora_notes()
+        ]
+        return JSONResponse(content={"loras": entries, "most_at_once": image_loras.MOST_AT_ONCE})
     found = await asyncio.to_thread(image_loras.installed, lora_folder())
     own = image_model_loras(model) if model else []
     return JSONResponse(
@@ -10617,6 +10695,177 @@ async def video_restore(request: Request) -> Response:
     return Response(content=restored, media_type="video/mp4")
 
 
+#: One WanGP generation may take a while on a small card; this is a ceiling.
+_WANGP_JOB_TIMEOUT_S = float(os.getenv("WAN_GP_JOB_TIMEOUT_S", "5400"))
+
+_KEYFRAME_BRIDGE_CUE = (
+    "Smooth, realistic continuous motion bridging naturally from the opening frame "
+    "to the closing frame, preserving subject identity, anatomy, lighting, and "
+    "background without warping or sudden jumps."
+)
+
+
+class _WangpJobFailed(RuntimeError):
+    """The job itself failed (model error, timeout, no media); not worth a retry."""
+
+
+async def _prepare_wangp_cards() -> None:
+    """Clear the render cards for WanGP: drain language models and any loaded picture model.
+
+    The caller holds ``sd_execution_lock`` (so no picture render runs beside this);
+    ``make_on_the_cards`` runs this again after a voice interruption gave the cards
+    away. ``_leave_picture_server`` frees VRAM if an image/video model is still
+    resident from an earlier render.
+    """
+    if PROXY_CO_RESIDENT_SD:
+        return
+    async with router_model_lock:
+        pass
+    async with backend_swap_lock:
+        await _clear_the_cards_of_language_models()
+        await _leave_picture_server()
+
+
+async def _generate_video_wangp(
+    request_id: str,
+    model_type: str,
+    payload: dict[str, Any],
+    prompt_text: str,
+    segments: list[dict[str, Any]],
+    width: int,
+    height: int,
+    video_frames: int,
+    fps: int,
+    *,
+    loras: list[dict[str, Any]] | None,
+    with_audio: bool,
+    ephemeral: bool,
+    output_format: str,
+    restore_profiles: list[list[bytes]] | None,
+    start_image_bytes: bytes | None,
+    cast: str | None,
+) -> dict[str, Any]:
+    """Render the video through the WanGP service and return the standard result.
+
+    Every adjacent keyframe pair is one start-to-end-frame segment, exactly like
+    the sd-server high path: a coherent seed spans the segments, each segment is
+    one WanGP job, and progress flows into the request registry so the monitor
+    shows the render the same way it shows any other.
+    """
+    seed = payload.get("seed")
+    if len(segments) > 1 and seed in (None, ""):
+        seed = int(uuid.uuid4().int & 0x7FFFFFFF)
+
+    async def _upload_frame(role: str, data_url: str | None) -> str | None:
+        if not data_url:
+            return None
+        raw = _decode_image_data(_normalize_media_data_url(data_url))
+        if not raw:
+            raise HTTPException(status_code=400, detail=f"Could not read the {role} frame.")
+        suffix, _mime = _guess_container(raw)
+        name = f"{role}-{uuid.uuid4().hex[:8]}{suffix}"
+        return await wangp_backend.upload_media(name, raw)
+
+    async def _cancel_quietly(job_id: str) -> None:
+        if not job_id:
+            return
+        with suppress(Exception):
+            await asyncio.wait_for(wangp_backend.cancel_job(job_id), timeout=5.0)
+
+    async def _one_take(segment: dict[str, Any], seg_index: int) -> list[dict[str, Any]]:
+        seg_prompt = prompt_text
+        if segment.get("init_image") and segment.get("end_image"):
+            seg_prompt = f"{seg_prompt}. {_KEYFRAME_BRIDGE_CUE}" if seg_prompt else _KEYFRAME_BRIDGE_CUE
+        last_line = ""
+        for attempt in range(_TAKE_MAX_RETRIES + 1):
+            job_id = ""
+            try:
+                start_path = await _upload_frame("start", segment.get("init_image"))
+                end_path = await _upload_frame("end", segment.get("end_image"))
+                settings = wangp_backend.build_video_settings(
+                    model_type, seg_prompt, start_path, end_path,
+                    width, height, video_frames, seed, loras,
+                )
+                # The retry key is unique per attempt: a lost take is really
+                # submitted again, while a retried request on the same attempt
+                # still finds the job it already queued.
+                attempt_key = f"{request_id}-{seg_index}" + (f"-r{attempt}" if attempt else "")
+                job_id = await wangp_backend.submit_video_job(settings, attempt_key)
+                deadline = time.monotonic() + _WANGP_JOB_TIMEOUT_S
+                while True:
+                    if time.monotonic() >= deadline:
+                        raise _WangpJobFailed("WanGP render timed out.")
+                    state = await wangp_backend.job_state(job_id)
+                    line = wangp_backend.progress_line(state)
+                    if line and line != last_line:
+                        last_line = line
+                        update_active_request_progress(request_id, response_chunk=f"[WanGP] {line}\n")
+                    if state.get("done"):
+                        message = wangp_backend.job_error(state)
+                        if message:
+                            raise _WangpJobFailed(message)
+                        items = await wangp_backend.fetch_result_media(state)
+                        if not items:
+                            raise _WangpJobFailed("WanGP finished without media.")
+                        return items
+            except (wangp_backend.WangpUnavailable, httpx.TransportError) as exc:
+                await _cancel_quietly(job_id)
+                if attempt >= _TAKE_MAX_RETRIES:
+                    raise HTTPException(
+                        status_code=503, detail=f"WanGP render could not be run: {exc}"
+                    ) from exc
+                logger.warning(
+                    "WanGP take lost (%s); trying it again (%d of %d).",
+                    exc.__class__.__name__, attempt + 1, _TAKE_MAX_RETRIES,
+                )
+                await asyncio.sleep(_TAKE_RETRY_PAUSE_S)
+            except asyncio.CancelledError:
+                # The client went away or a voice needs the cards: stop the render on WanGP
+                # too so it does not draw on for nobody.
+                await _cancel_quietly(job_id)
+                raise
+            except (_WangpJobFailed, wangp_backend.WangpError) as exc:
+                await _cancel_quietly(job_id)
+                raise HTTPException(status_code=502, detail=f"WanGP render failed: {exc}") from exc
+        raise HTTPException(status_code=502, detail="WanGP render failed")
+
+    takes = [await _one_take(segment, seg_index) for seg_index, segment in enumerate(segments)]
+    wangp_model_name = f"{wangp_backend.model_prefix()}{model_type}"
+    if len(takes) == 1:
+        items = await asyncio.to_thread(
+            _persist_take_items,
+            takes[0],
+            wangp_model_name,
+            output_format,
+            keep_audio=with_audio,
+            ephemeral=ephemeral,
+            fps=fps,
+            restore_profiles=restore_profiles,
+            start_image_bytes=start_image_bytes,
+            cast=cast,
+        )
+        result_data = {
+            "id": f"wangp-{uuid.uuid4().hex[:8]}",
+            "object": "video",
+            "model": wangp_model_name,
+            "data": items,
+        }
+    else:
+        result_data = await asyncio.to_thread(
+            _stitch_takes,
+            [(items, {}) for items in takes],
+            wangp_model_name,
+            output_format,
+            fps,
+            ephemeral=ephemeral,
+            keep_audio=with_audio,
+            restore_profiles=restore_profiles,
+            start_image_bytes=start_image_bytes,
+            cast=cast,
+        )
+    return result_data
+
+
 @app.post("/v1/videos/generations")
 async def generate_videos(request: Request) -> JSONResponse:
     """OpenAI-compatible video generations endpoint.
@@ -10659,6 +10908,12 @@ async def generate_videos(request: Request) -> JSONResponse:
     # must not widen to other truthy words a client might happen to send.
     is_beloved = str(request.headers.get("X-Beloved-Request", "") or "").strip().lower() in ("1", "true")
 
+    # WanGP is a generic Alpaca video offering: its models answer any video
+    # request by name (including ones the Beloved app makes), show up in the
+    # catalog and the Request Monitor like every other backend. No default
+    # changes: whichever model the caller names is the one that renders.
+    wangp_model_type = wangp_backend.match_video_model(requested_model)
+
     # Optional post-render portrait restoration: only for gated requests that
     # supplied both saved portrait groups, and only when the proxy host has
     # the optional models. Image bytes are decoded once, up front.
@@ -10676,14 +10931,57 @@ async def generate_videos(request: Request) -> JSONResponse:
         if len(decoded_groups) == 2:
             restore_profiles = decoded_groups
 
-    try:
-        # Capture LoRA list for video generation
-        loras = settle_loras(payload, requested_model, is_video=True, is_beloved=is_beloved)
-    except ValueError as exc:
-        detail = str(exc)
-        if "beloved" in detail.lower():
-            raise HTTPException(status_code=403, detail=detail) from exc
-        raise HTTPException(status_code=400, detail=detail) from exc
+    wangp_loras: list[dict[str, Any]] | None = None
+    if wangp_model_type is not None:
+        # WanGP keeps its own LoRA library, so the request's names and
+        # strengths pass through instead of being settled against the
+        # sd-server catalog; the service validates the names it does not have.
+        asked = payload.pop("lora", None)
+        pairs: list[tuple[str, Any]] = []
+        if not (isinstance(asked, str) and asked.strip().lower() == "none"):
+            try:
+                pairs = image_loras.requested(asked)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        parsed: list[dict[str, Any]] = []
+        for name, strength in pairs:
+            requested_lora = str(name or "").strip()
+            if not requested_lora:
+                continue
+            curated = _wangp_lora_for(requested_lora)
+            if curated is not None:
+                cleaned = curated["file"]
+                public = curated["name"]
+                if strength in (None, ""):
+                    strength = curated.get("strength")
+            else:
+                cleaned = requested_lora
+                # WanGP resolves add-ons from its own folder, so a bare identifier is
+                # completed with the file extension it expects and paths are refused.
+                if "\\" in cleaned or "/" in cleaned or ".." in cleaned or cleaned.lower().startswith("file:"):
+                    raise HTTPException(status_code=400, detail=f"LoRA name is not valid: {name}")
+                if not cleaned.lower().endswith(".safetensors"):
+                    cleaned = f"{cleaned}.safetensors"
+                public = cleaned
+            if strength in (None, ""):
+                parsed.append({"name": cleaned})
+                continue
+            try:
+                parsed.append({"name": cleaned, "weight": float(strength)})
+            except (TypeError, ValueError):
+                raise HTTPException(
+                    status_code=400, detail=f"The strength of {public} must be a number."
+                ) from None
+        wangp_loras = parsed or None
+    else:
+        try:
+            # Capture LoRA list for video generation
+            loras = settle_loras(payload, requested_model, is_video=True, is_beloved=is_beloved)
+        except ValueError as exc:
+            detail = str(exc)
+            if "beloved" in detail.lower():
+                raise HTTPException(status_code=403, detail=detail) from exc
+            raise HTTPException(status_code=400, detail=detail) from exc
 
     video_defaults, is_ltx = _video_profile_info(requested_model)
 
@@ -10777,7 +11075,7 @@ async def generate_videos(request: Request) -> JSONResponse:
         # model inventing people that were never in any photo.
         caller_mode = str(payload.get("mode") or "reference").strip().lower()
         composition_prompt = str(payload.get("composition_prompt") or "").strip() or None
-        if is_ltx and (ref_images or face_profiles) and not init_image and not keyframes:
+        if (is_ltx or wangp_model_type is not None) and (ref_images or face_profiles) and not init_image and not keyframes:
             if caller_mode == "reference":
                 # Reference mode: build one coherent starting still from the
                 # reference photos (plus both spouse face profiles). A single
@@ -10798,8 +11096,6 @@ async def generate_videos(request: Request) -> JSONResponse:
                 # may use keyframes.
                 keyframes = list(ref_images)
             ref_images = []
-
-        await _to_the_end(ensure_sd_model_loaded(requested_model))
 
         # Plan stitch segments before deriving per-segment frames so total
         # duration_seconds is divided across segments instead of multiplying it.
@@ -10841,11 +11137,41 @@ async def generate_videos(request: Request) -> JSONResponse:
         restore_cast = str(payload.get("scene_cast") or "").strip().lower()
         if restore_cast not in ("auto", "solo1", "solo2", "couple"):
             restore_cast = None
-        _KEYFRAME_BRIDGE_CUE = (
-            "Smooth, realistic continuous motion bridging naturally from the opening frame "
-            "to the closing frame, preserving subject identity, anatomy, lighting, and "
-            "background without warping or sudden jumps."
-        )
+        if wangp_model_type is not None:
+            # WanGP is a render backend beside sd-server and follows the same card
+            # rules: the cards are drained first (language models evicted, any
+            # loaded picture model unloaded) and lent back for a voice until the
+            # render can run. A voice interruption cancels the WanGP job inside
+            # the render helper before the request is attempted again.
+            await _to_the_end(_prepare_wangp_cards())
+            result_data = await make_on_the_cards(
+                _prepare_wangp_cards,
+                lambda: _generate_video_wangp(
+                    request_id,
+                    wangp_model_type,
+                    payload,
+                    prompt_text,
+                    segments,
+                    width,
+                    height,
+                    video_frames,
+                    fps,
+                    loras=wangp_loras,
+                    with_audio=with_audio,
+                    ephemeral=ephemeral,
+                    output_format=output_format,
+                    restore_profiles=restore_profiles,
+                    start_image_bytes=restore_start_bytes,
+                    cast=restore_cast,
+                ),
+                _leave_picture_server,
+            )
+            if result_data.get("data") and result_data["data"][0].get("mime"):
+                result_data["mime"] = result_data["data"][0]["mime"]
+            return JSONResponse(content=result_data)
+
+        await _to_the_end(ensure_sd_model_loaded(requested_model))
+
         if quality == "high":
             # Every adjacent keyframe pair is one first-to-last-frame segment;
             # a single init/end pair is the same loop with one iteration. One
@@ -11165,20 +11491,30 @@ async def list_video_models() -> JSONResponse:
         return [{"id": name, "object": "model", "owned_by": "alpaca"} for name in names]
 
     sd_url = os.getenv("SD_SERVER_URL", "http://localhost:8081")
+    # WanGP models ride the same catalog under their backend prefix; the
+    # service is optional, so a dead or disabled WanGP just leaves them out.
+    wangp_entries: list[dict[str, Any]] = []
+    if await wangp_backend.available():
+        try:
+            wangp_entries = await wangp_backend.video_catalog()
+        except wangp_backend.WangpError as exc:
+            logger.debug("WanGP catalog unavailable: %s", exc.__class__.__name__)
     if client_sd_httpx:
         try:
             resp = await client_sd_httpx.get(f"{sd_url}/sdcpp/v1/capabilities", timeout=3.0)
             if resp.status_code == 200:
                 body = resp.json()
                 if isinstance(body, dict) and isinstance(body.get("data"), list) and body["data"]:
+                    if wangp_entries:
+                        return JSONResponse(content={**body, "data": body["data"] + wangp_entries})
                     return JSONResponse(content=body)
-                entries = _video_entries()
+                entries = _video_entries() + wangp_entries
                 if isinstance(body, dict):
                     return JSONResponse(content={**body, "data": entries})
                 return JSONResponse(content={"data": entries})
         except Exception as e:
             logger.debug(f"Failed to fetch video models from sd-server: {e!r}")
-    return JSONResponse(content={"data": _video_entries()})
+    return JSONResponse(content={"data": _video_entries() + wangp_entries})
 
 
 # --------------------------------------------------------------------------- video capabilities

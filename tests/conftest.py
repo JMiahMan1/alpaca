@@ -132,6 +132,29 @@ def party_devices_ready(request: pytest.FixtureRequest, monkeypatch: pytest.Monk
 
 
 @pytest.fixture(autouse=True)
+def wangp_backend_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The WanGP render host is a separate service; tests never reach a real one.
+
+    Tests that exercise the WanGP path replace these two with fakes of their own.
+    """
+    module = sys.modules.get("wangp_backend")
+    if module is None:
+        try:
+            import wangp_backend as module
+        except ImportError:
+            return
+
+    async def _off():
+        return False
+
+    async def _none():
+        return []
+
+    monkeypatch.setattr(module, "available", _off)
+    monkeypatch.setattr(module, "video_catalog", _none)
+
+
+@pytest.fixture(autouse=True)
 def ai_plays_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Computer players pace themselves for people watching; tests play at once
     (they pace only when a test puts a TV on the room)."""

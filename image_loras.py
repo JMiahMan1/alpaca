@@ -103,6 +103,11 @@ def _asked(value: Any) -> list[tuple[str, Any]]:
     return asked
 
 
+def requested(value: Any) -> list[tuple[str, Any]]:
+    """The (name, strength) pairs a request asks for, for engines that keep their own LoRA library."""
+    return _asked(value)
+
+
 def choose(value: Any, folder: Path, model: str, is_video: bool = False, is_beloved: bool = False) -> list[dict[str, Any]]:
     """The add-ons a request asks for, each with its ``strength``. ValueError says what is wrong with it."""
     there = {lora["name"]: lora for lora in installed(folder)}

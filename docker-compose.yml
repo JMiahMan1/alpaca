@@ -297,6 +297,7 @@ services:
       - ./face_swap.py:/app/face_swap.py:ro
       - ./image_loras.py:/app/image_loras.py:ro
       - ./identity_restore.py:/app/identity_restore.py:ro
+      - ./wangp_backend.py:/app/wangp_backend.py:ro
       - ./data:/app/data
     environment:
       TZ: ${TZ:-UTC}  # host zone from .env, so timestamps are local, not UTC

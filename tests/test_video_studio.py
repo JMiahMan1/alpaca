@@ -15,6 +15,7 @@ not installed (pytest.importorskip).
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import importlib.util
 import json
@@ -3716,6 +3717,535 @@ def test_generate_video_quality_high_dgl_endpoint_missing_returns_502(
     assert "DGL" in detail or "dgl" in detail.lower()
     assert "404" not in detail  # actionable message, not a raw status leak
     assert not any(c[0].endswith("/sdcpp/v1/jobs/") for c in calls)
+
+
+# ---------------------------------------------------------------------------
+# 3e. WanGP render host (generic Alpaca video backend via its MCP service)
+# ---------------------------------------------------------------------------
+
+_WANGP_PNG = (
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+_WANGP_MP4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+_WANGP_MP4_B64 = base64.b64encode(_WANGP_MP4).decode("ascii")
+
+
+def _wangp_png(color: tuple[int, int, int]) -> str:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (2, 2), color).save(buf, "PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _wangp_stub(proxy, monkeypatch, tmp_path, *, states=None, submit_error=None):
+    """Replace the WanGP backend with an in-memory double; returns the recorded calls."""
+    import wangp_backend
+
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir(exist_ok=True)
+    monkeypatch.setattr(proxy, "video_clips_dir", lambda: clips_dir)
+    monkeypatch.setattr(proxy, "_TAKE_RETRY_PAUSE_S", 0.0)
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+
+    record: dict = {
+        "uploads": [],
+        "submits": [],
+        "cancels": [],
+        "progress": [],
+        "prepared": 0,
+        "prepared_at_submit": [],
+        "clips_dir": clips_dir,
+    }
+
+    async def _prepare_cards():
+        record["prepared"] += 1
+
+    async def _upload_media(filename, blob):
+        record["uploads"].append((filename, blob))
+        return f"@documents/uploads/x/{filename}"
+
+    async def _submit(settings, request_id):
+        record["submits"].append((settings, request_id))
+        record["prepared_at_submit"].append(record["prepared"])
+        if submit_error is not None:
+            raise submit_error
+        return f"job-{len(record['submits'])}"
+
+    remaining = list(states or [])
+
+    async def _job_state(job_id, wait_s=None):
+        state = remaining.pop(0) if remaining else {"done": True, "result": {"success": True}}
+        if isinstance(state, Exception):
+            raise state
+        return {"job_id": job_id, **state}
+
+    async def _fetch(state):
+        if not (state.get("result") or {}).get("success"):
+            return []
+        return [{"b64_json": _WANGP_MP4_B64, "mime": "video/mp4", "output_format": "video"}]
+
+    async def _cancel(job_id):
+        record["cancels"].append(job_id)
+
+    monkeypatch.setattr(proxy, "_prepare_wangp_cards", _prepare_cards)
+    # make_on_the_cards listens on this event; each test gets its own so it binds
+    # to that test's request loop instead of the loop of the previous test.
+    monkeypatch.setattr(proxy, "_voice_heard", asyncio.Event())
+    monkeypatch.setattr(wangp_backend, "upload_media", _upload_media)
+    monkeypatch.setattr(wangp_backend, "submit_video_job", _submit)
+    monkeypatch.setattr(wangp_backend, "job_state", _job_state)
+    monkeypatch.setattr(wangp_backend, "fetch_result_media", _fetch)
+    monkeypatch.setattr(wangp_backend, "cancel_job", _cancel)
+    monkeypatch.setattr(
+        proxy,
+        "update_active_request_progress",
+        lambda _rid, **kw: record["progress"].append(kw.get("response_chunk", "")),
+    )
+    return record
+
+
+def test_generate_video_wangp_model_renders_through_service(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    """A wangp/ model is driven through the WanGP service, tracked in the monitor, and stored."""
+    calls = _wangp_stub(
+        proxy,
+        monkeypatch,
+        tmp_path,
+        states=[
+            {"done": False, "progress": {"phase": "sampling", "status": "Sampling step 5/20"}},
+            {"done": True, "result": {"success": True, "gallery_items": [{"media_id": "video:1"}]}},
+        ],
+    )
+    loaded: list[str] = []
+
+    async def _ensure(model):
+        loaded.append(model)
+
+    monkeypatch.setattr(proxy, "ensure_sd_model_loaded", _ensure)
+
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "wangp/i2v_2_2",
+            "prompt": "she turns toward the window",
+            "init_image": _WANGP_PNG,
+            "seed": 1234,
+            "fps": 16,
+            "frames": 33,
+            "size": "832x480",
+            "with_audio": True,
+            "output_format": "video",
+            "ephemeral": False,
+            "lora": ["motion-addon:0.7"],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["model"] == "wangp/i2v_2_2"
+    assert body["data"][0]["b64_json"] == _WANGP_MP4_B64
+    # sd-server is never asked to load anything for a WanGP render.
+    assert loaded == []
+    # The cards were drained through the proxy's arbitration before submitting.
+    assert calls["prepared"] == 1
+    assert calls["prepared_at_submit"] == [1]
+    # The start frame was uploaded as a file the service can read.
+    assert len(calls["uploads"]) == 1
+    assert calls["uploads"][0][1] == base64.b64decode(_WANGP_PNG.split(",", 1)[1])
+    # Settings carry the generic request's shape.
+    settings, request_key = calls["submits"][0]
+    assert settings["model_type"] == "i2v_2_2"
+    assert settings["prompt"] == "she turns toward the window"
+    assert settings["resolution"] == "832x480"
+    assert settings["video_length"] == 33
+    assert settings["seed"] == 1234
+    assert settings["image_prompt_type"] == "S"
+    assert settings["image_start"].startswith("@documents/uploads/")
+    assert "image_end" not in settings
+    assert settings["activated_loras"] == ["motion-addon.safetensors"]
+    assert settings["loras_multipliers"] == "0.7"
+    assert request_key.endswith("-0")
+    # Progress lines reach the request registry the monitor reads.
+    assert any("Sampling step 5/20" in chunk for chunk in calls["progress"])
+    # The monitor saw the WanGP model and the finished request.
+    assert proxy.register_active_request.call_args.args[1] == "wangp/i2v_2_2"
+    assert proxy.complete_active_request.called
+    # A non-ephemeral render lands in the clip store.
+    assert len(list(calls["clips_dir"].iterdir())) == 1
+    assert not proxy.sd_execution_lock.locked()
+
+
+def test_generate_video_wangp_keyframes_stitch_segments(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    """Ordered keyframes become adjacent start/end WanGP segments with one shared seed."""
+    calls = _wangp_stub(proxy, monkeypatch, tmp_path)
+    stitched: dict = {}
+
+    def _fake_stitch(takes, model, output_format, fps, **kwargs):
+        stitched["takes"] = takes
+        stitched["model"] = model
+        return {
+            "id": "stitched",
+            "object": "video",
+            "model": model,
+            "data": [{"b64_json": _WANGP_MP4_B64, "mime": "video/mp4", "output_format": "video"}],
+        }
+
+    monkeypatch.setattr(proxy, "_stitch_takes", _fake_stitch)
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "wangp/i2v_2_2",
+            "mode": "keyframes",
+            "prompt": "she turns toward the light",
+            "keyframes": [_wangp_png((255, 0, 0)), _wangp_png((255, 0, 0)), _wangp_png((0, 0, 255))],
+            "frames": 65,
+            "duration_seconds": 4,
+            "fps": 16,
+            "output_format": "video",
+            "ephemeral": True,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert len(calls["submits"]) == 2
+    first, second = calls["submits"]
+    for settings, _key in (first, second):
+        assert settings["image_prompt_type"] == "SE"
+        assert "Smooth, realistic continuous motion" in settings["prompt"]
+        # 65 frames over two segments is 33 per take, not 65 each.
+        assert settings["video_length"] == 33
+    assert first[0]["image_start"] != second[0]["image_start"]
+    assert first[0]["image_end"] and second[0]["image_end"]
+    # Four uploads: keyframes 1,2 for the first pair and 2,3 for the second pair.
+    assert len(calls["uploads"]) == 4
+    assert calls["uploads"][1][1] == calls["uploads"][2][1]
+    assert first[0]["seed"] == second[0]["seed"]
+    assert first[1].endswith("-0") and second[1].endswith("-1")
+    assert stitched["model"] == "wangp/i2v_2_2"
+    assert len(stitched["takes"]) == 2
+
+
+def test_generate_video_wangp_job_failure_is_502_and_cancels(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    calls = _wangp_stub(
+        proxy,
+        monkeypatch,
+        tmp_path,
+        states=[{"done": True, "result": {"success": False, "errors": [{"message": "CUDA out of memory"}]}}],
+    )
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "wangp/i2v_2_2", "prompt": "x", "init_image": _WANGP_PNG},
+    )
+    assert resp.status_code == 502
+    assert "CUDA out of memory" in resp.json()["detail"]
+    assert calls["cancels"] == ["job-1"]
+    assert proxy.complete_active_request.called
+
+
+def test_generate_video_wangp_unavailable_retries_then_503(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    import wangp_backend
+
+    monkeypatch.setattr(proxy, "_TAKE_MAX_RETRIES", 1)
+    calls = _wangp_stub(
+        proxy, monkeypatch, tmp_path, submit_error=wangp_backend.WangpUnavailable("WanGP is not reachable")
+    )
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "wangp/i2v_2_2", "prompt": "x", "init_image": _WANGP_PNG},
+    )
+    assert resp.status_code == 503
+    assert "WanGP is not reachable" in resp.json()["detail"]
+    # Both attempts submitted under distinct retry keys.
+    assert len(calls["submits"]) == 2
+    assert calls["submits"][0][1].endswith("-0")
+    assert calls["submits"][1][1].endswith("-0-r1")
+
+
+def test_generate_video_wangp_lost_take_resubmits_new_request_key(
+    proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path
+):
+    import wangp_backend
+
+    calls = _wangp_stub(
+        proxy,
+        monkeypatch,
+        tmp_path,
+        states=[wangp_backend.WangpUnavailable("WanGP restarted before this render finished.")],
+    )
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "wangp/i2v_2_2", "prompt": "x", "init_image": _WANGP_PNG, "with_audio": True},
+    )
+    assert resp.status_code == 200, resp.text
+    assert calls["submits"][0][1].endswith("-0")
+    assert calls["submits"][1][1].endswith("-0-r1")
+    assert calls["cancels"] == ["job-1"]
+
+
+def test_generate_video_wangp_timeout_is_502_and_cancels(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    monkeypatch.setattr(proxy, "_WANGP_JOB_TIMEOUT_S", -1.0)
+    calls = _wangp_stub(proxy, monkeypatch, tmp_path, states=[{"done": False, "progress": None}])
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "wangp/i2v_2_2", "prompt": "x", "init_image": _WANGP_PNG},
+    )
+    assert resp.status_code == 502
+    assert "timed out" in resp.json()["detail"].lower()
+    assert calls["cancels"] == ["job-1"]
+
+
+def test_generate_video_wangp_model_works_for_beloved_app_requests(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    """The Beloved app hits Alpaca like any other client, so its headers must not block WanGP."""
+    calls = _wangp_stub(proxy, monkeypatch, tmp_path)
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={"model": "wangp/i2v_2_2", "prompt": "x", "init_image": _WANGP_PNG, "with_audio": True},
+        headers={"X-Beloved-Request": "1"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["model"] == "wangp/i2v_2_2"
+    assert len(calls["submits"]) == 1
+    assert calls["submits"][0][0]["model_type"] == "i2v_2_2"
+    assert proxy.register_active_request.call_args.args[1] == "wangp/i2v_2_2"
+
+
+@pytest.mark.asyncio
+async def test_prepare_wangp_cards_drains_language_models_then_unloads_picture(proxy, monkeypatch):
+    order = []
+
+    async def _clear():
+        order.append("clear")
+
+    async def _leave():
+        order.append("leave")
+
+    monkeypatch.setattr(proxy, "PROXY_CO_RESIDENT_SD", False)
+    monkeypatch.setattr(proxy, "_clear_the_cards_of_language_models", _clear)
+    monkeypatch.setattr(proxy, "_leave_picture_server", _leave)
+    await proxy._prepare_wangp_cards()
+    assert order == ["clear", "leave"]
+
+
+@pytest.mark.asyncio
+async def test_wangp_cancelled_request_cancels_remote_job(proxy, monkeypatch, tmp_path):
+    """A dropped client or voice interruption stops the WanGP job, not just the HTTP wait."""
+    import wangp_backend
+
+    calls = _wangp_stub(proxy, monkeypatch, tmp_path)
+
+    async def _blocking_job_state(job_id, wait_s=None):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(wangp_backend, "job_state", _blocking_job_state)
+    task = asyncio.create_task(
+        proxy._generate_video_wangp(
+            "req-1",
+            "i2v_2_2",
+            {"prompt": "x"},
+            "x",
+            [{"init_image": _WANGP_PNG}],
+            64,
+            64,
+            33,
+            16,
+            loras=None,
+            with_audio=False,
+            ephemeral=True,
+            output_format="video",
+            restore_profiles=None,
+            start_image_bytes=None,
+            cast=None,
+        )
+    )
+    for _ in range(100):
+        if calls["submits"]:
+            break
+        await asyncio.sleep(0.01)
+    assert calls["submits"]
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert calls["cancels"] == ["job-1"]
+
+
+def test_generate_video_wangp_lora_identifier_passes_through_unchanged(
+    proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path
+):
+    calls = _wangp_stub(proxy, monkeypatch, tmp_path)
+    name = "soft_motion_v1.safetensors"
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "wangp/i2v_2_2",
+            "prompt": "x",
+            "init_image": _WANGP_PNG,
+            "with_audio": True,
+            "lora": [{"name": name, "strength": 0.8}],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    settings = calls["submits"][0][0]
+    assert settings["activated_loras"] == [name]
+    assert settings["loras_multipliers"] == "0.8"
+
+
+def test_generate_video_wangp_lora_never_reads_the_sd_lora_folder(
+    proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path
+):
+    """A WanGP add-on is not an sd-server LoRA: the local folder is never consulted."""
+    place = _make_video_lora_folder(tmp_path, monkeypatch, proxy)
+    _write_lora(place, "motion", {"label": "Motion", "video": True, "models": ["ltx"], "strength": 0.7})
+    calls = _wangp_stub(proxy, monkeypatch, tmp_path)
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "wangp/i2v_2_2",
+            "prompt": "x",
+            "init_image": _WANGP_PNG,
+            "with_audio": True,
+            "lora": ["soft_motion_v1.safetensors:0.8"],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert calls["submits"][0][0]["activated_loras"] == ["soft_motion_v1.safetensors"]
+
+
+def test_generate_video_wangp_rejects_path_like_lora(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    calls = _wangp_stub(proxy, monkeypatch, tmp_path)
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "wangp/i2v_2_2",
+            "prompt": "x",
+            "init_image": _WANGP_PNG,
+            "lora": ["../other:0.5"],
+        },
+    )
+    assert resp.status_code == 400
+    assert "not valid" in resp.json()["detail"].lower()
+    assert calls["submits"] == []
+
+
+def test_image_loras_catalog_for_wangp_model_is_empty(proxy_client, proxy, monkeypatch, tmp_path):
+    """The Gateway reads this catalog to pick add-ons: sd-server LoRAs must never appear for a WanGP model."""
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    place = _make_video_lora_folder(tmp_path, monkeypatch, proxy)
+    _write_lora(place, "motion", {"label": "Motion", "video": True, "models": ["ltx"], "strength": 0.7})
+    wangp_resp = proxy_client.get("/v1/images/loras", params={"model": "wangp/i2v_2_2"})
+    assert wangp_resp.status_code == 200
+    assert wangp_resp.json()["loras"] == []
+    sd_resp = proxy_client.get("/v1/images/loras", params={"model": "ltx-2"})
+    assert sd_resp.status_code == 200
+    assert [lora["name"] for lora in sd_resp.json()["loras"]] == ["motion"]
+
+
+def test_wangp_lora_notes_give_discreet_public_names(proxy_client, proxy, monkeypatch, stub_sd_load, tmp_path):
+    """The app only sees curated public add-on names; raw host identifiers stay server-side."""
+    calls = _wangp_stub(proxy, monkeypatch, tmp_path)
+    data = tmp_path / "data"
+    data.mkdir(parents=True)
+    (data / "wangp_loras.json").write_text(
+        json.dumps([
+            {"file": "internal_motion_a.safetensors", "name": "soft_motion", "label": "Soft Motion", "strength": 0.6},
+            {"file": "internal_motion_b.safetensors", "name": "film_look", "label": "Film Look", "strength": 0.5},
+            {"file": "internal_unlisted.safetensors"},
+        ]),
+        encoding="utf-8",
+    )
+    catalog = proxy_client.get("/v1/images/loras", params={"model": "wangp/i2v_2_2"})
+    assert catalog.status_code == 200
+    loras = catalog.json()["loras"]
+    assert [lora["name"] for lora in loras] == ["soft_motion", "film_look"]
+    assert "internal_motion_a" not in catalog.text
+    assert all(lora["video"] and lora["fits"] for lora in loras)
+    resp = proxy_client.post(
+        "/v1/videos/generations",
+        json={
+            "model": "wangp/i2v_2_2",
+            "prompt": "x",
+            "init_image": _WANGP_PNG,
+            "with_audio": True,
+            "lora": [{"name": "soft_motion", "strength": 0.8}, "film_look"],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    settings = calls["submits"][0][0]
+    assert settings["activated_loras"] == ["internal_motion_a.safetensors", "internal_motion_b.safetensors"]
+    assert settings["loras_multipliers"] == "0.8;0.5"
+
+
+def test_video_models_catalog_merges_wangp_entries(proxy_client, proxy, monkeypatch):
+    import wangp_backend
+
+    async def _available():
+        return True
+
+    async def _catalog():
+        return [{"id": "wangp/i2v_2_2", "object": "model", "owned_by": "wangp"}]
+
+    monkeypatch.setattr(wangp_backend, "available", _available)
+    monkeypatch.setattr(wangp_backend, "video_catalog", _catalog)
+    client = _mock_sd_client(proxy, monkeypatch, post_response={"data": []})
+
+    async def _get_models(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"data": [{"id": "ltx-2", "object": "model"}]}
+        return resp
+
+    client.get = AsyncMock(side_effect=_get_models)
+    resp = proxy_client.get("/v1/videos/models")
+    assert resp.status_code == 200
+    assert [entry["id"] for entry in resp.json()["data"]] == ["ltx-2", "wangp/i2v_2_2"]
+
+
+def test_video_models_catalog_without_sd_data_keeps_wangp_entries(proxy_client, proxy, monkeypatch):
+    import wangp_backend
+
+    async def _available():
+        return True
+
+    async def _catalog():
+        return [{"id": "wangp/i2v_2_2", "object": "model", "owned_by": "wangp"}]
+
+    monkeypatch.setattr(wangp_backend, "available", _available)
+    monkeypatch.setattr(wangp_backend, "video_catalog", _catalog)
+    _mock_sd_client(proxy, monkeypatch, caps={"current_mode": "video"})
+    monkeypatch.setattr(
+        proxy,
+        "iter_all_sd_models",
+        lambda: [("ltx-2", "blob", {"media_type": "video"})],
+    )
+    resp = proxy_client.get("/v1/videos/models")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["current_mode"] == "video"
+    assert [entry["id"] for entry in body["data"]] == ["ltx-2", "wangp/i2v_2_2"]
+
+
+def test_video_models_catalog_omits_wangp_when_catalog_fails(proxy_client, proxy, monkeypatch):
+    import wangp_backend
+
+    async def _available():
+        return True
+
+    async def _catalog():
+        raise wangp_backend.WangpError("catalog failed")
+
+    monkeypatch.setattr(wangp_backend, "available", _available)
+    monkeypatch.setattr(wangp_backend, "video_catalog", _catalog)
+    client = _mock_sd_client(proxy, monkeypatch, post_response={"data": []})
+
+    async def _get_models(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"data": [{"id": "ltx-2", "object": "model"}]}
+        return resp
+
+    client.get = AsyncMock(side_effect=_get_models)
+    resp = proxy_client.get("/v1/videos/models")
+    assert resp.status_code == 200
+    assert [entry["id"] for entry in resp.json()["data"]] == ["ltx-2"]
 
 
 def test_video_workflows_api_lists_the_built_in_workflows(web):
