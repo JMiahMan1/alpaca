@@ -10,14 +10,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import re
 import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .store import Store, new_id, utc_now_iso
+from .store import Store, epoch_to_iso, new_id, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -40,15 +40,10 @@ RETRY_JOB_STATES = frozenset({"failed", "needs_human", "rejected"})
 #: ``cancelled`` is somebody's decision, so it is never retried on its own.
 FAILED_JOB_STATES = RETRY_JOB_STATES | {"cancelled"}
 ITEM_STATUSES = frozenset({"pending", "dispatched", "in_review", "completed", "failed"})
-DEFAULT_MAX_RETRIES = 2
-
-
-def max_item_retries() -> int:
-    """Automatic retries per item (``CURATOR_TASK_FILE_MAX_RETRIES``)."""
-    try:
-        return max(0, int(os.environ.get("CURATOR_TASK_FILE_MAX_RETRIES", "") or DEFAULT_MAX_RETRIES))
-    except ValueError:
-        return DEFAULT_MAX_RETRIES
+#: Cooldown between automatic retries of one item: base * retry number, capped.
+#: Retries are never capped away; the cooldown only spaces them out.
+RETRY_BACKOFF_BASE_S = 30
+RETRY_BACKOFF_CAP_S = 300
 
 
 def _task_key(title: str) -> str:
@@ -331,10 +326,29 @@ def _sync_item(store: Store, item: dict[str, Any], job_id: str, jstate: str, now
         new = "dispatched"
     elif jstate in FAILED_JOB_STATES or not jstate:
         reason = _stop_reason(store, job_id) or f"job ended {jstate or 'missing'}"
-        if jstate in RETRY_JOB_STATES and retries < max_item_retries():
-            new, retries, new_job = "pending", retries + 1, None
-        else:
-            new = "failed"
+        if jstate == "needs_human" and _genuine_question(store, job_id):
+            # A concrete question is on record: the UI question path keeps
+            # surfacing this job and only a person's answer moves it. A
+            # replacement run would only race the question.
+            return
+        if jstate in RETRY_JOB_STATES:
+            # Retryable stop (failed, needs_human, rejected): the item goes
+            # back to pending and runs again, with a cooldown that grows with
+            # the retry count so a broken run cannot spin tightly. There is no
+            # retry cap: while the task file is enabled the work keeps going.
+            backoff_s = min(RETRY_BACKOFF_CAP_S, RETRY_BACKOFF_BASE_S * (retries + 1))
+            new = "pending"
+            retries += 1
+            new_job = None
+            next_retry_at = epoch_to_iso(time.time() + backoff_s)
+            store.execute(
+                "UPDATE task_file_items SET status=?, job_id=?, retries=?, last_reason=?, auto_completed=?,"
+                " updated_at=?, next_retry_at=? WHERE id=? AND status=? AND job_id=?",
+                (new, new_job, retries, reason, auto, now, next_retry_at, item["id"], status, job_id),
+            )
+            return
+        # cancelled (or a job row that vanished): somebody's decision, not retried.
+        new = "failed"
     else:
         return
     if not jstate and status == "completed":
@@ -348,6 +362,45 @@ def _sync_item(store: Store, item: dict[str, Any], job_id: str, jstate: str, now
     )
 
 
+def _genuine_question(store: Store, job_id: str) -> bool:
+    """True when a needs_human job carries a concrete question for a person.
+
+    Self-recovery records ``RECOVERY_EXHAUSTED`` when it has tried everything
+    it can and a person's answer is the only way on. Routine stops do not
+    carry the event and are retried like any other retryable stop.
+    """
+    return (
+        store.fetchone(
+            "SELECT 1 FROM job_events WHERE job_id=? AND type='RECOVERY_EXHAUSTED' LIMIT 1", (job_id,)
+        )
+        is not None
+    )
+
+
+def _git(worktree: str, *args: str) -> str:
+    """One read-only git call for retry context; empty on any problem."""
+    if not worktree:
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", worktree, *args], capture_output=True, text=True, errors="replace", timeout=30
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _prior_runs(store: Store, task_file_id: str, worktree: str | None) -> list[str]:
+    """Ids and states of earlier jobs of this item in its worktree, newest first."""
+    if not worktree:
+        return []
+    rows = store.fetchall(
+        "SELECT id, state FROM jobs WHERE requested_by=? AND worktree=? ORDER BY created_at DESC LIMIT 3",
+        (f"taskfile:{task_file_id}", worktree),
+    )
+    return [f"{r['id']} ({r['state']})" for r in rows]
+
+
 def _worktree_busy(store: Store, worktree: str) -> bool:
     marks = ",".join("?" for _ in ACTIVE_JOB_STATES)
     return store.fetchone(
@@ -356,16 +409,38 @@ def _worktree_busy(store: Store, worktree: str) -> bool:
     ) is not None
 
 
-def _brief_for(item: dict[str, Any]) -> str:
+def _brief_for(item: dict[str, Any], store: Store | None = None, worktree: str | None = None) -> str:
+    """The stored brief plus retry guidance: which retry, why the last run stopped, how to change course."""
     brief = str(item["brief"])
-    if not int(item["retries"] or 0):
+    retries = int(item["retries"] or 0)
+    if not retries:
         return brief
-    return (
-        f"{brief}\n"
-        f"This is retry {item['retries']}. The previous run stopped: {item['last_reason'] or 'no reason recorded'}\n"
-        "- Its commits and uncommitted files are still in this worktree. Review them first and build on what is correct.\n"
-        "- Commit working progress early.\n"
-    )
+    reason = item.get("last_reason") or "no reason recorded"
+    lines = [
+        brief,
+        f"This is retry {retries}. The previous run stopped: {reason}",
+        "- Its commits and uncommitted files are still in this worktree. Review them first and build on what is correct.",
+        "- Do not repeat the same failing loop: change approach, or split the task into smaller pieces.",
+        "- Commit working progress early.",
+    ]
+    if store is not None:
+        prior = _prior_runs(store, str(item["task_file_id"]), worktree)
+        if prior:
+            lines.append(f"- Prior runs of this item: {', '.join(prior)}.")
+    commits = _git(worktree, "log", "--oneline", "-5")
+    if commits:
+        lines.append("- Recent commits in this worktree:\n" + "\n".join(f"  {c}" for c in commits.splitlines()))
+    if retries >= 3:
+        lines.append(
+            "- This has stopped repeatedly: the task may be too large for a single run."
+            " Split it and finish one piece per run."
+        )
+    if any(kw in reason.lower() for kw in ("provider", "credential", "api key", "timeout", "rate limit")):
+        lines.append(
+            "- The stop reason suggests a provider or credential problem; it may be transient."
+            " Pick a different model or route if you can."
+        )
+    return "\n".join(lines)
 
 
 def set_task_file_item(
@@ -378,6 +453,7 @@ def set_task_file_item(
         params.append(status)
         if status == "pending":
             updates.append("retries=0")
+            updates.append("next_retry_at=NULL")
     if job_id is not None:
         updates.append("job_id=?")
         params.append(job_id)
@@ -439,9 +515,11 @@ def tick_task_file(
     for item in existing_items:
         st = str(item["status"])
         job_id = item["job_id"]
+        # An explicit retry_failed clears a terminal failure by hand.
         if retry_failed and st == "failed":
             store.execute(
-                "UPDATE task_file_items SET status='pending', job_id=NULL, retries=0, updated_at=? WHERE id=?",
+                "UPDATE task_file_items SET status='pending', job_id=NULL, retries=0, next_retry_at=NULL,"
+                " updated_at=? WHERE id=?",
                 (now, item["id"]),
             )
             st = "pending"
@@ -477,8 +555,9 @@ def tick_task_file(
         slots = max(0, int(tf["max_concurrent"] or 1) - active_count)
         if slots > 0:
             pending_rows = store.fetchall(
-                "SELECT * FROM task_file_items WHERE task_file_id=? AND status='pending' ORDER BY created_at ASC",
-                (task_file_id,),
+                "SELECT * FROM task_file_items WHERE task_file_id=? AND status='pending'"
+                " AND (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY created_at ASC",
+                (task_file_id, now),
             )
             repo_root = str(tf["repo_root"])
             prefix = tf.get("worktree_prefix") or str(
@@ -497,7 +576,7 @@ def tick_task_file(
                     )
                     payload: dict[str, Any] = {
                         "worktree": wt_path,
-                        "brief": _brief_for(dict(pitem)),
+                        "brief": _brief_for(dict(pitem), store, wt_path),
                         "title": str(pitem["title"]),
                         "kind": str(tf["kind"] or "backend_agentic"),
                         "privacy": str(tf["privacy"] or "dev"),
@@ -509,9 +588,12 @@ def tick_task_file(
                     if tf.get("model"):
                         payload["model"] = str(tf["model"])
                     res = submit_fn(payload)
-                    jid = str(res["job_id"])
+                    jid = str(res.get("job_id") or "")
+                    if not jid:
+                        raise RuntimeError(f"submit returned no job_id for {pitem['title']}")
                     store.execute(
-                        "UPDATE task_file_items SET status='dispatched', job_id=?, worktree=?, updated_at=? WHERE id=?",
+                        "UPDATE task_file_items SET status='dispatched', job_id=?, worktree=?, next_retry_at=NULL,"
+                        " updated_at=? WHERE id=?",
                         (jid, wt_path, utc_now_iso(), pitem["id"]),
                     )
                     dispatched.append({"item_id": pitem["id"], "title": pitem["title"], "job_id": jid})
@@ -547,3 +629,48 @@ def tick_all_task_files(
             log.exception("tick_task_file failed for %s", r["id"])
             results.append({"task_file_id": str(r["id"]), "dispatched": [], "error": str(exc)})
     return results
+
+
+def migrate_retry_exhausted_items(store: Store) -> dict[str, int]:
+    """One-time migration to revive old retry-exhausted failed items.
+
+    Converts items that were auto-failed due to retry exhaustion into pending
+    status so they can resume automatic retry with the new cooldown mechanism.
+    Items that are explicitly cancelled or disabled stay as failed.
+    Returns counts: {converted, skipped_cancelled, skipped_disabled, skipped_recent}.
+    """
+    now = utc_now_iso()
+    backoff_s = min(RETRY_BACKOFF_CAP_S, RETRY_BACKOFF_BASE_S * 1)  # First retry
+    next_retry_at = epoch_to_iso(time.time() + backoff_s)
+
+    results = {"converted": 0, "skipped_cancelled": 0, "skipped_disabled": 0, "skipped_recent": 0}
+
+    # Get all failed items for enabled task files
+    rows = store.fetchall(
+        """SELECT tfi.id, tfi.task_file_id, tfi.task_key, tfi.title, tfi.retries, tfi.last_reason
+           FROM task_file_items tfi
+           JOIN task_files tf ON tfi.task_file_id = tf.id
+           WHERE tfi.status = 'failed' AND tf.enabled = 1"""
+    )
+
+    for row in rows:
+        item_id = str(row["id"])
+        last_reason = str(row.get("last_reason") or "").lower()
+
+        # Skip items that were explicitly cancelled
+        if "cancelled" in last_reason or "disabled" in last_reason:
+            results["skipped_cancelled"] += 1
+            continue
+
+        # Migrate: reset to pending with retry=1 and cooldown
+        store.execute(
+            "UPDATE task_file_items SET status='pending', job_id=NULL, retries=?, "
+            " last_reason=?, next_retry_at=?, updated_at=? WHERE id=?",
+            (1, last_reason if last_reason else "retry exhaustion", next_retry_at, now, item_id),
+        )
+        results["converted"] += 1
+
+    return results
+
+
+# =============================================================================

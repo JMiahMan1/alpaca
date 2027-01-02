@@ -53,6 +53,12 @@ _MODEL_FILES = {
     "emap": "identity_emap.npy",
 }
 
+#: Optional accuracy files: a stronger detector and a 106-landmark refiner.
+_EXTRA_FILES = {
+    "scrfd": "det_10g.onnx",
+    "refiner": "2d106det.onnx",
+}
+
 #: Optional portrait detail restorers, keyed by model choice.
 _ENHANCE_FILES = {
     "gfpgan": "gfpgan_1.4.onnx",
@@ -94,6 +100,48 @@ def _env_int(name: str, default: int) -> int:
 
 def _det_score() -> float:
     return _env_float("ALPACA_IDENTITY_DET_SCORE", 0.55)
+
+
+def _detector_name() -> str:
+    """Portrait detector choice: auto (scrfd when present), yunet or scrfd."""
+    choice = (os.environ.get("ALPACA_IDENTITY_DETECTOR") or "auto").strip().lower()
+    if choice in ("yunet", "scrfd"):
+        return choice
+    directory = _models_dir()
+    if directory is not None and (directory / _EXTRA_FILES["scrfd"]).is_file():
+        return "scrfd"
+    return "yunet"
+
+
+def _scrfd_score() -> float:
+    return _env_float("ALPACA_IDENTITY_SCRFD_SCORE", 0.35)
+
+
+def _refine_landmarks() -> bool:
+    """Refine the five landmarks with the 106-point model when present."""
+    if (os.environ.get("ALPACA_IDENTITY_REFINE_LANDMARKS") or "").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    if os.environ.get("ALPACA_IDENTITY_REFINE_LANDMARKS") == "1":
+        return True
+    directory = _models_dir()
+    return directory is not None and (directory / _EXTRA_FILES["refiner"]).is_file()
+
+
+def _alpha_floor() -> float:
+    return _env_float("ALPACA_IDENTITY_KPS_ALPHA_FLOOR", 0.4)
+
+
+def _motion_span() -> float:
+    """Eye-span multiple at which landmark motion disables smoothing."""
+    return _env_float("ALPACA_IDENTITY_KPS_MOTION_SPAN", 0.25)
+
+
+def _lock_frames() -> int:
+    return max(0, _env_int("ALPACA_IDENTITY_LOCK_FRAMES", 6))
+
+
+def _gate_debounce() -> int:
+    return max(1, _env_int("ALPACA_IDENTITY_GATE_DEBOUNCE", 2))
 
 
 def _det_side() -> int:
@@ -213,6 +261,145 @@ def _detector():
     return _cached("detector", build)
 
 
+def _scrfd_session():
+    if _ort is None:
+        return None
+    directory = _models_dir()
+    if directory is None or not (directory / _EXTRA_FILES["scrfd"]).is_file():
+        return None
+
+    def build():
+        return _ort.InferenceSession(
+            str(directory / _EXTRA_FILES["scrfd"]),
+            providers=_providers(),
+        )
+
+    return _cached("scrfd", build)
+
+
+def _refiner():
+    if _ort is None:
+        return None
+    directory = _models_dir()
+    if directory is None or not (directory / _EXTRA_FILES["refiner"]).is_file():
+        return None
+
+    def build():
+        return _ort.InferenceSession(
+            str(directory / _EXTRA_FILES["refiner"]),
+            providers=_providers(),
+        )
+
+    return _cached("refiner", build)
+
+
+def _distance_to_boxes(centers: np.ndarray, distance: np.ndarray) -> np.ndarray:
+    """SCRFD distances around anchor centers into xyxy boxes."""
+    boxes = np.empty((distance.shape[0], 4), dtype=np.float32)
+    boxes[:, 0:2] = centers - distance[:, 0:2]
+    boxes[:, 2:4] = centers + distance[:, 2:4]
+    return boxes
+
+
+def _distance_to_kps(centers: np.ndarray, distance: np.ndarray) -> np.ndarray:
+    """SCRFD distances around anchor centers into five landmark points."""
+    count = distance.shape[0]
+    kps = np.empty((count, 5, 2), dtype=np.float32)
+    for index in range(5):
+        kps[:, index, 0] = centers[:, 0] + distance[:, index * 2]
+        kps[:, index, 1] = centers[:, 1] + distance[:, index * 2 + 1]
+    return kps
+
+
+def _nms_boxes(boxes: np.ndarray, scores: np.ndarray, threshold: float) -> list[int]:
+    """Greedy IoU suppression; returns kept row indices."""
+    x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    order = scores.argsort()[::-1]
+    keep: list[int] = []
+    while order.size:
+        current = int(order[0])
+        keep.append(current)
+        if order.size == 1:
+            break
+        rest = order[1:]
+        ix1 = np.maximum(x1[current], x1[rest])
+        iy1 = np.maximum(y1[current], y1[rest])
+        ix2 = np.minimum(x2[current], x2[rest])
+        iy2 = np.minimum(y2[current], y2[rest])
+        inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+        union = areas[current] + areas[rest] - inter
+        overlap = inter / np.maximum(union, 1e-9)
+        order = rest[overlap <= threshold]
+    return keep
+
+
+def _scrfd_detect(bgr: np.ndarray) -> list[dict]:
+    """Detect portraits with the SCRFD-10G stride pyramid (yields kps too)."""
+    session = _scrfd_session()
+    if session is None:
+        return []
+    height, width = bgr.shape[:2]
+    side = max(height, width)
+    scale = 1.0
+    det_img = bgr
+    limit = _det_side()
+    if limit > 0 and side > limit:
+        scale = limit / float(side)
+        det_img = cv2.resize(
+            bgr,
+            (max(1, round(width * scale)), max(1, round(height * scale))),
+        )
+    det_h, det_w = det_img.shape[:2]
+    stride = 32
+    pad_h = (stride - det_h % stride) % stride
+    pad_w = (stride - det_w % stride) % stride
+    if pad_h or pad_w:
+        det_img = cv2.copyMakeBorder(
+            det_img, 0, pad_h, 0, pad_w, cv2.BORDER_CONSTANT, value=(0, 0, 0),
+        )
+    blob = cv2.dnn.blobFromImage(
+        det_img, 1.0 / 128.0, (det_img.shape[1], det_img.shape[0]),
+        (127.5, 127.5, 127.5), swapRB=True,
+    )
+    outputs = session.run(None, {session.get_inputs()[0].name: blob})
+    # det_10g = 3 strides x (scores, boxes, kps), stride order 8, 16, 32.
+    faces: list[dict] = []
+    thresh = _scrfd_score()
+    for stride_index, (scores, boxes, kps_offsets) in enumerate(
+        zip(outputs[0:3], outputs[3:6], outputs[6:9], strict=False)
+    ):
+        stride = 8 * (2 ** stride_index)
+        rows, cols = scores.shape[1], scores.shape[2]
+        grid = np.stack(np.mgrid[:rows, :cols][::-1], axis=-1).astype(np.float32)
+        centers = (np.stack([grid] * 2, axis=1).reshape(-1, 2) + 0.5) * stride
+        flat_scores = scores.reshape(-1)
+        flat_boxes = _distance_to_boxes(centers, boxes.reshape(-1, 4))
+        flat_kps = _distance_to_kps(centers, kps_offsets.reshape(-1, 10))
+        keep = flat_scores > thresh
+        if not keep.any():
+            continue
+        kept_boxes = flat_boxes[keep]
+        kept_scores = flat_scores[keep]
+        kept_kps = flat_kps[keep]
+        for index in _nms_boxes(kept_boxes, kept_scores, 0.4):
+            box = kept_boxes[index]
+            faces.append(
+                {
+                    "kps": kept_kps[index].astype(np.float32),
+                    "score": float(kept_scores[index]),
+                    "area": float((box[2] - box[0]) * (box[3] - box[1])),
+                    "box": np.rint(box).astype(int).tolist(),
+                }
+            )
+    back = 1.0 / scale
+    for face in faces:
+        face["kps"] = face["kps"] * back
+        face["box"] = [round(value * back) for value in face["box"]]
+        face["area"] = float(face["area"] * back * back)
+    return faces
+
+
 def _embedder():
     if _ort is None:
         return None
@@ -320,8 +507,63 @@ def norm_crop2(img: np.ndarray, lmk: np.ndarray, image_size: int = 112):
 # --------------------------------------------------------------------------
 
 
+def _refine_kps(bgr: np.ndarray, box: list[int], kps: np.ndarray) -> np.ndarray:
+    """Re-read the five landmarks from the 106-point model; fall back to input."""
+    session = _refiner()
+    if session is None:
+        return kps
+    try:
+        x1, y1, x2, y2 = [float(value) for value in box]
+        width = max(1.0, x2 - x1)
+        height = max(1.0, y2 - y1)
+        scale = 256.0 / (max(width, height) * 1.5)
+        center_x = (x1 + x2) / 2.0
+        center_y = (y1 + y2) / 2.0
+        # Affine p' = scale * (p - center) + 128: face centered in a 256 box.
+        matrix = np.array(
+            [[scale, 0.0, 128.0 - scale * center_x],
+             [0.0, scale, 128.0 - scale * center_y]],
+            dtype=np.float32,
+        )
+        warp = cv2.warpAffine(bgr, matrix, (256, 256), borderValue=(0, 0, 0))
+        blob = cv2.dnn.blobFromImage(
+            warp, 1.0 / 128.0, (256, 256), (127.5, 127.5, 127.5), swapRB=True,
+        )
+        outputs = session.run(None, {session.get_inputs()[0].name: blob})
+        points = (outputs[0][0].reshape(106, 2) + 1.0) * 128.0
+        inverse = cv2.invertAffineTransform(matrix)
+        original = points @ inverse[:, :2].T + inverse[:, 2]
+        refined = np.array(
+            [
+                original[33:43].mean(axis=0),   # left eye
+                original[87:97].mean(axis=0),   # right eye
+                original[86],                   # nose tip
+                original[52],                   # left mouth corner
+                original[61],                   # right mouth corner
+            ],
+            dtype=np.float32,
+        )
+        if not np.all(np.isfinite(refined)):
+            return kps
+        return refined
+    except Exception:
+        return kps
+
+
 def _detect_faces(bgr: np.ndarray) -> list[dict]:
     """Faces of one frame as dicts of kps (5x2), score and bbox area."""
+    if _detector_name() == "scrfd":
+        raw = _scrfd_detect(bgr)
+        faces = raw if (raw or _scrfd_session() is not None) else _yunet_detect(bgr)
+    else:
+        faces = _yunet_detect(bgr)
+    if faces and _refine_landmarks():
+        for face in faces:
+            face["kps"] = _refine_kps(bgr, face["box"], face["kps"])
+    return faces
+
+
+def _yunet_detect(bgr: np.ndarray) -> list[dict]:
     detector = _detector()
     if detector is None:
         return []
@@ -845,7 +1087,24 @@ def _smooth_kps(current: np.ndarray, previous: np.ndarray | None, alpha: float) 
     return (alpha * current + (1.0 - alpha) * previous).astype(np.float32)
 
 
-def _should_swap(confidence: float, ref_index: int, state: dict | None) -> bool:
+def _motion_alpha(previous: np.ndarray | None, kps: np.ndarray) -> float:
+    """Smoothing weight that relaxes toward passthrough during fast motion.
+
+    A calm subject gets the full configured alpha; once the landmarks move a
+    large fraction of the eye span in one frame, smoothing would lag the face
+    and smear the swap, so the weight drops toward the floor.
+    """
+    if previous is None or previous.shape != kps.shape:
+        return _kps_alpha()
+    span = float(np.linalg.norm(kps[0] - kps[1]))
+    if span <= 1e-6:
+        return _kps_alpha()
+    delta = float(np.abs(kps - previous).mean())
+    ratio = min(1.0, (delta / span) / max(1e-6, _motion_span()))
+    return _kps_alpha() + (_alpha_floor() - _kps_alpha()) * ratio
+
+
+def _should_swap(confidence: float, ref_index: int, state: dict | None, force: bool = False) -> bool:
     """Sticky swap decision for selective mode.
 
     A subject starts swapping when its native confidence sits below the enter
@@ -853,18 +1112,34 @@ def _should_swap(confidence: float, ref_index: int, state: dict | None) -> bool:
     face the generator already renders well is left untouched instead of
     being re-swapped frame by frame. ``state`` carries the per-reference
     swapping flags under ``swap``; None state or full mode means always swap.
+
+    Two-frame debounce: a flip needs that many consecutive contrary frames so
+    one blurry or glancing frame cannot pulse the texture. ``force`` (the
+    opening frames) swaps immediately and primes the sticky flag.
     """
     if state is None or _mode() != "selective":
         return True
     swaps = state.setdefault("swap", {})
+    votes = state.setdefault("votes", {})
+    if force:
+        votes.pop(ref_index, None)
+        swaps[ref_index] = True
+        return True
     swapping = swaps.get(ref_index)
     if swapping is None:
-        swapping = confidence < _selective_enter()
-    elif swapping:
-        swapping = confidence < _selective_exit()
-    else:
-        swapping = confidence < _selective_enter()
-    swaps[ref_index] = swapping
+        wanted = confidence < _selective_enter()
+        swaps[ref_index] = wanted
+        return wanted
+    wanted = confidence < _selective_exit() if swapping else confidence < _selective_enter()
+    if wanted == swapping:
+        votes.pop(ref_index, None)
+        return swapping
+    streak = int(votes.get(ref_index, 0)) + 1
+    if streak >= _gate_debounce():
+        votes.pop(ref_index, None)
+        swaps[ref_index] = wanted
+        return wanted
+    votes[ref_index] = streak
     return swapping
 
 
@@ -873,6 +1148,7 @@ def _restore_frame(
     refs: list[np.ndarray],
     state: dict | None = None,
     color_strength: float = 0.0,
+    frame_index: int | None = None,
 ) -> np.ndarray:
     faces = _detect_faces(frame)
     if not faces:
@@ -885,16 +1161,17 @@ def _restore_frame(
     assigned = assign_faces([embeddings[i] for i in usable], refs, _min_assign())
     if not assigned:
         return frame
+    locked = frame_index is not None and frame_index < _lock_frames()
     out = frame
     for position, ref_index in assigned.items():
         confidence = float(np.dot(embeddings[usable[position]], refs[ref_index]))
-        if not _should_swap(confidence, ref_index, state):
+        if not _should_swap(confidence, ref_index, state, force=locked):
             continue
         face = faces[usable[position]]
         kps = face["kps"]
         if state is not None:
             kps_slots = state.setdefault("kps", {})
-            kps = _smooth_kps(kps, kps_slots.get(ref_index), _kps_alpha())
+            kps = _smooth_kps(kps, kps_slots.get(ref_index), _motion_alpha(kps_slots.get(ref_index), kps))
             kps_slots[ref_index] = kps.copy()
             color_slots = state.setdefault("color", {})
             color_state = color_slots.setdefault(ref_index, {})
@@ -956,13 +1233,15 @@ def restore_video_bytes(blob: bytes, refs: list[np.ndarray], keep_audio: bool = 
                 stderr=subprocess.PIPE,
             )
             failures = 0
-            state: dict = {"swap": {}, "kps": {}, "color": {}}
+            state: dict = {"swap": {}, "kps": {}, "color": {}, "votes": {}}
             color_strength = _color_strength()
+            frame_no = 0
             while True:
                 ok, frame = cap.read()
                 if not ok:
                     break
-                restored = _restore_frame(frame, refs, state, color_strength)
+                restored = _restore_frame(frame, refs, state, color_strength, frame_no)
+                frame_no += 1
                 try:
                     proc.stdin.write(restored.tobytes())
                     failures = 0

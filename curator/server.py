@@ -151,6 +151,7 @@ from .store import (
 from .supervisor import TERMINAL_STATES, resolve_step_size
 from .task_files import (
     ITEM_STATUSES,
+    migrate_retry_exhausted_items,
     register_task_file,
     set_task_file_item,
     summarize_task_file,
@@ -1101,6 +1102,16 @@ def create_app(
             log.info("curator start: %d reviews were cut off and can begin again", left)
         # Handle maintenance drain on startup: if a drain was active, complete it
         maintenance_startup(curator.store)
+
+        # One-time revival: items auto-failed only by retry exhaustion under
+        # the old capped policy go back to pending so the new unlimited
+        # cooldown retry keeps them running. Cancelled items stay stopped.
+        try:
+            revived = migrate_retry_exhausted_items(curator.store)
+            if revived.get("converted"):
+                log.info("task-files startup revival: %s", revived)
+        except Exception:
+            log.exception("task-files startup revival failed")
 
         resume_interrupted()
         stop_sweep = threading.Event()

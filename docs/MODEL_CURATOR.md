@@ -1712,9 +1712,14 @@ recorded session ids. OpenCode session behavior is unchanged.
   reviewers alike. OpenCode itself would ask eleven times, two minutes and more, and has no setting for that.
   The next model takes the session over.
 - **The watchdog's runtime limit** counts from the start of the current run, not from submission.
-- **Task files** retry an item whose job failed or needed a human, up to `CURATOR_TASK_FILE_MAX_RETRIES` times
-  (default 2). The retry keeps the worktree and is told why the last run stopped. After that the item is
-  `failed` with `last_reason`. Cancelled jobs are not retried. An item is `in_review` until its job is `done`.
+- **Task files** keep retrying an item whose job stopped in a retryable way (failed, needs_human, rejected)
+  for as long as the task file is enabled: there is no retry cap. Each retry waits out a cooldown that grows
+  with the retry count (30 seconds, then a minute, up to 5 minutes) so a broken run cannot spin tightly.
+  The retry keeps the worktree and its brief says which retry this is, why the last run stopped, lists the
+  prior runs and recent commits, and asks the worker to change approach, split the task, and commit early.
+  An item whose job parks in `needs_human` with a concrete question (self-recovery exhausted) is left for a
+  person instead of being replaced. Cancelled jobs are not retried; their item ends `failed`. An item is
+  `in_review` until its job is `done`.
 - **A rejected review** moves the job to `rejected` at the next `reconcile-pushed`, not to `done`. Its task-file
   item is retried with the review note in the brief. When you send the fix as a job of your own instead, link
   that job to the item first.

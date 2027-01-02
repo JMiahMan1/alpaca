@@ -462,6 +462,7 @@ def test_should_swap_hysteresis(monkeypatch):
     monkeypatch.setenv("ALPACA_IDENTITY_MODE", "selective")
     monkeypatch.setenv("ALPACA_IDENTITY_SELECTIVE_ENTER", "0.55")
     monkeypatch.setenv("ALPACA_IDENTITY_SELECTIVE_EXIT", "0.68")
+    monkeypatch.setenv("ALPACA_IDENTITY_GATE_DEBOUNCE", "1")
     state: dict = {"swap": {}}
     # Below the enter bar: start swapping.
     assert identity_restore._should_swap(0.40, 0, state) is True
@@ -476,7 +477,8 @@ def test_should_swap_hysteresis(monkeypatch):
     # A second subject tracks independently.
     assert identity_restore._should_swap(0.40, 1, state) is True
     assert identity_restore._should_swap(0.70, 1, state) is False
-    assert state == {"swap": {0: True, 1: False}}
+    assert state["swap"] == {0: True, 1: False}
+    assert state["votes"] == {}
 
 
 def test_should_swap_full_mode_always_swaps():
@@ -641,6 +643,7 @@ def test_smooth_kps_averages_frames():
 def test_restore_frame_smooths_landmarks_per_slot(monkeypatch):
     monkeypatch.setenv("ALPACA_IDENTITY_MODE", "full")
     monkeypatch.setenv("ALPACA_IDENTITY_KPS_ALPHA", "0.5")
+    monkeypatch.setenv("ALPACA_IDENTITY_KPS_MOTION_SPAN", "1e9")  # calm scene: fixed alpha
     frame = np.zeros((8, 8, 3), np.uint8)
     wife_ref = np.zeros(512, np.float32)
     wife_ref[0] = 1.0
@@ -775,3 +778,133 @@ def test_identify_faces_leaves_strangers_unnamed(monkeypatch):
 def test_identify_faces_skips_unreadable_input(monkeypatch):
     monkeypatch.setattr(identity_restore, "_decode_bgr", lambda data: None)
     assert identity_restore.identify_faces(b"junk", {"A": [b"r"]}) == []
+
+
+def test_distance_to_boxes_and_kps_match_reference_geometry():
+    centers = np.array([[10.0, 20.0], [30.0, 40.0]], np.float32)
+    boxes = identity_restore._distance_to_boxes(centers, np.array([[4, 4, 6, 6], [2, 2, 4, 4]], np.float32))
+    assert np.allclose(boxes, [[6, 16, 16, 26], [28, 38, 34, 44]])
+    kps = identity_restore._distance_to_kps(centers, np.array([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], np.float32))
+    assert np.allclose(kps[0], [[11, 22], [13, 24], [15, 26], [17, 28], [19, 30]])
+    assert np.allclose(kps[1], centers[0] * 0 + centers[1])
+
+
+def test_nms_boxes_keeps_highest_and_drops_overlap():
+    boxes = np.array([[0, 0, 10, 10], [1, 1, 11, 11], [50, 50, 60, 60]], np.float32)
+    scores = np.array([0.9, 0.8, 0.7], np.float32)
+    keep = identity_restore._nms_boxes(boxes, scores, 0.4)
+    assert keep == [0, 2]
+
+
+def test_refine_kps_maps_106_points_to_canonical_five(monkeypatch):
+    class FakeRefiner:
+        class _In:
+            name = "input"
+        def get_inputs(self):
+            return [self._In()]
+        def run(self, _unused, feeds):
+            # Emit points in CROP space (the model sees the warped 256 box);
+            # un-warping must land them on the known originals below.
+            scale = 256.0 / (200.0 * 1.5)
+            center = np.array([150.0, 150.0])
+            def crop(point):
+                return (np.asarray(point, np.float32) - center) * scale + 128.0
+            left_eye = crop([100.0, 200.0])
+            right_eye = crop([300.0, 200.0])
+            nose = crop([256.0, 150.0])
+            mouth_l = crop([200.0, 250.0])
+            mouth_r = crop([260.0, 250.0])
+            points = np.zeros((106, 2), np.float32)
+            for index in range(33, 43):
+                points[index] = left_eye
+            for index in range(87, 97):
+                points[index] = right_eye
+            points[86] = nose
+            points[52] = mouth_l
+            points[61] = mouth_r
+            return [points.reshape(1, 212) / 128.0 - 1.0]
+    monkeypatch.setenv("ALPACA_IDENTITY_REFINE_LANDMARKS", "1")
+    monkeypatch.setattr(identity_restore, "_refiner", lambda: FakeRefiner())
+    bgr = np.zeros((300, 300, 3), np.uint8)
+    refined = identity_restore._refine_kps(bgr, [50, 50, 250, 250], np.zeros((5, 2), np.float32))
+    assert np.allclose(refined[0], [100, 200], atol=0.05)
+    assert np.allclose(refined[1], [300, 200], atol=0.05)
+    assert np.allclose(refined[2], [256, 150], atol=0.05)
+    assert np.allclose(refined[3], [200, 250], atol=0.05)
+    assert np.allclose(refined[4], [260, 250], atol=0.05)
+
+
+def test_refine_kps_falls_back_without_session(monkeypatch):
+    monkeypatch.setattr(identity_restore, "_refiner", lambda: None)
+    kps = np.arange(10, dtype=np.float32).reshape(5, 2)
+    out = identity_restore._refine_kps(np.zeros((4, 4, 3), np.uint8), [0, 0, 4, 4], kps)
+    assert np.allclose(out, kps)
+
+
+def test_motion_alpha_relaxes_during_fast_motion(monkeypatch):
+    monkeypatch.setenv("ALPACA_IDENTITY_KPS_ALPHA", "0.8")
+    monkeypatch.setenv("ALPACA_IDENTITY_KPS_ALPHA_FLOOR", "0.4")
+    monkeypatch.setenv("ALPACA_IDENTITY_KPS_MOTION_SPAN", "0.25")
+    calm = np.array([[0, 0], [10, 0], [5, 6], [0, 10], [10, 10]], np.float32)
+    assert identity_restore._motion_alpha(None, calm) == 0.8
+    moved = calm.copy()
+    moved[:, 0] += 2.0  # mean delta 1.0 on a 10px eye span = 0.1 < 0.25 bar
+    assert 0.4 < identity_restore._motion_alpha(calm, moved) < 0.8
+    rushed = calm.copy()
+    rushed[:, 0] += 6.0  # mean delta 3.0 = 0.3 span -> floor
+    assert identity_restore._motion_alpha(calm, rushed) == 0.4
+
+
+def test_should_swap_debounces_single_frame_glitches(monkeypatch):
+    monkeypatch.setenv("ALPACA_IDENTITY_MODE", "selective")
+    monkeypatch.setenv("ALPACA_IDENTITY_SELECTIVE_ENTER", "0.55")
+    monkeypatch.setenv("ALPACA_IDENTITY_SELECTIVE_EXIT", "0.68")
+    monkeypatch.setenv("ALPACA_IDENTITY_GATE_DEBOUNCE", "2")
+    state: dict = {"swap": {0: False}, "kps": {}, "color": {}, "votes": {}}
+    # swapping=False, one confident frame below enter does not flip...
+    assert identity_restore._should_swap(0.3, 0, state) is False
+    assert state["votes"][0] == 1
+    # ...but a second contrary frame flips.
+    assert identity_restore._should_swap(0.3, 0, state) is True
+    assert 0 not in state["votes"] and state["swap"][0] is True
+
+
+def test_restore_frame_forces_opening_frames(monkeypatch):
+    monkeypatch.setenv("ALPACA_IDENTITY_MODE", "selective")
+    monkeypatch.setenv("ALPACA_IDENTITY_SELECTIVE_ENTER", "0.55")
+    monkeypatch.setenv("ALPACA_IDENTITY_SELECTIVE_EXIT", "0.68")
+    monkeypatch.setenv("ALPACA_IDENTITY_LOCK_FRAMES", "2")
+    kps = np.array([[0, 0], [10, 0], [5, 5], [0, 10], [10, 10]], np.float32)
+    emb = np.eye(512, dtype=np.float32)[0] * 0.9  # high confidence, would skip
+    refs = [np.eye(512, dtype=np.float32)[0]]
+    calls: list = []
+
+    def fake_swap(target, k, ref, color_strength=0.0, color_state=None):
+        calls.append(k)
+        return target
+
+    monkeypatch.setattr(identity_restore, "_detect_faces", lambda bgr: [_fake_det(kps, 100)])
+    monkeypatch.setattr(identity_restore, "_embed", lambda bgr, k: emb)
+    monkeypatch.setattr(identity_restore, "_swap_one", fake_swap)
+    frame = np.zeros((20, 20, 3), np.uint8)
+    state: dict = {"swap": {}, "kps": {}, "color": {}, "votes": {}}
+    identity_restore._restore_frame(frame, refs, state, 0.0, 0)
+    assert len(calls) == 1  # locked open even though confidence is high
+    identity_restore._restore_frame(frame, refs, state, 0.0, 5)
+    assert len(calls) == 2  # lock released: debounce keeps one swapped frame
+    identity_restore._restore_frame(frame, refs, state, 0.0, 6)
+    assert len(calls) == 2  # second clean frame flips to native
+    identity_restore._restore_frame(frame, refs, state, 0.0, 9)
+    assert len(calls) == 2  # high confidence leaves it native
+
+
+def test_detector_name_env_and_defaults(monkeypatch, tmp_path):
+    monkeypatch.delenv("ALPACA_IDENTITY_DETECTOR", raising=False)
+    monkeypatch.setattr(identity_restore, "_models_dir", lambda: tmp_path)
+    assert identity_restore._detector_name() == "yunet"
+    (tmp_path / identity_restore._EXTRA_FILES["scrfd"]).write_bytes(b"x")
+    assert identity_restore._detector_name() == "scrfd"
+    monkeypatch.setenv("ALPACA_IDENTITY_DETECTOR", "YUNET")
+    assert identity_restore._detector_name() == "yunet"
+    monkeypatch.setenv("ALPACA_IDENTITY_DETECTOR", "scrfd")
+    assert identity_restore._detector_name() == "scrfd"
