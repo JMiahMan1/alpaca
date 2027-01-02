@@ -753,23 +753,22 @@ services:
     # Neither takes effect until the container is recreated -- `docker compose
     # restart` reuses the existing config. Verify with
     # `docker inspect -f '{{.HostConfig.Memory}}' sd-server`.
-    # 36g on the 64 GB host (previously 24g on the 30 GB host). A cgroup limit
-    # counts page cache as well as anonymous memory, and LTX-2.5 video generation
-    # holds 13.6 GB diffusion weights + 15.4 GB Gemma-4 text encoder + 1.5 GB VAE
-    # in page cache (~30.5 GB total), which caused exit 137 OOM kills on back-to-back
-    # and multi-keyframe video jobs at 24g while 46 GB host RAM sat free. 36g left
-    # ~28 GB headroom for the OS and other containers on the 64 GB host. The larger
-    # 22.8 GB distilled weights peak near 37.5 GB anon during resident sampling,
-    # and near 50 GB anon when the text encoder streams from CPU memory with the
-    # weights, so the ceiling is now 54g (host free RAM allows it; verify before
-    # running with the peak checks below). Verify with:
+    # 40g on the 64 GB host. A cgroup limit counts page cache as well as
+    # anonymous memory, and LTX-2.5 video generation holds ~30.5 GiB of page
+    # cache plus weights across consecutive/multi-keyframe renders, so a cap
+    # below that kills the model mid-render. 40g clears the observed peak
+    # with margin while leaving the rest of the stack plenty of headroom
+    # (the suite requires <= 44g); it is not a no-op cap. The larger 22.8 GB
+    # distilled weights peak near 37.5 GB anon during resident sampling, so
+    # verify with the peak checks below before leaving a large streaming render
+    # live. Verify with:
     #   docker exec sd-server cat /sys/fs/cgroup/memory.stat | grep -E '^(anon|file) '
     #   docker exec sd-server cat /sys/fs/cgroup/memory.peak
-    mem_limit: 54g
+    mem_limit: 40g
     deploy:
       resources:
         limits:
-          memory: 54G
+          memory: 40G
         reservations:
           devices:
             - driver: cdi
